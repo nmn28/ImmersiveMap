@@ -13,6 +13,7 @@ final class ImmersiveMapRenderEventSink: RenderFrameEventSink, @unchecked Sendab
     private weak var selectionHandler: ImmersiveMapSelectionHandler?
     private weak var annotationRuntime: ImmersiveMapAnnotationRuntime?
     private weak var sceneModelRuntime: ImmersiveMapSceneModelRuntime?
+    private weak var terrainRuntime: ImmersiveMapTerrainRuntime?
     private let debugOverlayHUDSnapshotStore: DebugOverlayHUDSnapshotStore
     // Written and read on the main actor only (invalidateDelivery from the
     // teardown paths, the guard inside the delivery hop).
@@ -22,11 +23,13 @@ final class ImmersiveMapRenderEventSink: RenderFrameEventSink, @unchecked Sendab
          selectionHandler: ImmersiveMapSelectionHandler,
          annotationRuntime: ImmersiveMapAnnotationRuntime,
          sceneModelRuntime: ImmersiveMapSceneModelRuntime,
+         terrainRuntime: ImmersiveMapTerrainRuntime? = nil,
          debugOverlayHUDSnapshotStore: DebugOverlayHUDSnapshotStore) {
         self.renderRuntime = renderRuntime
         self.selectionHandler = selectionHandler
         self.annotationRuntime = annotationRuntime
         self.sceneModelRuntime = sceneModelRuntime
+        self.terrainRuntime = terrainRuntime
         self.debugOverlayHUDSnapshotStore = debugOverlayHUDSnapshotStore
     }
 
@@ -101,6 +104,15 @@ final class ImmersiveMapRenderEventSink: RenderFrameEventSink, @unchecked Sendab
         // in the same CA transaction as this frame's present.
         MainActor.assumeIsolated {
             annotationRuntime?.apply(snapshot)
+        }
+    }
+
+    func reliefTileDidLoad() {
+        Task { @MainActor [weak terrainRuntime, self] in
+            guard self.isDeliveryInvalidated == false else {
+                return
+            }
+            terrainRuntime?.handleReliefTileDidLoad()
         }
     }
 }

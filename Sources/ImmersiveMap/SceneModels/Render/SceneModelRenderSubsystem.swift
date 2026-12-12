@@ -7,6 +7,14 @@ import simd
 final class SceneModelRenderSubsystem: RenderSubsystem, RenderPassAvailabilityProvider {
     let name: String = "SceneModels"
 
+    private struct JointBufferSlot {
+        var buffer: MTLBuffer?
+        var capacityFloats: Int = 0
+        var uploadedVersion: UInt64 = 0
+        var jointCount: UInt32 = 0
+    }
+
+    private let device: MTLDevice
     private let sceneModelSource: SceneModelRenderSource
     private let meshStore: SceneModelMeshStore
     private let pipeline: SceneModelPipeline
@@ -20,10 +28,12 @@ final class SceneModelRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPr
     private let shadowMapTextureProvider: () -> MTLTexture?
     private let shadowFallbackTexture: MTLTexture
     private let presentationStateStore = SceneModelPresentationStateStore()
+    private var jointBuffersByModelId: [UInt64: [JointBufferSlot]] = [:]
     private var drawItems: [SceneModelDrawItem] = []
     private var shadowCasterItems: [SceneModelDrawItem] = []
 
-    init(sceneModelSource: SceneModelRenderSource,
+    init(device: MTLDevice,
+         sceneModelSource: SceneModelRenderSource,
          meshStore: SceneModelMeshStore,
          pipeline: SceneModelPipeline,
          extrudedDepthState: MTLDepthStencilState,
@@ -32,6 +42,7 @@ final class SceneModelRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPr
          depthDisabledState: MTLDepthStencilState,
          shadowMapTextureProvider: @escaping () -> MTLTexture?,
          shadowFallbackTexture: MTLTexture) {
+        self.device = device
         self.sceneModelSource = sceneModelSource
         self.meshStore = meshStore
         self.pipeline = pipeline
@@ -73,20 +84,29 @@ final class SceneModelRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPr
         guard presented.isEmpty == false else {
             drawItems = []
             shadowCasterItems = []
-            _ = meshStore.requestMeshes(for: [])
+            jointBuffersByModelId.removeAll(keepingCapacity: true)
+            _ = meshStore.requestMeshes(for: Set<ImmersiveMapSceneModel.Source>())
             frameContext.services.diagnostics.setCounter(.pendingSceneModelMeshes, value: 0)
             return
         }
 
-        let requestedURLs = Set(presented.map(\.source.url))
-        let readyMeshes = meshStore.requestMeshes(for: requestedURLs)
+        let requestedSources = Set(presented.map(\.source))
+        let readyMeshes = meshStore.requestMeshes(for: requestedSources)
         frameContext.services.diagnostics.setCounter(.pendingSceneModelMeshes,
-                                                     value: requestedURLs.count - readyMeshes.count)
+                                                     value: requestedSources.count - readyMeshes.count)
         guard readyMeshes.isEmpty == false else {
             drawItems = []
             shadowCasterItems = []
             return
         }
+
+        let activeController = sceneModelSource.currentSceneModelsController
+        let presentedIds = Set(presented.map(\.id))
+        if jointBuffersByModelId.isEmpty == false {
+            jointBuffersByModelId = jointBuffersByModelId.filter { presentedIds.contains($0.key) }
+        }
+        let groundRelief = frameContext.services.groundRelief
+        let slotIndex = frameContext.frameSlotIndex
 
         let constants = frameContext.screenProjection
         let frustum = Frustum(pv: frameContext.cameraMatrices.projectionView)
@@ -102,10 +122,36 @@ final class SceneModelRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPr
         items.reserveCapacity(presented.count)
         for model in presented {
             guard let mesh = readyMeshes[model.source.url] else { continue }
+            var surfaceLiftWorldUnits: Float = 0
+            if constants.mode == .flat,
+               let relief = groundRelief,
+               relief.isActive {
+                let normalizedWorld = SIMD2<Double>(
+                    ImmersiveMapProjection.wrapNormalizedWorldX(model.projectionBasis.normalizedWorldX),
+                    ImmersiveMapProjection.clampNormalizedWorldY((1.0 - model.projectionBasis.mercatorYNormalized) * 0.5)
+                )
+                let targetZoom = relief.terrainZoom(forTargetZoom: frameContext.visibleContent.tileZoomLevel)
+                if let elevation = relief.elevation(atNormalizedWorld: normalizedWorld, terrainZoom: targetZoom)
+                    ?? relief.elevation(atNormalizedWorld: normalizedWorld, terrainZoom: relief.cameraTerrainZoom) {
+                    surfaceLiftWorldUnits = (elevation - relief.datumMetres) * relief.strength * relief.worldUnitsPerMetre
+                }
+            }
             let anchor = SceneModelAnchorMath.resolveAnchor(presented: model,
                                                             bounds: mesh.localBounds,
-                                                            constants: constants)
+                                                            constants: constants,
+                                                            surfaceLiftWorldUnits: surfaceLiftWorldUnits)
             guard anchor.boundingSphereRadius > 0 else { continue }
+
+            let jointBinding: (buffer: MTLBuffer?, count: UInt32)
+            if mesh.isSkinned,
+               let payload = activeController?.jointMatrices(for: model.id) {
+                jointBinding = resolveJointBuffer(modelId: model.id,
+                                                  slotIndex: slotIndex,
+                                                  version: payload.version,
+                                                  floats: payload.floats)
+            } else {
+                jointBinding = (nil, 0)
+            }
 
             if let shadowFrustum,
                shadowFrustum.isSphereVisible(center: anchor.boundingSphereCenter,
@@ -113,7 +159,9 @@ final class SceneModelRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPr
                 shadowItems.append(SceneModelDrawItem(mesh: mesh,
                                                       modelMatrix: anchor.modelMatrix,
                                                       groundPlane: anchor.groundPlane,
-                                                      cutsIntoGround: model.cutsIntoGround))
+                                                      cutsIntoGround: model.cutsIntoGround,
+                                                      jointBuffer: jointBinding.buffer,
+                                                      jointCount: jointBinding.count))
             }
 
             guard anchor.passesHorizonGate,
@@ -124,7 +172,9 @@ final class SceneModelRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPr
             items.append(SceneModelDrawItem(mesh: mesh,
                                             modelMatrix: anchor.modelMatrix,
                                             groundPlane: anchor.groundPlane,
-                                            cutsIntoGround: model.cutsIntoGround))
+                                            cutsIntoGround: model.cutsIntoGround,
+                                            jointBuffer: jointBinding.buffer,
+                                            jointCount: jointBinding.count))
             // Built from the drawn item, not from the presented list: the hit
             // volume is the geometry this frame put on screen, so the horizon
             // gate and the frustum cull it exactly as they cull the draw.
@@ -186,5 +236,49 @@ final class SceneModelRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPr
 
     func handleMemoryWarning() {
         meshStore.handleMemoryWarning()
+        jointBuffersByModelId.removeAll(keepingCapacity: false)
+    }
+
+    private func resolveJointBuffer(modelId: UInt64,
+                                    slotIndex: Int,
+                                    version: UInt64,
+                                    floats: [Float]) -> (buffer: MTLBuffer?, count: UInt32) {
+        let ringCount = max(InFlightFramePool.inFlightFramesCount, 1)
+        let clampedSlot = ((slotIndex % ringCount) + ringCount) % ringCount
+        var ring = jointBuffersByModelId[modelId] ?? Array(repeating: JointBufferSlot(), count: ringCount)
+        if ring.count <= clampedSlot {
+            ring.append(contentsOf: Array(repeating: JointBufferSlot(), count: clampedSlot - ring.count + 1))
+        }
+        var slot = ring[clampedSlot]
+        if slot.uploadedVersion != version {
+            let jointCount = floats.count / 16
+            let floatCount = jointCount * 16
+            if floatCount > 0 {
+                let byteLength = floatCount * MemoryLayout<Float>.stride
+                if slot.buffer == nil || slot.capacityFloats < floatCount {
+                    slot.buffer = device.makeBuffer(length: byteLength, options: .storageModeShared)
+                    slot.capacityFloats = slot.buffer != nil ? floatCount : 0
+                }
+                if let buffer = slot.buffer {
+                    floats.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress {
+                            memcpy(buffer.contents(), base, byteLength)
+                        }
+                    }
+                    slot.jointCount = UInt32(jointCount)
+                } else {
+                    slot.jointCount = 0
+                }
+            } else {
+                slot.jointCount = 0
+            }
+            slot.uploadedVersion = version
+            ring[clampedSlot] = slot
+            jointBuffersByModelId[modelId] = ring
+        }
+        guard slot.jointCount > 0 else {
+            return (nil, 0)
+        }
+        return (slot.buffer, slot.jointCount)
     }
 }

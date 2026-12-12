@@ -25,4 +25,15 @@ final class SceneModelGPUStructLayoutTests: XCTestCase {
         XCTAssertEqual(SceneModelAssetLoader.normalOffset, 12)
         XCTAssertEqual(SceneModelAssetLoader.uvOffset, 24)
     }
+
+    func testSkinnedVertexLayoutIsPinned() {
+        XCTAssertEqual(SkinnedGLBLoader.vertexStride, 56)
+        XCTAssertEqual(MemoryLayout<SkinnedGLBLoader.Vertex>.stride, 56)
+        XCTAssertEqual(MemoryLayout<SkinnedGLBLoader.Vertex>.size, 56)
+        XCTAssertEqual(MemoryLayout<SkinnedGLBLoader.Vertex>.offset(of: \.px), 0)
+        XCTAssertEqual(MemoryLayout<SkinnedGLBLoader.Vertex>.offset(of: \.nx), SkinnedGLBLoader.normalOffset)
+        XCTAssertEqual(MemoryLayout<SkinnedGLBLoader.Vertex>.offset(of: \.u), SkinnedGLBLoader.uvOffset)
+        XCTAssertEqual(MemoryLayout<SkinnedGLBLoader.Vertex>.offset(of: \.j0), SkinnedGLBLoader.jointsOffset)
+        XCTAssertEqual(MemoryLayout<SkinnedGLBLoader.Vertex>.offset(of: \.w0), SkinnedGLBLoader.weightsOffset)
+    }
 }

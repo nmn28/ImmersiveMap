@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import Foundation
+import simd
 
 /// Public thread-safe owner of the 3D scene models supplied by app code.
 /// Collects model mutations into snapshots for the renderer.
@@ -22,6 +23,8 @@ public final class ImmersiveMapSceneModelsController: @unchecked Sendable {
     private var pathAnimationGeneration: UInt64 = 0
     private var version: UInt64 = 0
     private var hasChanges: Bool = false
+    private var jointMatricesById: [UInt64: (version: UInt64, floats: [Float])] = [:]
+    private var jointMatricesVersion: UInt64 = 0
     private var changeHandler: (() -> Void)?
     private weak var changeHandlerOwner: AnyObject?
 
@@ -49,6 +52,7 @@ public final class ImmersiveMapSceneModelsController: @unchecked Sendable {
         pathAnimationsById = pathAnimationsById.filter { newIds.contains($0.key) }
         cancelledPathAnimationIds.formIntersection(newIds)
         descriptorsBeforePathAnimationById = descriptorsBeforePathAnimationById.filter { newIds.contains($0.key) }
+        jointMatricesById = jointMatricesById.filter { newIds.contains($0.key) }
         markChangedLocked()
         lock.unlock()
 
@@ -116,6 +120,48 @@ public final class ImmersiveMapSceneModelsController: @unchecked Sendable {
     public func setAltitude(id: UInt64, meters: Double, duration: TimeInterval = 0.3) {
         mutateTransform(id: id, duration: duration) { model in
             model.altitudeMeters = meters
+        }
+    }
+
+    /// Updates the skinning joint palette for a skinned GLB scene model and
+    /// immediately triggers a frame redraw.
+    ///
+    /// - Parameters:
+    ///   - matrices: Flat array of column-major 4x4 joint matrices (16 floats
+    ///     per joint). An empty array (or fewer than 16 floats) resets the
+    ///     model to its bind pose (identity skinning).
+    ///   - id: Identifier of the scene model whose skeleton is updated.
+    public func setJointMatrices(_ matrices: [Float], for id: ImmersiveMapSceneModel.ID) {
+        lock.lock()
+        jointMatricesVersion &+= 1
+        jointMatricesById[id] = (version: jointMatricesVersion, floats: matrices)
+        lock.unlock()
+        notifyChanged()
+    }
+
+    /// Convenience overload accepting `simd_float4x4` column-major joint matrices.
+    public func setJointMatrices(_ matrices: [simd_float4x4], for id: ImmersiveMapSceneModel.ID) {
+        var flat: [Float] = []
+        flat.reserveCapacity(matrices.count * 16)
+        for m in matrices {
+            flat.append(contentsOf: [
+                m.columns.0.x, m.columns.0.y, m.columns.0.z, m.columns.0.w,
+                m.columns.1.x, m.columns.1.y, m.columns.1.z, m.columns.1.w,
+                m.columns.2.x, m.columns.2.y, m.columns.2.z, m.columns.2.w,
+                m.columns.3.x, m.columns.3.y, m.columns.3.z, m.columns.3.w
+            ])
+        }
+        setJointMatrices(flat, for: id)
+    }
+
+    /// Clears any uploaded joint matrices for `id`, returning the skinned model
+    /// to its bind pose, and requests a frame redraw.
+    public func clearJointMatrices(for id: ImmersiveMapSceneModel.ID) {
+        lock.lock()
+        let removed = jointMatricesById.removeValue(forKey: id) != nil
+        lock.unlock()
+        if removed {
+            notifyChanged()
         }
     }
 
@@ -219,6 +265,7 @@ public final class ImmersiveMapSceneModelsController: @unchecked Sendable {
             pathAnimationsById.removeValue(forKey: id)
             cancelledPathAnimationIds.remove(id)
             descriptorsBeforePathAnimationById.removeValue(forKey: id)
+            jointMatricesById.removeValue(forKey: id)
             if let entry = pathAnimationCompletionsById.removeValue(forKey: id) {
                 droppedCompletions.append(entry.completion)
             }
@@ -244,6 +291,7 @@ public final class ImmersiveMapSceneModelsController: @unchecked Sendable {
         pathAnimationsById.removeAll(keepingCapacity: true)
         cancelledPathAnimationIds.removeAll(keepingCapacity: true)
         descriptorsBeforePathAnimationById.removeAll(keepingCapacity: true)
+        jointMatricesById.removeAll(keepingCapacity: true)
         let droppedCompletions = pathAnimationCompletionsById.values.map(\.completion)
         pathAnimationCompletionsById.removeAll(keepingCapacity: true)
         markChangedLocked()
@@ -259,6 +307,12 @@ public final class ImmersiveMapSceneModelsController: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return modelsById[id]
+    }
+
+    func jointMatrices(for id: UInt64) -> (version: UInt64, floats: [Float])? {
+        lock.lock()
+        defer { lock.unlock() }
+        return jointMatricesById[id]
     }
 
     func consumeSnapshot() -> SceneModelsSnapshot? {

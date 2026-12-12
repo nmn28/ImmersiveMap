@@ -237,6 +237,49 @@ final class GroundReliefStore: GroundReliefTerrainDemand, @unchecked Sendable {
         }
     }
 
+    /// Samples the bilinear elevation in metres at `(longitude, latitude)`
+    /// (in degrees) from the finest resident relief tile covering the point,
+    /// returning `nil` if no resident relief tile covers that coordinate yet.
+    /// Thread-safe: synchronized by `lock` against concurrent tile mutations
+    /// and edge-weld writes.
+    func elevationMetres(longitude: Double, latitude: Double) -> Double? {
+        let point = ImmersiveMapProjection.worldMercator(latitude: latitude * .pi / 180.0,
+                                                         longitude: longitude * .pi / 180.0)
+        return elevationMetres(atNormalizedWorld: point)
+    }
+
+    /// Samples the bilinear elevation in metres at normalized Web Mercator
+    /// coordinates `(x, y)` in `0...1` from the finest resident relief tile
+    /// covering `point`, returning `nil` if none is resident yet.
+    func elevationMetres(atNormalizedWorld point: SIMD2<Double>) -> Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard terrains.isEmpty == false else {
+            return nil
+        }
+        let maxZoom = terrains.keys.reduce(0) { max($0, $1.z) }
+        let wrappedX = ImmersiveMapProjection.wrapNormalizedWorldX(point.x)
+        let clampedY = ImmersiveMapProjection.clampNormalizedWorldY(point.y)
+        var matched: (source: Tile, terrain: GroundReliefTile)?
+        for zoom in stride(from: maxZoom, through: 0, by: -1) {
+            let tilesCount = Double(1 << zoom)
+            let column = min(Int(wrappedX * tilesCount), Int(tilesCount) - 1)
+            let row = min(Int(clampedY * tilesCount), Int(tilesCount) - 1)
+            let candidate = Tile(x: column, y: row, z: zoom)
+            if let terrain = terrains[candidate] {
+                matched = (candidate, terrain)
+                break
+            }
+        }
+        guard let (source, terrain) = matched else {
+            return nil
+        }
+        let tilesCount = Double(1 << source.z)
+        let u = Float(wrappedX * tilesCount - Double(source.x))
+        let v = Float(clampedY * tilesCount - Double(source.y))
+        return Double(terrain.metres(atTextureUV: SIMD2<Float>(u, v)))
+    }
+
     // MARK: - Demand
 
     /// The terrain tile a source drawn in a ring of `targetZoom` rises by,
@@ -460,11 +503,13 @@ final class GroundReliefStore: GroundReliefTerrainDemand, @unchecked Sendable {
         var staging: [UInt16] = []
         staging.reserveCapacity(writes.reduce(0) { $0 + $1.values.count })
         var offsets: [Int] = []
+        lock.lock()
         for write in writes {
             write.terrain.writeTexels(write.values, x: write.x, y: write.y, width: write.width, height: write.height)
             offsets.append(staging.count * MemoryLayout<UInt16>.stride)
             staging += write.values
         }
+        lock.unlock()
         guard let buffer = staging.withUnsafeBytes({ bytes in
                   device.makeBuffer(bytes: bytes.baseAddress!, length: bytes.count, options: .storageModeShared)
               }),
@@ -601,11 +646,13 @@ final class GroundReliefStore: GroundReliefTerrainDemand, @unchecked Sendable {
     private func finishLoad(_ tile: Tile, terrain: GroundReliefTile?) {
         lock.lock()
         loads.finish(tile, missing: terrain == nil)
+        var didLoadReliefTile = false
         if let terrain {
             // A load the frame no longer wants lands into nothing.
             if wantedTiles.contains(tile) {
                 terrains[tile] = terrain
                 currentVersion &+= 1
+                didLoadReliefTile = true
                 // Its edges to the neighbours in, and theirs to it: written
                 // with the frame, never into a texture a frame may be reading.
                 pendingWelds += GroundReliefEdgeWeld.writes(for: tile, terrain: terrain) { [terrains] neighbour in
@@ -621,6 +668,9 @@ final class GroundReliefStore: GroundReliefTerrainDemand, @unchecked Sendable {
         // A missing tile changes no picture, but the next frame asks for
         // its ancestor, or places the tile flat.
         eventSink?.invalidate(.tileAvailable)
+        if didLoadReliefTile {
+            eventSink?.reliefTileDidLoad()
+        }
     }
 
     private func failLoad(_ tile: Tile) {

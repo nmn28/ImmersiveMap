@@ -88,7 +88,8 @@ enum RenderGraphFactory {
                                                     pinSource: context.pinSource,
                                                     depthDisabledState: depth.disabled)
         let annotationSubsystem = AnnotationRenderSubsystem(annotationSource: context.annotationSource)
-        let sceneModelSubsystem = SceneModelRenderSubsystem(sceneModelSource: context.sceneModelSource,
+        let sceneModelSubsystem = SceneModelRenderSubsystem(device: context.metalContext.device,
+                                                            sceneModelSource: context.sceneModelSource,
                                                             meshStore: context.sceneModelMeshStore,
                                                             pipeline: sceneModels.pipeline,
                                                             extrudedDepthState: depth.scene,

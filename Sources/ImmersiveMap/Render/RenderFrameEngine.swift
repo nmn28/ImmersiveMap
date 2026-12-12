@@ -93,6 +93,11 @@ final class RenderFrameEngine {
 
     private(set) var currentDiagnostics: FrameDiagnostics?
 
+    /// The active terrain relief store, or nil when ground relief is disabled.
+    var groundReliefStore: GroundReliefStore? {
+        persistentContext.groundRelief?.store
+    }
+
     // MARK: - Initialization
 
     /// `@MainActor`: renderer creation resolves the process-wide

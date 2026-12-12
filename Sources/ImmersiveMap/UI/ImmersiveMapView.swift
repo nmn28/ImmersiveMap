@@ -34,6 +34,7 @@ public struct ImmersiveMapView: View {
     private var sceneModelsController: ImmersiveMapSceneModelsController?
     private var layersController: ImmersiveMapLayersController?
     private var tileGridController: ImmersiveMapTileGridController?
+    private var terrainController: ImmersiveMapTerrainController?
     private var cameraController: ImmersiveMapCameraController?
     private var cameraUIControls: CameraUIControls?
     /// The controller the camera buttons drive when the app attaches none:
@@ -47,6 +48,7 @@ public struct ImmersiveMapView: View {
     private var layerTapAction: ((ImmersiveMapLayerTapEvent) -> Void)?
     private var frameRenderedAction: ((ImmersiveMapRenderedFrame) -> Void)?
     private var terrainSurroundingsAction: ((ImmersiveMapTerrainSurroundings?) -> Void)?
+    private var reliefLoadedAction: (() -> Void)?
     private var annotationContent: AnnotationViewContent?
     private var tourVideoRecorder: ImmersiveMapTourVideoRecorder?
     /// The debug panel to install over the map (`debugPanel(_:zoomBadge:)`).
@@ -95,6 +97,7 @@ public struct ImmersiveMapView: View {
                                         sceneModelsController: sceneModelsController,
                                         layersController: layersController,
                                         tileGridController: tileGridController,
+                                        terrainController: terrainController,
                                         cameraPosition: cameraPosition,
                                         cameraController: cameraController,
                                         selectionController: selectionController,
@@ -103,6 +106,7 @@ public struct ImmersiveMapView: View {
                                         layerTapAction: layerTapAction,
                                         frameRenderedAction: frameRenderedAction,
                                         terrainSurroundingsAction: terrainSurroundingsAction,
+                                        reliefLoadedAction: reliefLoadedAction,
                                         annotationContent: annotationContent,
                                         tourVideoRecorder: tourVideoRecorder,
                                         debugPanel: debugPanel)
@@ -135,6 +139,7 @@ private struct ImmersiveMapUIViewRepresentable: UIViewRepresentable {
     let sceneModelsController: ImmersiveMapSceneModelsController?
     let layersController: ImmersiveMapLayersController?
     let tileGridController: ImmersiveMapTileGridController?
+    let terrainController: ImmersiveMapTerrainController?
     let cameraPosition: ImmersiveMapCameraPosition?
     let cameraController: ImmersiveMapCameraController?
     let selectionController: ImmersiveMapSelectionController?
@@ -143,6 +148,7 @@ private struct ImmersiveMapUIViewRepresentable: UIViewRepresentable {
     let layerTapAction: ((ImmersiveMapLayerTapEvent) -> Void)?
     let frameRenderedAction: ((ImmersiveMapRenderedFrame) -> Void)?
     let terrainSurroundingsAction: ((ImmersiveMapTerrainSurroundings?) -> Void)?
+    let reliefLoadedAction: (() -> Void)?
     let annotationContent: AnnotationViewContent?
     let tourVideoRecorder: ImmersiveMapTourVideoRecorder?
     let debugPanel: ImmersiveMapDebugPanel?
@@ -155,6 +161,7 @@ private struct ImmersiveMapUIViewRepresentable: UIViewRepresentable {
             adopted.prepareForAdoption(settings: settings,
                                        pinsController: pinsController,
                                        sceneModelsController: sceneModelsController,
+                                       terrainController: terrainController,
                                        cameraPosition: cameraPosition,
                                        cameraController: cameraController,
                                        selectionController: selectionController,
@@ -163,6 +170,7 @@ private struct ImmersiveMapUIViewRepresentable: UIViewRepresentable {
                                        layerTapAction: layerTapAction,
                                        frameRenderedAction: frameRenderedAction,
                                        terrainSurroundingsAction: terrainSurroundingsAction,
+                                       reliefLoadedAction: reliefLoadedAction,
                                        annotationContent: annotationContent)
             return adopted
         }
@@ -170,6 +178,7 @@ private struct ImmersiveMapUIViewRepresentable: UIViewRepresentable {
                                         settings: settings,
                                         pinsController: pinsController,
                                         sceneModelsController: sceneModelsController,
+                                        terrainController: terrainController,
                                         cameraPosition: cameraPosition,
                                         cameraController: cameraController,
                                         selectionController: selectionController,
@@ -178,6 +187,7 @@ private struct ImmersiveMapUIViewRepresentable: UIViewRepresentable {
                                         layerTapAction: layerTapAction,
                                         frameRenderedAction: frameRenderedAction,
                                         terrainSurroundingsAction: terrainSurroundingsAction,
+                                        reliefLoadedAction: reliefLoadedAction,
                                         annotationContent: annotationContent)
         return uiView
     }
@@ -188,6 +198,7 @@ private struct ImmersiveMapUIViewRepresentable: UIViewRepresentable {
                       sceneModelsController: sceneModelsController,
                       layersController: layersController,
                       tileGridController: tileGridController,
+                      terrainController: terrainController,
                       cameraController: cameraController,
                       selectionController: selectionController,
                       pinTapAction: pinTapAction,
@@ -195,6 +206,7 @@ private struct ImmersiveMapUIViewRepresentable: UIViewRepresentable {
                       layerTapAction: layerTapAction,
                       frameRenderedAction: frameRenderedAction,
                       terrainSurroundingsAction: terrainSurroundingsAction,
+                      reliefLoadedAction: reliefLoadedAction,
                       annotationContent: annotationContent,
                       cameraPosition: cameraPosition,
                       tourVideoRecorder: tourVideoRecorder,
@@ -212,6 +224,7 @@ private struct ImmersiveMapUIViewRepresentable: NSViewRepresentable {
     let sceneModelsController: ImmersiveMapSceneModelsController?
     let layersController: ImmersiveMapLayersController?
     let tileGridController: ImmersiveMapTileGridController?
+    let terrainController: ImmersiveMapTerrainController?
     let cameraPosition: ImmersiveMapCameraPosition?
     let cameraController: ImmersiveMapCameraController?
     let selectionController: ImmersiveMapSelectionController?
@@ -220,6 +233,7 @@ private struct ImmersiveMapUIViewRepresentable: NSViewRepresentable {
     let layerTapAction: ((ImmersiveMapLayerTapEvent) -> Void)?
     let frameRenderedAction: ((ImmersiveMapRenderedFrame) -> Void)?
     let terrainSurroundingsAction: ((ImmersiveMapTerrainSurroundings?) -> Void)?
+    let reliefLoadedAction: (() -> Void)?
     let annotationContent: AnnotationViewContent?
     let tourVideoRecorder: ImmersiveMapTourVideoRecorder?
     let debugPanel: ImmersiveMapDebugPanel?
@@ -232,6 +246,7 @@ private struct ImmersiveMapUIViewRepresentable: NSViewRepresentable {
             adopted.prepareForAdoption(settings: settings,
                                        pinsController: pinsController,
                                        sceneModelsController: sceneModelsController,
+                                       terrainController: terrainController,
                                        cameraPosition: cameraPosition,
                                        cameraController: cameraController,
                                        selectionController: selectionController,
@@ -240,6 +255,7 @@ private struct ImmersiveMapUIViewRepresentable: NSViewRepresentable {
                                        layerTapAction: layerTapAction,
                                        frameRenderedAction: frameRenderedAction,
                                        terrainSurroundingsAction: terrainSurroundingsAction,
+                                       reliefLoadedAction: reliefLoadedAction,
                                        annotationContent: annotationContent)
             return adopted
         }
@@ -247,6 +263,7 @@ private struct ImmersiveMapUIViewRepresentable: NSViewRepresentable {
                                         settings: settings,
                                         pinsController: pinsController,
                                         sceneModelsController: sceneModelsController,
+                                        terrainController: terrainController,
                                         cameraPosition: cameraPosition,
                                         cameraController: cameraController,
                                         selectionController: selectionController,
@@ -255,6 +272,7 @@ private struct ImmersiveMapUIViewRepresentable: NSViewRepresentable {
                                         layerTapAction: layerTapAction,
                                         frameRenderedAction: frameRenderedAction,
                                         terrainSurroundingsAction: terrainSurroundingsAction,
+                                        reliefLoadedAction: reliefLoadedAction,
                                         annotationContent: annotationContent)
         return nsView
     }
@@ -265,6 +283,7 @@ private struct ImmersiveMapUIViewRepresentable: NSViewRepresentable {
                       sceneModelsController: sceneModelsController,
                       layersController: layersController,
                       tileGridController: tileGridController,
+                      terrainController: terrainController,
                       cameraController: cameraController,
                       selectionController: selectionController,
                       pinTapAction: pinTapAction,
@@ -272,6 +291,7 @@ private struct ImmersiveMapUIViewRepresentable: NSViewRepresentable {
                       layerTapAction: layerTapAction,
                       frameRenderedAction: frameRenderedAction,
                       terrainSurroundingsAction: terrainSurroundingsAction,
+                      reliefLoadedAction: reliefLoadedAction,
                       annotationContent: annotationContent,
                       cameraPosition: cameraPosition,
                       tourVideoRecorder: tourVideoRecorder,
@@ -327,6 +347,15 @@ public extension ImmersiveMapView {
     func sceneModels(_ controller: ImmersiveMapSceneModelsController?) -> ImmersiveMapView {
         var view = self
         view.sceneModelsController = controller
+        return view
+    }
+
+    /// Attaches a terrain probe/controller to sample live bilinear terrain relief
+    /// heights in metres and react when new relief tiles finish loading.
+    /// See ``ImmersiveMapTerrainController``.
+    func terrainController(_ controller: ImmersiveMapTerrainController?) -> ImmersiveMapView {
+        var view = self
+        view.terrainController = controller
         return view
     }
 
@@ -749,6 +778,15 @@ public extension ImmersiveMapView {
     func onTerrainSurroundingsChange(_ action: @escaping (ImmersiveMapTerrainSurroundings?) -> Void) -> ImmersiveMapView {
         var view = self
         view.terrainSurroundingsAction = action
+        return view
+    }
+
+    /// Calls `action` on the main thread whenever the map's `GroundReliefStore`
+    /// finishes loading a terrain relief tile, so callers can re-sample terrain
+    /// heights via ``ImmersiveMapTerrainController`` or update anchored content.
+    func onReliefLoaded(_ action: @escaping () -> Void) -> ImmersiveMapView {
+        var view = self
+        view.reliefLoadedAction = action
         return view
     }
 

@@ -41,7 +41,19 @@ enum SceneModelAssetLoader {
         return descriptor
     }
 
+    static func load(source: ImmersiveMapSceneModel.Source, device: MTLDevice) throws -> SceneModelMesh {
+        switch source.storage {
+        case .file(let url):
+            return try load(url: url, device: device)
+        case .glbData(let data):
+            return try SkinnedGLBLoader.load(data: data, device: device)
+        }
+    }
+
     static func load(url: URL, device: MTLDevice) throws -> SceneModelMesh {
+        if url.pathExtension.lowercased() == "glb" {
+            return try SkinnedGLBLoader.load(url: url, device: device)
+        }
         guard MDLAsset.canImportFileExtension(url.pathExtension) else {
             throw SceneModelAssetLoadError.unsupportedFormat(url.pathExtension)
         }

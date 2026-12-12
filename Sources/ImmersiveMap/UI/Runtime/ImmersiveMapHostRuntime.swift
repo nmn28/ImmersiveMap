@@ -132,6 +132,7 @@ final class ImmersiveMapHostRuntime {
                 sceneModelsController: ImmersiveMapSceneModelsController? = nil,
                 layersController: ImmersiveMapLayersController? = nil,
                 tileGridController: ImmersiveMapTileGridController? = nil,
+                terrainController: ImmersiveMapTerrainController? = nil,
                 cameraController: ImmersiveMapCameraController?,
                 selectionController: ImmersiveMapSelectionController?,
                 pinTapAction: ((ImmersiveMapPinTapEvent) -> Void)?,
@@ -139,6 +140,7 @@ final class ImmersiveMapHostRuntime {
                 layerTapAction: ((ImmersiveMapLayerTapEvent) -> Void)? = nil,
                 frameRenderedAction: ((ImmersiveMapRenderedFrame) -> Void)? = nil,
                 terrainSurroundingsAction: ((ImmersiveMapTerrainSurroundings?) -> Void)? = nil,
+                reliefLoadedAction: (() -> Void)? = nil,
                 annotationContent: AnnotationViewContent?,
                 cameraPosition: ImmersiveMapCameraPosition?,
                 tourVideoRecorder: ImmersiveMapTourVideoRecorder? = nil,
@@ -149,13 +151,15 @@ final class ImmersiveMapHostRuntime {
         applySettings(settings)
         syncControllers(pinsController: pinsController,
                         sceneModelsController: sceneModelsController,
+                        terrainController: terrainController,
                         cameraController: cameraController,
                         selectionController: selectionController,
                         pinTapAction: pinTapAction,
                         sceneModelTapAction: sceneModelTapAction,
                         layerTapAction: layerTapAction,
                         frameRenderedAction: frameRenderedAction,
-                        terrainSurroundingsAction: terrainSurroundingsAction)
+                        terrainSurroundingsAction: terrainSurroundingsAction,
+                        reliefLoadedAction: reliefLoadedAction)
         syncLayersController(layersController)
         syncTileGridController(tileGridController)
         syncTourVideoRecorder(tourVideoRecorder)
@@ -206,13 +210,15 @@ final class ImmersiveMapHostRuntime {
         runtimeGraph.sceneModelRuntime.cancelAllPathAnimations()
         syncControllers(pinsController: nil,
                         sceneModelsController: nil,
+                        terrainController: nil,
                         cameraController: nil,
                         selectionController: nil,
                         pinTapAction: nil,
                         sceneModelTapAction: nil,
                         layerTapAction: nil,
                         frameRenderedAction: nil,
-                        terrainSurroundingsAction: nil)
+                        terrainSurroundingsAction: nil,
+                        reliefLoadedAction: nil)
         syncLayersController(nil)
         syncTileGridController(nil)
         syncTourVideoRecorder(nil)
@@ -261,19 +267,23 @@ final class ImmersiveMapHostRuntime {
 
     func syncControllers(pinsController newPinsController: ImmersiveMapPinsController?,
                          sceneModelsController newSceneModelsController: ImmersiveMapSceneModelsController? = nil,
+                         terrainController newTerrainController: ImmersiveMapTerrainController? = nil,
                          cameraController newCameraController: ImmersiveMapCameraController?,
                          selectionController newSelectionController: ImmersiveMapSelectionController?,
                          pinTapAction newPinTapAction: ((ImmersiveMapPinTapEvent) -> Void)?,
                          sceneModelTapAction newSceneModelTapAction: ((ImmersiveMapSceneModelTapEvent) -> Void)? = nil,
                          layerTapAction newLayerTapAction: ((ImmersiveMapLayerTapEvent) -> Void)? = nil,
                          frameRenderedAction newFrameRenderedAction: ((ImmersiveMapRenderedFrame) -> Void)? = nil,
-                         terrainSurroundingsAction newTerrainSurroundingsAction: ((ImmersiveMapTerrainSurroundings?) -> Void)? = nil) {
+                         terrainSurroundingsAction newTerrainSurroundingsAction: ((ImmersiveMapTerrainSurroundings?) -> Void)? = nil,
+                         reliefLoadedAction newReliefLoadedAction: (() -> Void)? = nil) {
         runtimeGraph.pinSelection.tapAction = newPinTapAction
         runtimeGraph.sceneModelSelection.tapAction = newSceneModelTapAction
         runtimeGraph.layerSelection.tapAction = newLayerTapAction
         runtimeGraph.layerRuntime.shapesWanted = newLayerTapAction != nil || newSelectionController != nil
         runtimeGraph.renderRuntime.setFrameRenderedAction(newFrameRenderedAction)
         runtimeGraph.renderRuntime.setTerrainSurroundingsAction(newTerrainSurroundingsAction)
+        runtimeGraph.terrainRuntime.onReliefLoadedAction = newReliefLoadedAction
+        runtimeGraph.terrainRuntime.attachController(newTerrainController)
         let shouldUpdatePinsController = runtimeGraph.pinRuntime.isAttachedController(newPinsController) == false
         let shouldUpdateSceneModelsController = runtimeGraph.sceneModelRuntime.isAttachedController(newSceneModelsController) == false
         let shouldUpdateCameraController = runtimeGraph.cameraRuntime.isAttachedController(newCameraController) == false
@@ -386,6 +396,7 @@ final class ImmersiveMapHostRuntime {
         hideRendererUnavailable()
         self.renderer = renderer
         runtimeGraph.renderRuntime.attachRenderer(renderer)
+        runtimeGraph.terrainRuntime.attachStore(renderer.groundReliefStore)
         runtimeGraph.pinRuntime.markSnapshotDirty()
         runtimeGraph.sceneModelRuntime.markSnapshotDirty()
         requestFrame()
@@ -420,6 +431,7 @@ final class ImmersiveMapHostRuntime {
         pendingRendererCreation?.cancel()
         pendingRendererCreation = nil
         renderer?.prepareForDiscard()
+        runtimeGraph.terrainRuntime.detachStore()
         runtimeGraph.renderRuntime.detachRenderer()
         renderer = nil
         runtimeGraph.cameraRuntime.clearRenderCamera()
@@ -438,6 +450,7 @@ final class ImmersiveMapHostRuntime {
             detachedGraph.sceneModelRuntime.detachController()
             detachedGraph.layerRuntime.detachController()
             detachedGraph.tileGridRuntime.detachController()
+            detachedGraph.terrainRuntime.detachController()
             detachedGraph.cameraRuntime.detachController()
             detachedGraph.selectionHandler.syncController(nil)
             detachedGraph.renderRuntime.stop()

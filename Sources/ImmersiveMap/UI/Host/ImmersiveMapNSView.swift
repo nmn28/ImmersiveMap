@@ -80,6 +80,7 @@ public class ImmersiveMapNSView: NSView {
          settings: ImmersiveMapSettings,
          pinsController: ImmersiveMapPinsController?,
          sceneModelsController: ImmersiveMapSceneModelsController? = nil,
+         terrainController: ImmersiveMapTerrainController? = nil,
          cameraPosition: ImmersiveMapCameraPosition?,
          cameraController: ImmersiveMapCameraController?,
          selectionController: ImmersiveMapSelectionController?,
@@ -88,19 +89,22 @@ public class ImmersiveMapNSView: NSView {
          layerTapAction: ((ImmersiveMapLayerTapEvent) -> Void)? = nil,
          frameRenderedAction: ((ImmersiveMapRenderedFrame) -> Void)? = nil,
          terrainSurroundingsAction: ((ImmersiveMapTerrainSurroundings?) -> Void)? = nil,
+         reliefLoadedAction: (() -> Void)? = nil,
          annotationContent: AnnotationViewContent? = nil) {
         super.init(frame: frame)
         setup(settings: settings,
               initialCameraPosition: cameraPosition)
         hostRuntime.syncControllers(pinsController: pinsController,
                                     sceneModelsController: sceneModelsController,
+                                    terrainController: terrainController,
                                     cameraController: cameraController,
                                     selectionController: selectionController,
                                     pinTapAction: pinTapAction,
                                     sceneModelTapAction: sceneModelTapAction,
                                     layerTapAction: layerTapAction,
                                     frameRenderedAction: frameRenderedAction,
-                                    terrainSurroundingsAction: terrainSurroundingsAction)
+                                    terrainSurroundingsAction: terrainSurroundingsAction,
+                                    reliefLoadedAction: reliefLoadedAction)
         hostRuntime.updateAnnotationContent(annotationContent)
     }
 
@@ -214,6 +218,7 @@ public class ImmersiveMapNSView: NSView {
                 sceneModelsController: ImmersiveMapSceneModelsController? = nil,
                 layersController: ImmersiveMapLayersController? = nil,
                 tileGridController: ImmersiveMapTileGridController? = nil,
+                terrainController: ImmersiveMapTerrainController? = nil,
                 cameraController: ImmersiveMapCameraController?,
                 selectionController: ImmersiveMapSelectionController?,
                 pinTapAction: ((ImmersiveMapPinTapEvent) -> Void)?,
@@ -221,6 +226,7 @@ public class ImmersiveMapNSView: NSView {
                 layerTapAction: ((ImmersiveMapLayerTapEvent) -> Void)? = nil,
                 frameRenderedAction: ((ImmersiveMapRenderedFrame) -> Void)? = nil,
                 terrainSurroundingsAction: ((ImmersiveMapTerrainSurroundings?) -> Void)? = nil,
+                reliefLoadedAction: (() -> Void)? = nil,
                 annotationContent: AnnotationViewContent?,
                 cameraPosition: ImmersiveMapCameraPosition?,
                 tourVideoRecorder: ImmersiveMapTourVideoRecorder? = nil,
@@ -230,6 +236,7 @@ public class ImmersiveMapNSView: NSView {
                            sceneModelsController: sceneModelsController,
                            layersController: layersController,
                            tileGridController: tileGridController,
+                           terrainController: terrainController,
                            cameraController: cameraController,
                            selectionController: selectionController,
                            pinTapAction: pinTapAction,
@@ -237,6 +244,7 @@ public class ImmersiveMapNSView: NSView {
                            layerTapAction: layerTapAction,
                            frameRenderedAction: frameRenderedAction,
                            terrainSurroundingsAction: terrainSurroundingsAction,
+                           reliefLoadedAction: reliefLoadedAction,
                            annotationContent: annotationContent,
                            cameraPosition: cameraPosition,
                            tourVideoRecorder: tourVideoRecorder,
@@ -277,6 +285,7 @@ public class ImmersiveMapNSView: NSView {
     func prepareForAdoption(settings: ImmersiveMapSettings,
                             pinsController: ImmersiveMapPinsController?,
                             sceneModelsController: ImmersiveMapSceneModelsController?,
+                            terrainController: ImmersiveMapTerrainController? = nil,
                             cameraPosition: ImmersiveMapCameraPosition?,
                             cameraController: ImmersiveMapCameraController?,
                             selectionController: ImmersiveMapSelectionController?,
@@ -285,10 +294,12 @@ public class ImmersiveMapNSView: NSView {
                             layerTapAction: ((ImmersiveMapLayerTapEvent) -> Void)? = nil,
                             frameRenderedAction: ((ImmersiveMapRenderedFrame) -> Void)? = nil,
                             terrainSurroundingsAction: ((ImmersiveMapTerrainSurroundings?) -> Void)? = nil,
+                            reliefLoadedAction: (() -> Void)? = nil,
                             annotationContent: AnnotationViewContent?) {
         hostRuntime.update(settings: settings,
                            pinsController: pinsController,
                            sceneModelsController: sceneModelsController,
+                           terrainController: terrainController,
                            cameraController: cameraController,
                            selectionController: selectionController,
                            pinTapAction: pinTapAction,
@@ -296,6 +307,7 @@ public class ImmersiveMapNSView: NSView {
                            layerTapAction: layerTapAction,
                            frameRenderedAction: frameRenderedAction,
                            terrainSurroundingsAction: terrainSurroundingsAction,
+                           reliefLoadedAction: reliefLoadedAction,
                            annotationContent: annotationContent,
                            cameraPosition: cameraPosition)
         renderRuntime.setParked(false)

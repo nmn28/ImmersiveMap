@@ -53,6 +53,8 @@ protocol RenderFrameEventSink: AnyObject, Sendable {
     /// bring back state a successor has just reset. Called on the main
     /// thread. A sink that hands nothing on later ignores it.
     func invalidateDelivery()
+    /// Fired when a `GroundReliefStore` finishes loading a terrain relief tile.
+    func reliefTileDidLoad()
 }
 
 extension RenderFrameEventSink {
@@ -60,4 +62,5 @@ extension RenderFrameEventSink {
     func tileLoadingStatusDidChange() {}
     func debugOverlayHUDContentRequest() -> DebugOverlayHUDContentRequest { .all }
     func invalidateDelivery() {}
+    func reliefTileDidLoad() {}
 }

@@ -43,12 +43,17 @@ final class SceneModelMeshStore: @unchecked Sendable {
     /// eviction), starts loads for missing sources, restarts due retries, and
     /// returns the meshes that are ready right now.
     func requestMeshes(for urls: Set<URL>) -> [URL: SceneModelMesh] {
+        requestMeshes(for: Set(urls.map(ImmersiveMapSceneModel.Source.init(url:))))
+    }
+
+    func requestMeshes(for sources: Set<ImmersiveMapSceneModel.Source>) -> [URL: SceneModelMesh] {
         lock.lock()
-        referencedURLs = urls
+        referencedURLs = Set(sources.map(\.url))
         var readyMeshes: [URL: SceneModelMesh] = [:]
-        var urlsToLoad: [(url: URL, attempt: Int)] = []
+        var sourcesToLoad: [(source: ImmersiveMapSceneModel.Source, attempt: Int)] = []
         let now = Date().timeIntervalSinceReferenceDate
-        for url in urls {
+        for source in sources {
+            let url = source.url
             if let mesh = cache.value(forKey: url) {
                 readyMeshes[url] = mesh
                 continue
@@ -60,17 +65,17 @@ final class SceneModelMeshStore: @unchecked Sendable {
                 if attempts < Self.maxLoadAttempts, now >= retryAt {
                     let attempt = attempts + 1
                     statesByURL[url] = .loading(attempt: attempt)
-                    urlsToLoad.append((url, attempt))
+                    sourcesToLoad.append((source, attempt))
                 }
             case nil:
                 statesByURL[url] = .loading(attempt: 1)
-                urlsToLoad.append((url, 1))
+                sourcesToLoad.append((source, 1))
             }
         }
         lock.unlock()
 
-        for load in urlsToLoad {
-            startLoad(url: load.url)
+        for load in sourcesToLoad {
+            startLoad(source: load.source)
         }
         return readyMeshes
     }
@@ -104,14 +109,20 @@ final class SceneModelMeshStore: @unchecked Sendable {
     /// models behind it.
     private let loadQueue = DispatchQueue(label: "ImmersiveMap.SceneModelMeshStore.load", qos: .utility)
 
-    private func startLoad(url: URL) {
+    private func startLoad(source: ImmersiveMapSceneModel.Source) {
         loadQueue.async { [weak self] in
             guard let self else { return }
             do {
-                let mesh = try self.loadAsset(url, self.device)
-                self.finishLoad(url: url, mesh: mesh)
+                let mesh: SceneModelMesh
+                switch source.storage {
+                case .file(let url):
+                    mesh = try self.loadAsset(url, self.device)
+                case .glbData(let data):
+                    mesh = try SkinnedGLBLoader.load(data: data, device: self.device)
+                }
+                self.finishLoad(url: source.url, mesh: mesh)
             } catch {
-                self.failLoad(url: url)
+                self.failLoad(url: source.url)
             }
         }
     }

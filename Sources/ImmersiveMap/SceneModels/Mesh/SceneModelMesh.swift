@@ -14,6 +14,28 @@ struct SceneModelMesh {
         /// `baseColor` carries the constant color.
         let baseColorTexture: MTLTexture?
         let baseColor: SIMD4<Float>
+        let isDoubleSided: Bool
+
+        init(baseColorTexture: MTLTexture?,
+             baseColor: SIMD4<Float>,
+             isDoubleSided: Bool = false) {
+            self.baseColorTexture = baseColorTexture
+            self.baseColor = baseColor
+            self.isDoubleSided = isDoubleSided
+        }
+    }
+
+    /// One GPU-ready primitive of a skinned glTF/GLB mesh, using the 56-byte
+    /// interleaved layout defined by `SkinnedGLBLoader`.
+    struct SkinnedPrimitive {
+        let vertexBuffer: MTLBuffer
+        let indexBuffer: MTLBuffer
+        let indexCount: Int
+        let indexType: MTLIndexType
+        let primitiveType: MTLPrimitiveType
+        let localTransform: matrix_float4x4
+        let material: SubmeshMaterial
+        let vertexCount: Int
     }
 
     /// Bounds in asset space (before the Y-up to Z-up anchor conversion);
@@ -40,10 +62,30 @@ struct SceneModelMesh {
     }
 
     let meshes: [MTKMesh]
+    /// Skinned glTF/GLB primitives (56-byte vertex layout). Empty for static USDZ/OBJ assets.
+    let skinnedPrimitives: [SkinnedPrimitive]
     /// Flattened node transform of each mesh inside the asset, parallel to `meshes`.
     let localTransforms: [matrix_float4x4]
     /// materials[meshIndex][submeshIndex], parallel to `meshes` and their submeshes.
     let materials: [[SubmeshMaterial]]
     let localBounds: Bounds
     let costInBytes: Int
+
+    var isSkinned: Bool {
+        skinnedPrimitives.isEmpty == false
+    }
+
+    init(meshes: [MTKMesh],
+         skinnedPrimitives: [SkinnedPrimitive] = [],
+         localTransforms: [matrix_float4x4],
+         materials: [[SubmeshMaterial]],
+         localBounds: Bounds,
+         costInBytes: Int) {
+        self.meshes = meshes
+        self.skinnedPrimitives = skinnedPrimitives
+        self.localTransforms = localTransforms
+        self.materials = materials
+        self.localBounds = localBounds
+        self.costInBytes = costInBytes
+    }
 }

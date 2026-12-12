@@ -28,23 +28,72 @@ import Foundation
 /// convention: together with the surrounding map geometry the model inflates
 /// by 1/cos(latitude) toward the poles.
 public struct ImmersiveMapSceneModel: Identifiable, Equatable, Sendable {
-    /// Location of a model asset. Only local file URLs are supported (bundle
-    /// resources or previously downloaded files); the engine performs no
-    /// networking. Models sharing a source share one loaded mesh.
+    /// Location or in-memory payload of a model asset. Supports local file URLs
+    /// (USDZ, OBJ, or skinned GLB) and in-memory `.glb` `Data`. The engine
+    /// performs no networking. Models sharing a source share one loaded mesh.
     public struct Source: Hashable, Sendable {
+        enum Storage: Sendable {
+            case file(URL)
+            case glbData(Data)
+        }
+
         public let url: URL
+        let storage: Storage
 
         public init(url: URL) {
             self.url = url
+            self.storage = .file(url)
         }
 
-        /// Resolves a bundle resource (for example `("biplane", "usdz")`) to
-        /// its file URL; nil when the resource is missing.
+        /// Resolves a bundle resource (for example `("biplane", "usdz")` or
+        /// `("avatar", "glb")`) to its file URL; nil when the resource is missing.
         public init?(resource name: String, withExtension ext: String, in bundle: Bundle = .main) {
             guard let url = bundle.url(forResource: name, withExtension: ext) else {
                 return nil
             }
             self.url = url
+            self.storage = .file(url)
+        }
+
+        /// Creates a skinned GLB model source from in-memory binary `.glb` data.
+        /// Models sharing `cacheKey` (or identical bytes when `cacheKey` is nil)
+        /// share one loaded GPU mesh.
+        public init(glbData data: Data, cacheKey: String? = nil) {
+            let resolvedKey = cacheKey ?? Self.contentKey(for: data)
+            let encoded = resolvedKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? UUID().uuidString
+            self.url = URL(string: "immersivemap-glb://memory/\(encoded)")!
+            self.storage = .glbData(data)
+        }
+
+        /// Convenience factory for a local `.glb` file URL.
+        public static func glb(url: URL) -> Source {
+            Source(url: url)
+        }
+
+        /// Convenience factory for in-memory `.glb` data.
+        public static func glb(data: Data, cacheKey: String? = nil) -> Source {
+            Source(glbData: data, cacheKey: cacheKey)
+        }
+
+        public static func == (lhs: Source, rhs: Source) -> Bool {
+            lhs.url == rhs.url
+        }
+
+        public func hash(into hasher: inout Hasher) {
+            hasher.combine(url)
+        }
+
+        private static func contentKey(for data: Data) -> String {
+            var h1: UInt64 = 0xcbf2_9ce4_8422_2325
+            var h2: UInt64 = 0x0000_0100_0000_01b3
+            for byte in data {
+                h1 ^= UInt64(byte)
+                h1 &*= 0x0000_0100_0000_01b3
+                h2 &+= UInt64(byte)
+                h2 ^= h2 >> 17
+                h2 &*= 0xbf58_476d_1ce4_e5b9
+            }
+            return String(format: "%016llx%016llx-%llu", h1, h2, UInt64(data.count))
         }
     }
 

@@ -12,6 +12,24 @@ struct SceneModelDrawItem {
     let groundPlane: SceneModelGroundPlane
     /// See `ImmersiveMapSceneModel.cutsIntoGround`.
     let cutsIntoGround: Bool
+    /// Per-model joint palette buffer for skinned GLB meshes (64 bytes per joint).
+    let jointBuffer: MTLBuffer?
+    /// Number of valid joint matrices in `jointBuffer`.
+    let jointCount: UInt32
+
+    init(mesh: SceneModelMesh,
+         modelMatrix: matrix_float4x4,
+         groundPlane: SceneModelGroundPlane,
+         cutsIntoGround: Bool,
+         jointBuffer: MTLBuffer? = nil,
+         jointCount: UInt32 = 0) {
+        self.mesh = mesh
+        self.modelMatrix = modelMatrix
+        self.groundPlane = groundPlane
+        self.cutsIntoGround = cutsIntoGround
+        self.jointBuffer = jointBuffer
+        self.jointCount = jointCount
+    }
 }
 
 /// The depth and stencil states of the ground cut's four draws
@@ -65,7 +83,59 @@ enum SceneModelDrawer {
             var groundPlane = item.groundPlane
             renderEncoder.setVertexBytes(&groundPlane, length: MemoryLayout<SceneModelGroundPlane>.stride, index: 4)
 
-            if item.cutsIntoGround {
+            if item.mesh.isSkinned {
+                bindJointPalette(renderEncoder: renderEncoder, item: item, pipeline: pipeline)
+                if item.cutsIntoGround {
+                    pipeline.selectSkinnedGroundFootprintPipeline(renderEncoder: renderEncoder)
+                    renderEncoder.setCullMode(.none)
+                    renderEncoder.setDepthStencilState(groundCutStates.holeWrite)
+                    renderEncoder.setStencilReferenceValue(TileSourceStencilPriority.groundHoleBit)
+                    encodeSkinnedPrimitives(renderEncoder: renderEncoder,
+                                            item: item,
+                                            pipeline: pipeline,
+                                            withMaterials: false,
+                                            respectDoubleSided: false)
+                    renderEncoder.setCullMode(.back)
+
+                    pipeline.selectSkinnedPipeline(renderEncoder: renderEncoder)
+                    renderEncoder.setDepthStencilState(groundCutStates.holeTest)
+                    renderEncoder.setStencilReferenceValue(TileSourceStencilPriority.groundHoleBit
+                                                           | TileSourceStencilPriority.surfaceMaskBit)
+                    encodeSkinnedPrimitives(renderEncoder: renderEncoder,
+                                            item: item,
+                                            pipeline: pipeline,
+                                            withMaterials: true,
+                                            respectDoubleSided: true)
+
+                    pipeline.selectSkinnedBelowGroundClippedPipeline(renderEncoder: renderEncoder)
+                    renderEncoder.setDepthStencilState(groundCutStates.holeTest)
+                    renderEncoder.setStencilReferenceValue(TileSourceStencilPriority.surfaceMaskBit)
+                    encodeSkinnedPrimitives(renderEncoder: renderEncoder,
+                                            item: item,
+                                            pipeline: pipeline,
+                                            withMaterials: true,
+                                            respectDoubleSided: true)
+
+                    pipeline.selectSkinnedGroundFootprintPipeline(renderEncoder: renderEncoder)
+                    renderEncoder.setCullMode(.none)
+                    renderEncoder.setDepthStencilState(groundCutStates.holeClear)
+                    encodeSkinnedPrimitives(renderEncoder: renderEncoder,
+                                            item: item,
+                                            pipeline: pipeline,
+                                            withMaterials: false,
+                                            respectDoubleSided: false)
+                    renderEncoder.setCullMode(.back)
+                } else {
+                    pipeline.selectSkinnedPipeline(renderEncoder: renderEncoder)
+                    renderEncoder.setDepthStencilState(surfaceMaskState)
+                    renderEncoder.setStencilReferenceValue(TileSourceStencilPriority.surfaceMaskBit)
+                    encodeSkinnedPrimitives(renderEncoder: renderEncoder,
+                                            item: item,
+                                            pipeline: pipeline,
+                                            withMaterials: true,
+                                            respectDoubleSided: true)
+                }
+            } else if item.cutsIntoGround {
                 // The hole: the outline on the ground, raised, and the
                 // stencil reference carries the bit the inside draw tests
                 // for and the surface mask bit both draws raise.
@@ -151,6 +221,51 @@ enum SceneModelDrawer {
         }
     }
 
+    private static func bindJointPalette(renderEncoder: MTLRenderCommandEncoder,
+                                         item: SceneModelDrawItem,
+                                         pipeline: SceneModelPipeline) {
+        let jointBuffer = item.jointBuffer ?? pipeline.identityJointBuffer
+        var jointCount: UInt32 = item.jointBuffer != nil ? item.jointCount : 0
+        renderEncoder.setVertexBuffer(jointBuffer, offset: 0, index: 5)
+        renderEncoder.setVertexBytes(&jointCount, length: MemoryLayout<UInt32>.stride, index: 6)
+    }
+
+    private static func encodeSkinnedPrimitives(renderEncoder: MTLRenderCommandEncoder,
+                                                item: SceneModelDrawItem,
+                                                pipeline: SceneModelPipeline,
+                                                withMaterials: Bool,
+                                                respectDoubleSided: Bool) {
+        for primitive in item.mesh.skinnedPrimitives {
+            var modelMatrix = item.modelMatrix * primitive.localTransform
+            let linear = simd_float3x3(modelMatrix.columns.0.xyz,
+                                       modelMatrix.columns.1.xyz,
+                                       modelMatrix.columns.2.xyz)
+            var normalMatrix = linear.inverse.transpose
+            renderEncoder.setVertexBytes(&modelMatrix, length: MemoryLayout<matrix_float4x4>.stride, index: 2)
+            renderEncoder.setVertexBytes(&normalMatrix, length: MemoryLayout<simd_float3x3>.stride, index: 3)
+            renderEncoder.setVertexBuffer(primitive.vertexBuffer, offset: 0, index: 0)
+
+            if respectDoubleSided {
+                renderEncoder.setCullMode(primitive.material.isDoubleSided ? .none : .back)
+            }
+            if withMaterials {
+                var materialUniform = SceneModelMaterialUniform(baseColor: primitive.material.baseColor)
+                renderEncoder.setFragmentBytes(&materialUniform,
+                                               length: MemoryLayout<SceneModelMaterialUniform>.stride,
+                                               index: 3)
+                renderEncoder.setFragmentTexture(primitive.material.baseColorTexture ?? pipeline.whiteTexture, index: 0)
+            }
+            renderEncoder.drawIndexedPrimitives(type: primitive.primitiveType,
+                                                indexCount: primitive.indexCount,
+                                                indexType: primitive.indexType,
+                                                indexBuffer: primitive.indexBuffer,
+                                                indexBufferOffset: 0)
+        }
+        if respectDoubleSided {
+            renderEncoder.setCullMode(.back)
+        }
+    }
+
     /// Depth-only replay of the meshes from the light's orthographic camera,
     /// one draw per submesh (one window, so nothing to instance over).
     /// No materials, no textures,
@@ -164,7 +279,6 @@ enum SceneModelDrawer {
                                   extrudedDepthState: MTLDepthStencilState) {
         guard items.isEmpty == false else { return }
 
-        pipeline.selectShadowPipeline(renderEncoder: renderEncoder)
         renderEncoder.setCullMode(.none)
         renderEncoder.setDepthStencilState(extrudedDepthState)
         renderEncoder.setDepthClipMode(.clamp)
@@ -172,20 +286,43 @@ enum SceneModelDrawer {
         var castersValue = ShadowCasterUniform(lightProjectionView: lightProjectionView)
         renderEncoder.setVertexBytes(&castersValue, length: MemoryLayout<ShadowCasterUniform>.stride, index: 1)
 
+        var currentPipelineIsSkinned: Bool?
         for item in items {
-            for (meshIndex, mesh) in item.mesh.meshes.enumerated() {
-                var modelMatrix = item.modelMatrix * item.mesh.localTransforms[meshIndex]
-                renderEncoder.setVertexBytes(&modelMatrix, length: MemoryLayout<matrix_float4x4>.stride, index: 2)
+            if item.mesh.isSkinned {
+                if currentPipelineIsSkinned != true {
+                    pipeline.selectSkinnedShadowPipeline(renderEncoder: renderEncoder)
+                    currentPipelineIsSkinned = true
+                }
+                bindJointPalette(renderEncoder: renderEncoder, item: item, pipeline: pipeline)
+                for primitive in item.mesh.skinnedPrimitives {
+                    var modelMatrix = item.modelMatrix * primitive.localTransform
+                    renderEncoder.setVertexBytes(&modelMatrix, length: MemoryLayout<matrix_float4x4>.stride, index: 2)
+                    renderEncoder.setVertexBuffer(primitive.vertexBuffer, offset: 0, index: 0)
+                    renderEncoder.drawIndexedPrimitives(type: primitive.primitiveType,
+                                                        indexCount: primitive.indexCount,
+                                                        indexType: primitive.indexType,
+                                                        indexBuffer: primitive.indexBuffer,
+                                                        indexBufferOffset: 0)
+                }
+            } else {
+                if currentPipelineIsSkinned != false {
+                    pipeline.selectShadowPipeline(renderEncoder: renderEncoder)
+                    currentPipelineIsSkinned = false
+                }
+                for (meshIndex, mesh) in item.mesh.meshes.enumerated() {
+                    var modelMatrix = item.modelMatrix * item.mesh.localTransforms[meshIndex]
+                    renderEncoder.setVertexBytes(&modelMatrix, length: MemoryLayout<matrix_float4x4>.stride, index: 2)
 
-                guard let vertexBuffer = mesh.vertexBuffers.first else { continue }
-                renderEncoder.setVertexBuffer(vertexBuffer.buffer, offset: vertexBuffer.offset, index: 0)
+                    guard let vertexBuffer = mesh.vertexBuffers.first else { continue }
+                    renderEncoder.setVertexBuffer(vertexBuffer.buffer, offset: vertexBuffer.offset, index: 0)
 
-                for submesh in mesh.submeshes {
-                    renderEncoder.drawIndexedPrimitives(type: submesh.primitiveType,
-                                                        indexCount: submesh.indexCount,
-                                                        indexType: submesh.indexType,
-                                                        indexBuffer: submesh.indexBuffer.buffer,
-                                                        indexBufferOffset: submesh.indexBuffer.offset)
+                    for submesh in mesh.submeshes {
+                        renderEncoder.drawIndexedPrimitives(type: submesh.primitiveType,
+                                                            indexCount: submesh.indexCount,
+                                                            indexType: submesh.indexType,
+                                                            indexBuffer: submesh.indexBuffer.buffer,
+                                                            indexBufferOffset: submesh.indexBuffer.offset)
+                    }
                 }
             }
         }

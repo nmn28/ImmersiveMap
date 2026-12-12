@@ -15,6 +15,7 @@ final class ImmersiveMapRuntimeGraph {
     let sceneModelRuntime: ImmersiveMapSceneModelRuntime
     let layerRuntime: ImmersiveMapLayerRuntime
     let tileGridRuntime: ImmersiveMapTileGridRuntime
+    let terrainRuntime: ImmersiveMapTerrainRuntime
     let controlsRuntime: ImmersiveMapControlsRuntime
     let cameraRuntime: ImmersiveMapCameraRuntime
     let interactionRuntime: ImmersiveMapInteractionRuntime
@@ -52,6 +53,7 @@ final class ImmersiveMapRuntimeGraph {
         let sceneModelRuntime = ImmersiveMapSceneModelRuntime()
         let layerRuntime = ImmersiveMapLayerRuntime()
         let tileGridRuntime = ImmersiveMapTileGridRuntime()
+        let terrainRuntime = ImmersiveMapTerrainRuntime()
         let annotationRuntime = ImmersiveMapAnnotationRuntime(viewportRuntime: viewportRuntime,
                                                       renderRuntime: renderRuntime)
         annotationRuntime.attach(hostView: mapView)
@@ -100,6 +102,7 @@ final class ImmersiveMapRuntimeGraph {
                                                           sceneModelRuntime: sceneModelRuntime,
                                                           layerRuntime: layerRuntime,
                                                           tileGridRuntime: tileGridRuntime,
+                                                          terrainRuntime: terrainRuntime,
                                                           renderRuntime: renderRuntime,
                                                           selectionHandler: selectionHandler,
                                                           debugOverlayControls: debugOverlayControls,
@@ -119,6 +122,7 @@ final class ImmersiveMapRuntimeGraph {
         self.sceneModelRuntime = sceneModelRuntime
         self.layerRuntime = layerRuntime
         self.tileGridRuntime = tileGridRuntime
+        self.terrainRuntime = terrainRuntime
         self.controlsRuntime = controlsRuntime
         self.cameraRuntime = cameraRuntime
         self.interactionRuntime = interactionRuntime

@@ -37,6 +37,14 @@ struct SceneModelVertexIn {
     float2 uv [[attribute(2)]];
 };
 
+struct SkinnedSceneModelVertexIn {
+    float3 position [[attribute(0)]];
+    float3 normal [[attribute(1)]];
+    float2 uv [[attribute(2)]];
+    ushort4 joints [[attribute(3)]];
+    float4 weights [[attribute(4)]];
+};
+
 struct SceneModelVertexOut {
     float4 position [[position]];
     float3 worldPosition;
@@ -98,6 +106,78 @@ vertex float4 sceneModelShadowVertexShader(SceneModelVertexIn vertexIn [[stage_i
                                            constant ShadowCasterMatrices& casters [[buffer(1)]],
                                            constant float4x4& modelMatrix [[buffer(2)]]) {
     return casters.lightProjectionView * (modelMatrix * float4(vertexIn.position, 1.0));
+}
+
+static inline float4x4 computeSkinMatrix(ushort4 joints,
+                                         float4 weights,
+                                         device const float4x4* jointMatrices,
+                                         uint jointCount) {
+    if (jointCount == 0) {
+        return float4x4(1.0);
+    }
+    uint maxIndex = jointCount - 1;
+    uint4 j = min(uint4(joints), uint4(maxIndex));
+    float weightSum = weights.x + weights.y + weights.z + weights.w;
+    if (weightSum <= 1e-6) {
+        return float4x4(1.0);
+    }
+    float4 w = weights / weightSum;
+    return w.x * jointMatrices[j.x]
+         + w.y * jointMatrices[j.y]
+         + w.z * jointMatrices[j.z]
+         + w.w * jointMatrices[j.w];
+}
+
+// Skinned glTF/GLB world-pass vertex shader: applies linear-blend skinning in
+// mesh space before the rigid anchor transform, then feeds the shared
+// sceneModelFragmentShader so lighting, shadows and ground fog match static
+// scene models identically. glTF UVs already have a top-left origin matching
+// Metal, so V is passed straight through without flipping.
+vertex SceneModelVertexOut skinnedSceneModelVertexShader(SkinnedSceneModelVertexIn vertexIn [[stage_in]],
+                                                         constant Camera& camera [[buffer(1)]],
+                                                         constant float4x4& modelMatrix [[buffer(2)]],
+                                                         constant float3x3& normalMatrix [[buffer(3)]],
+                                                         constant SceneModelGroundPlane& ground [[buffer(4)]],
+                                                         device const float4x4* jointMatrices [[buffer(5)]],
+                                                         constant uint& jointCount [[buffer(6)]]) {
+    float4x4 skinMat = computeSkinMatrix(vertexIn.joints, vertexIn.weights, jointMatrices, jointCount);
+    float4 skinnedPosition = skinMat * float4(vertexIn.position, 1.0);
+    float3x3 skinLinear = float3x3(skinMat[0].xyz, skinMat[1].xyz, skinMat[2].xyz);
+    float3 skinnedNormal = skinLinear * vertexIn.normal;
+    float normalLen = length(skinnedNormal);
+    skinnedNormal = (normalLen > 1e-6) ? (skinnedNormal / normalLen) : float3(0.0, 1.0, 0.0);
+
+    float4 worldPosition = modelMatrix * skinnedPosition;
+
+    SceneModelVertexOut out;
+    out.position = camera.matrix * worldPosition;
+    out.worldPosition = worldPosition.xyz;
+    out.worldNormal = normalize(normalMatrix * skinnedNormal);
+    out.uv = vertexIn.uv;
+    out.groundHeight = dot(worldPosition.xyz - ground.surfacePosition, ground.up);
+    return out;
+}
+
+vertex float4 skinnedSceneModelGroundFootprintVertexShader(SkinnedSceneModelVertexIn vertexIn [[stage_in]],
+                                                           constant Camera& camera [[buffer(1)]],
+                                                           constant float4x4& modelMatrix [[buffer(2)]],
+                                                           constant SceneModelGroundPlane& ground [[buffer(4)]],
+                                                           device const float4x4* jointMatrices [[buffer(5)]],
+                                                           constant uint& jointCount [[buffer(6)]]) {
+    float4x4 skinMat = computeSkinMatrix(vertexIn.joints, vertexIn.weights, jointMatrices, jointCount);
+    float3 worldPosition = (modelMatrix * (skinMat * float4(vertexIn.position, 1.0))).xyz;
+    float height = dot(worldPosition - ground.surfacePosition, ground.up);
+    return camera.matrix * float4(worldPosition - ground.up * height, 1.0);
+}
+
+vertex float4 skinnedSceneModelShadowVertexShader(SkinnedSceneModelVertexIn vertexIn [[stage_in]],
+                                                  constant ShadowCasterMatrices& casters [[buffer(1)]],
+                                                  constant float4x4& modelMatrix [[buffer(2)]],
+                                                  device const float4x4* jointMatrices [[buffer(5)]],
+                                                  constant uint& jointCount [[buffer(6)]]) {
+    float4x4 skinMat = computeSkinMatrix(vertexIn.joints, vertexIn.weights, jointMatrices, jointCount);
+    float4 skinnedPosition = skinMat * float4(vertexIn.position, 1.0);
+    return casters.lightProjectionView * (modelMatrix * skinnedPosition);
 }
 
 // No analytic lighting model, matching the building extrusion

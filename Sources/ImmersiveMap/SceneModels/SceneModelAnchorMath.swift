@@ -35,7 +35,8 @@ struct SceneModelAnchor {
 enum SceneModelAnchorMath {
     static func resolveAnchor(presented: PresentedSceneModel,
                               bounds: SceneModelMesh.Bounds,
-                              constants: GeoScreenProjectionMath.FrameConstants) -> SceneModelAnchor {
+                              constants: GeoScreenProjectionMath.FrameConstants,
+                              surfaceLiftWorldUnits: Float = 0) -> SceneModelAnchor {
         let frame = GeoSurfaceFrameMath.resolve(basis: presented.projectionBasis, constants: constants)
 
         let fitScale: Float
@@ -45,7 +46,8 @@ enum SceneModelAnchorMath {
             fitScale = 1
         }
         let scale = frame.unitsPerMeter * Float(presented.scale) * fitScale
-        let worldPosition = frame.worldPosition
+        let surfacePosition = frame.worldPosition + frame.up * surfaceLiftWorldUnits
+        let worldPosition = surfacePosition
             + frame.up * (Float(presented.altitudeMeters) * frame.unitsPerMeter)
 
         // Column-vector composition, rightmost first: uniform scale in asset
@@ -65,7 +67,7 @@ enum SceneModelAnchorMath {
 
         let boundingCenter = modelMatrix * SIMD4<Float>(bounds.center, 1)
         return SceneModelAnchor(modelMatrix: modelMatrix,
-                                groundPlane: SceneModelGroundPlane(surfacePosition: frame.worldPosition,
+                                groundPlane: SceneModelGroundPlane(surfacePosition: surfacePosition,
                                                                    up: frame.up),
                                 boundingSphereCenter: boundingCenter.xyz,
                                 boundingSphereRadius: bounds.radius * scale,
