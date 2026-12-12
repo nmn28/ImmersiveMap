@@ -188,7 +188,8 @@ let package = Package(
         ),
         .testTarget(
             name: "ModelTileFormatTests",
-            dependencies: ["ModelTileFormat", "ModelTileFormatTestSupport"]
+            dependencies: ["ModelTileFormat", "ModelTileFormatTestSupport", "PMTiles"],
+            resources: [.copy("Fixtures")]
         ),
         .testTarget(
             name: "ImmersiveMapTests",
