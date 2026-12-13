@@ -24,6 +24,9 @@ final class RenderLoopPacing {
         /// does, instead of pausing it after each one-shot frame and
         /// resuming it on the next jump, which loses vsyncs.
         case externalCameraDrive = "external camera drive"
+        /// Continuous ProMotion-paced rendering requested by the Endure 3D World
+        /// controller (weather, water animation, avatar/replay sync).
+        case endureContinuous = "endure continuous"
 
         var usesInteractionFrameRate: Bool {
             switch self {
@@ -33,7 +36,8 @@ final class RenderLoopPacing {
                  .sceneModelAnimation,
                  .extrusionRise,
                  .animatedZoom,
-                 .externalCameraDrive:
+                 .externalCameraDrive,
+                 .endureContinuous:
                 return true
             case .labelFade:
                 return false

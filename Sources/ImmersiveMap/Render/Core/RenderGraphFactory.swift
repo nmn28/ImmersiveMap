@@ -28,6 +28,7 @@ enum RenderGraphFactory {
             HorizonSharedResources.self,
             SceneModelSharedResources.self,
             ModelTilePipeline.self,
+            EndureSharedResources.self,
             PlacementStencilSharedResources.self,
             TreePipeline.self,
             LayerPipeline.self,
@@ -106,6 +107,13 @@ enum RenderGraphFactory {
                                                           shadowMapTextureProvider: shadowMapTextureProvider,
                                                           shadowFallbackTexture: shadows.shadowFallbackTexture,
                                                           riseSeconds: settings.scene.extrusion.riseSeconds)
+        let endureWorldSubsystem = EndureWorldRenderSubsystem(device: context.metalContext.device,
+                                                              source: context.endureSource,
+                                                              resources: shared.get(EndureSharedResources.self),
+                                                              depthDisabledState: depth.disabled,
+                                                              reliefStore: context.groundRelief?.store,
+                                                              shadowMapTextureProvider: shadowMapTextureProvider,
+                                                              shadowFallbackTexture: shadows.shadowFallbackTexture)
         let flatMapSurfaceSubsystem = FlatMapSurfaceRenderSubsystem(tilePipeline: shared.get(FlatGroundSharedResources.self).pipeline,
                                                                     groundOwnerState: tileDepth.groundOwner,
                                                                     tileStencilTestState: tileDepth.tileStencilTest,
@@ -205,6 +213,7 @@ enum RenderGraphFactory {
             tileProjectionIndexSubsystem,
             sceneModelSubsystem,
             modelTileSubsystem,
+            endureWorldSubsystem,
             // Before the labels: the buildings' rise this frame
             // (`BuildingFrameState.rise`) is the height
             // of the roofs the labels stand on.
@@ -250,6 +259,7 @@ enum RenderGraphFactory {
             pinSubsystem,
             sceneModelSubsystem,
             modelTileSubsystem,
+            endureWorldSubsystem,
             layerSubsystem,
             tileGridSubsystem,
             starfieldSubsystem,

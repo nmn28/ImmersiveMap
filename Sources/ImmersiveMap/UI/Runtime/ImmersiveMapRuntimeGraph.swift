@@ -16,6 +16,7 @@ final class ImmersiveMapRuntimeGraph {
     let layerRuntime: ImmersiveMapLayerRuntime
     let tileGridRuntime: ImmersiveMapTileGridRuntime
     let terrainRuntime: ImmersiveMapTerrainRuntime
+    let endureRuntime: ImmersiveMapEndureRuntime
     let controlsRuntime: ImmersiveMapControlsRuntime
     let cameraRuntime: ImmersiveMapCameraRuntime
     let interactionRuntime: ImmersiveMapInteractionRuntime
@@ -54,6 +55,7 @@ final class ImmersiveMapRuntimeGraph {
         let layerRuntime = ImmersiveMapLayerRuntime()
         let tileGridRuntime = ImmersiveMapTileGridRuntime()
         let terrainRuntime = ImmersiveMapTerrainRuntime()
+        let endureRuntime = ImmersiveMapEndureRuntime()
         let annotationRuntime = ImmersiveMapAnnotationRuntime(viewportRuntime: viewportRuntime,
                                                       renderRuntime: renderRuntime)
         annotationRuntime.attach(hostView: mapView)
@@ -103,6 +105,7 @@ final class ImmersiveMapRuntimeGraph {
                                                           layerRuntime: layerRuntime,
                                                           tileGridRuntime: tileGridRuntime,
                                                           terrainRuntime: terrainRuntime,
+                                                          endureRuntime: endureRuntime,
                                                           renderRuntime: renderRuntime,
                                                           selectionHandler: selectionHandler,
                                                           debugOverlayControls: debugOverlayControls,
@@ -123,6 +126,7 @@ final class ImmersiveMapRuntimeGraph {
         self.layerRuntime = layerRuntime
         self.tileGridRuntime = tileGridRuntime
         self.terrainRuntime = terrainRuntime
+        self.endureRuntime = endureRuntime
         self.controlsRuntime = controlsRuntime
         self.cameraRuntime = cameraRuntime
         self.interactionRuntime = interactionRuntime

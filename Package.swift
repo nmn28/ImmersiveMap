@@ -108,6 +108,7 @@ let package = Package(
             // default.metallib of the resource bundle, under Xcode and under
             // `swift build` alike. A new shader folder goes here.
             exclude: [
+                "Endure/Shaders",
                 "Pins/Shaders",
                 "Globe/Shaders",
                 "Horizon/Shaders",

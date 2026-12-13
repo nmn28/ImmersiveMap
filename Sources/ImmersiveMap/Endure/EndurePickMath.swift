@@ -1,0 +1,413 @@
+// Copyright (c) 2025-2026 Endure.
+// SPDX-License-Identifier: MIT
+
+import CoreGraphics
+import Foundation
+import simd
+
+/// Coordinate transform helpers and unified ray-picking math for the Endure 3D World.
+enum EndurePickMath {
+    /// Builds the `EndureTileTransformUniforms` placing an Endure local metric space
+    /// (`+X east, +Y up, +Z north`, origin at `(originLat, originLng)`) into ImmersiveMap's
+    /// flat render world (`+X east, +Y north, +Z up`).
+    static func makeFlatTransform(originLat: Double,
+                                  originLng: Double,
+                                  originElevationMeters: Double = 0,
+                                  cameraUniform: CameraUniform,
+                                  flatRenderPan: SIMD2<Double>,
+                                  renderMapSize: Double,
+                                  reliefDatumMetres: Float = 0,
+                                  reliefStrength: Float = 0,
+                                  reliefUnitsPerMetre: Float = 0) -> EndureTileTransformUniforms {
+        let latRad = originLat * .pi / 180.0
+        let lngRad = originLng * .pi / 180.0
+        let originXY = ImmersiveMapProjection.flatWorldPosition(
+            latitude: latRad,
+            longitude: lngRad,
+            flatRenderPan: flatRenderPan,
+            renderMapSize: renderMapSize
+        )
+        let unitsPerMeter = Float(ImmersiveMapProjection.worldUnitsPerMeter(
+            latitudeRadians: latRad,
+            renderMapSize: renderMapSize
+        ))
+        let zScale = reliefStrength > 0.001 && reliefUnitsPerMetre > 0
+            ? reliefUnitsPerMetre * reliefStrength
+            : unitsPerMeter
+        let originZ: Float
+        if reliefStrength > 0.001 && reliefUnitsPerMetre > 0 {
+            originZ = (Float(originElevationMeters) - reliefDatumMetres) * reliefUnitsPerMetre * reliefStrength
+        } else {
+            originZ = Float(originElevationMeters) * unitsPerMeter
+        }
+
+        // Local (+X east, +Y up, +Z north) -> World (+X east, +Y north, +Z up)
+        let modelToWorld = simd_float4x4(columns: (
+            SIMD4<Float>(unitsPerMeter, 0, 0, 0),
+            SIMD4<Float>(0, 0, zScale, 0),
+            SIMD4<Float>(0, unitsPerMeter, 0, 0),
+            SIMD4<Float>(originXY.x, originXY.y, originZ, 1)
+        ))
+        let mvp = cameraUniform.matrix * modelToWorld
+
+        let safeScale = max(unitsPerMeter, 1e-9)
+        let safeZScale = max(zScale, 1e-9)
+        let eyeDelta = cameraUniform.eye - SIMD3<Float>(originXY.x, originXY.y, originZ)
+        let cameraLocal = SIMD3<Float>(
+            eyeDelta.x / safeScale,
+            eyeDelta.z / safeZScale,
+            eyeDelta.y / safeScale
+        )
+
+        // Continuous world-relative metre offset from map center for seamless procedural noise/water.
+        let worldOffsetMeters = SIMD3<Float>(
+            originXY.x / safeScale,
+            Float(originElevationMeters),
+            originXY.y / safeScale
+        )
+
+        return EndureTileTransformUniforms(
+            mvp: mvp,
+            modelToWorld: modelToWorld,
+            cameraLocalPos: SIMD4<Float>(cameraLocal.x, cameraLocal.y, cameraLocal.z, 1.0 / safeScale),
+            tileWorldOffset: SIMD4<Float>(worldOffsetMeters.x, worldOffsetMeters.y, worldOffsetMeters.z, 0)
+        )
+    }
+
+    /// Computes a camera-relative float64 -> float32 instance transform matrix in local metres
+    /// relative to `(anchorLat, anchorLng)`, plus horizontal distance from the camera in metres.
+    static func makeInstanceMatrix(input: EndureInstanceInput,
+                                   anchorLat: Double,
+                                   anchorLng: Double,
+                                   anchorElevationMeters: Double,
+                                   cameraLat: Double,
+                                   cameraLng: Double) -> (model: simd_float4x4, distanceMeters: Float) {
+        let metersPerDegLat = 111_320.0
+        let cosAnchor = max(cos(anchorLat * .pi / 180.0), 0.01)
+        let eastM = (input.longitude - anchorLng) * metersPerDegLat * cosAnchor
+        let northM = (input.latitude - anchorLat) * metersPerDegLat
+        let upM = input.elevationMeters - anchorElevationMeters
+
+        let cosCam = max(cos(cameraLat * .pi / 180.0), 0.01)
+        let camEast = (input.longitude - cameraLng) * metersPerDegLat * cosCam
+        let camNorth = (input.latitude - cameraLat) * metersPerDegLat
+        let distM = Float(hypot(camEast, camNorth))
+
+        let translation = matrix_float4x4(columns: (
+            SIMD4<Float>(1, 0, 0, 0),
+            SIMD4<Float>(0, 1, 0, 0),
+            SIMD4<Float>(0, 0, 1, 0),
+            SIMD4<Float>(Float(eastM), Float(upM), Float(northM), 1)
+        ))
+
+        let rotY = rotationY(input.yawRadians)
+        let rotX = rotationX(input.pitchRadians)
+        let rotZ = rotationZ(input.rollRadians)
+        let scaleM = simd_float4x4(diagonal: SIMD4<Float>(input.scale.x, input.scale.y, input.scale.z, 1))
+
+        var model = translation * rotY * rotX * rotZ * scaleM
+        if let local = input.localMatrix {
+            model = model * local
+        }
+        return (model, distM)
+    }
+
+    static func rotationY(_ radians: Float) -> simd_float4x4 {
+        let c = cos(radians)
+        let s = sin(radians)
+        return simd_float4x4(columns: (
+            SIMD4<Float>(c, 0, -s, 0),
+            SIMD4<Float>(0, 1, 0, 0),
+            SIMD4<Float>(s, 0, c, 0),
+            SIMD4<Float>(0, 0, 0, 1)
+        ))
+    }
+
+    static func rotationX(_ radians: Float) -> simd_float4x4 {
+        let c = cos(radians)
+        let s = sin(radians)
+        return simd_float4x4(columns: (
+            SIMD4<Float>(1, 0, 0, 0),
+            SIMD4<Float>(0, c, s, 0),
+            SIMD4<Float>(0, -s, c, 0),
+            SIMD4<Float>(0, 0, 0, 1)
+        ))
+    }
+
+    static func rotationZ(_ radians: Float) -> simd_float4x4 {
+        let c = cos(radians)
+        let s = sin(radians)
+        return simd_float4x4(columns: (
+            SIMD4<Float>(c, s, 0, 0),
+            SIMD4<Float>(-s, c, 0, 0),
+            SIMD4<Float>(0, 0, 1, 0),
+            SIMD4<Float>(0, 0, 0, 1)
+        ))
+    }
+
+    /// Converts a world point in ImmersiveMap flat space back to `(latitudeDegrees, longitudeDegrees)`.
+    static func geoCoordinate(fromFlatWorldXY xy: SIMD2<Float>,
+                              flatRenderPan: SIMD2<Double>,
+                              renderMapSize: Double) -> (latitude: Double, longitude: Double) {
+        let halfMap = max(renderMapSize * 0.5, 1e-9)
+        let xNorm = ImmersiveMapProjection.wrapNormalizedWorldX(
+            (Double(xy.x) + halfMap - flatRenderPan.x * halfMap) / max(renderMapSize, 1e-9)
+        )
+        let yMerc = Double(xy.y) / halfMap + flatRenderPan.y
+        let yNorm = ImmersiveMapProjection.clampNormalizedWorldY((1.0 - yMerc) * 0.5)
+        let latDeg = ImmersiveMapProjection.latitude(fromNormalizedWorldY: yNorm) * 180.0 / .pi
+        let lngDeg = ImmersiveMapProjection.longitude(fromNormalizedWorldX: xNorm) * 180.0 / .pi
+        return (latDeg, lngDeg)
+    }
+
+    /// Ray-sphere intersection returning positive hit distance `t`, or nil.
+    static func intersectRaySphere(origin ro: SIMD3<Float>,
+                                   direction rd: SIMD3<Float>,
+                                   center: SIMD3<Float>,
+                                   radius: Float) -> Float? {
+        guard radius > 0 else { return nil }
+        let oc = ro - center
+        let b = simd_dot(oc, rd)
+        let c = simd_dot(oc, oc) - radius * radius
+        let disc = b * b - c
+        guard disc >= 0 else { return nil }
+        let sqrtDisc = sqrt(disc)
+        let t0 = -b - sqrtDisc
+        if t0 >= 0 { return t0 }
+        let t1 = -b + sqrtDisc
+        return t1 >= 0 ? t1 : nil
+    }
+
+    /// Ray-AABB intersection returning positive entry distance `t`, or nil.
+    static func intersectRayAABB(origin ro: SIMD3<Float>,
+                                 direction rd: SIMD3<Float>,
+                                 minBounds: SIMD3<Float>,
+                                 maxBounds: SIMD3<Float>) -> Float? {
+        var tMin: Float = 0
+        var tMax: Float = .greatestFiniteMagnitude
+        for axis in 0..<3 {
+            let d = rd[axis]
+            let o = ro[axis]
+            if abs(d) < 1e-7 {
+                if o < minBounds[axis] || o > maxBounds[axis] {
+                    return nil
+                }
+            } else {
+                let invD = 1.0 / d
+                var t0 = (minBounds[axis] - o) * invD
+                var t1 = (maxBounds[axis] - o) * invD
+                if t0 > t1 { swap(&t0, &t1) }
+                tMin = max(tMin, t0)
+                tMax = min(tMax, t1)
+                if tMax < tMin { return nil }
+            }
+        }
+        return tMin >= 0 ? tMin : (tMax >= 0 ? tMax : nil)
+    }
+
+    /// Unified ray-pick pipeline:
+    /// props -> procedural buildings -> water tiles -> scene models -> ground.
+    static func pick(viewPoint: CGPoint,
+                     viewportSize: CGSize,
+                     frameState: EndurePickFrameState,
+                     instancedBatches: [String: EndureInstancedBatchPayload],
+                     buildingTiles: [String: EndureProceduralBuildingTilePayload],
+                     waterTiles: [String: EndureWaterTilePayload],
+                     elevationSampler: ((Double, Double) -> Double?)?,
+                     sceneModelHitTester: ((CGPoint, CGSize) -> (id: UInt64, coordinate: GeoCoordinate)?)?) -> EndurePickResult? {
+        guard frameState.isFlatMode, viewportSize.width > 0, viewportSize.height > 0 else {
+            return nil
+        }
+        let ndcX = Float(viewPoint.x / viewportSize.width) * 2.0 - 1.0
+        let ndcY = 1.0 - Float(viewPoint.y / viewportSize.height) * 2.0
+
+        let nearClip = frameState.inverseProjectionView * SIMD4<Float>(ndcX, ndcY, 0.0, 1.0)
+        let farClip = frameState.inverseProjectionView * SIMD4<Float>(ndcX, ndcY, 1.0, 1.0)
+        guard abs(nearClip.w) > 1e-7, abs(farClip.w) > 1e-7 else { return nil }
+
+        let nearWorld = SIMD3<Float>(nearClip.x, nearClip.y, nearClip.z) / nearClip.w
+        let farWorld = SIMD3<Float>(farClip.x, farClip.y, farClip.z) / farClip.w
+        let rayVec = farWorld - nearWorld
+        let rayLen = simd_length(rayVec)
+        guard rayLen > 1e-7 else { return nil }
+        let ro = nearWorld
+        let rd = rayVec / rayLen
+
+        // Helper to convert world distance to approximate ground metres at a latitude.
+        func worldUnitsPerMeter(lat: Double) -> Float {
+            Float(ImmersiveMapProjection.worldUnitsPerMeter(
+                latitudeRadians: lat * .pi / 180.0,
+                renderMapSize: frameState.renderMapSize
+            ))
+        }
+
+        // 1. Instanced props / kits / landmarks (highest priority).
+        var bestProp: (t: Float, result: EndurePickResult)?
+        for (batchKey, batch) in instancedBatches {
+            for instance in batch.instances {
+                let latRad = instance.latitude * .pi / 180.0
+                let lngRad = instance.longitude * .pi / 180.0
+                let xy = ImmersiveMapProjection.flatWorldPosition(
+                    latitude: latRad,
+                    longitude: lngRad,
+                    flatRenderPan: frameState.flatRenderPan,
+                    renderMapSize: frameState.renderMapSize
+                )
+                let upm = worldUnitsPerMeter(lat: instance.latitude)
+                let zScale = frameState.reliefStrength > 0.001 && frameState.reliefUnitsPerMetre > 0
+                    ? frameState.reliefUnitsPerMetre * frameState.reliefStrength
+                    : upm
+                let z = frameState.reliefStrength > 0.001 && frameState.reliefUnitsPerMetre > 0
+                    ? (Float(instance.elevationMeters) - frameState.reliefDatumMetres) * zScale
+                    : Float(instance.elevationMeters) * upm
+                let radiusWorld = max(instance.boundingRadiusMeters, 1.0) * upm
+                let center = SIMD3<Float>(xy.x, xy.y, z + radiusWorld * 0.5)
+                if let t = intersectRaySphere(origin: ro, direction: rd, center: center, radius: radiusWorld) {
+                    let distM = t / max(upm, 1e-9)
+                    if bestProp == nil || t < bestProp!.t {
+                        bestProp = (t, .prop(batchKey: batchKey,
+                                             assetId: batch.assetId,
+                                             instanceId: instance.id,
+                                             latitude: instance.latitude,
+                                             longitude: instance.longitude,
+                                             distanceMeters: distM))
+                    }
+                }
+            }
+        }
+        if let bestProp {
+            return bestProp.result
+        }
+
+        // 2. Procedural buildings (tile AABB pick spans).
+        var bestBuilding: (t: Float, result: EndurePickResult)?
+        for (tileKey, tile) in buildingTiles {
+            let latRad = tile.tileLat * .pi / 180.0
+            let lngRad = tile.tileLng * .pi / 180.0
+            let originXY = ImmersiveMapProjection.flatWorldPosition(
+                latitude: latRad,
+                longitude: lngRad,
+                flatRenderPan: frameState.flatRenderPan,
+                renderMapSize: frameState.renderMapSize
+            )
+            let upm = worldUnitsPerMeter(lat: tile.tileLat)
+            let zScale = frameState.reliefStrength > 0.001 && frameState.reliefUnitsPerMetre > 0
+                ? frameState.reliefUnitsPerMetre * frameState.reliefStrength
+                : upm
+            let zOffset = frameState.reliefStrength > 0.001 && frameState.reliefUnitsPerMetre > 0
+                ? -frameState.reliefDatumMetres * zScale
+                : 0
+            let cosLat = max(cos(latRad), 0.01)
+
+            for span in tile.buildingPickSpans {
+                // Local (+X east, +Y up, +Z north) -> World (+X east, +Y north, +Z up).
+                let minW = SIMD3<Float>(
+                    originXY.x + span.minMeters.x * upm,
+                    originXY.y + span.minMeters.z * upm,
+                    zOffset + span.minMeters.y * zScale
+                )
+                let maxW = SIMD3<Float>(
+                    originXY.x + span.maxMeters.x * upm,
+                    originXY.y + span.maxMeters.z * upm,
+                    zOffset + span.maxMeters.y * zScale
+                )
+                let lo = simd_min(minW, maxW)
+                let hi = simd_max(minW, maxW)
+                if let t = intersectRayAABB(origin: ro, direction: rd, minBounds: lo, maxBounds: hi) {
+                    let distM = t / max(upm, 1e-9)
+                    if bestBuilding == nil || t < bestBuilding!.t {
+                        let bLat = tile.tileLat + Double(span.centroidMeters.y) / 111_320.0
+                        let bLng = tile.tileLng + Double(span.centroidMeters.x) / (111_320.0 * cosLat)
+                        bestBuilding = (t, .proceduralBuilding(tileKey: tileKey,
+                                                               osmId: span.osmId,
+                                                               seed: span.seed,
+                                                               latitude: bLat,
+                                                               longitude: bLng,
+                                                               distanceMeters: distM))
+                    }
+                }
+            }
+        }
+        if let bestBuilding {
+            return bestBuilding.result
+        }
+
+        // 3. Water tiles.
+        if abs(rd.z) > 1e-6 {
+            let tPlane = -ro.z / rd.z
+            if tPlane >= 0 {
+                let hitWorld = ro + rd * tPlane
+                let geo = geoCoordinate(fromFlatWorldXY: SIMD2<Float>(hitWorld.x, hitWorld.y),
+                                        flatRenderPan: frameState.flatRenderPan,
+                                        renderMapSize: frameState.renderMapSize)
+                for (tileKey, water) in waterTiles {
+                    let upm = worldUnitsPerMeter(lat: water.originLat)
+                    let originXY = ImmersiveMapProjection.flatWorldPosition(
+                        latitude: water.originLat * .pi / 180.0,
+                        longitude: water.originLng * .pi / 180.0,
+                        flatRenderPan: frameState.flatRenderPan,
+                        renderMapSize: frameState.renderMapSize
+                    )
+                    if let bounds = computeWaterLocalBounds(water.vertices) {
+                        let minW = SIMD3<Float>(originXY.x + bounds.min.x * upm,
+                                                originXY.y + bounds.min.z * upm,
+                                                -100 * upm)
+                        let maxW = SIMD3<Float>(originXY.x + bounds.max.x * upm,
+                                                originXY.y + bounds.max.z * upm,
+                                                100 * upm)
+                        let lo = simd_min(minW, maxW)
+                        let hi = simd_max(minW, maxW)
+                        if hitWorld.x >= lo.x && hitWorld.x <= hi.x && hitWorld.y >= lo.y && hitWorld.y <= hi.y {
+                            let distM = tPlane / max(upm, 1e-9)
+                            return .water(tileKey: tileKey,
+                                          bodyTypes: water.bodyTypes,
+                                          latitude: geo.latitude,
+                                          longitude: geo.longitude,
+                                          distanceMeters: distM)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Engine scene models.
+        if let modelHit = sceneModelHitTester?(viewPoint, viewportSize) {
+            return .sceneModel(id: modelHit.id,
+                               latitude: modelHit.coordinate.latitude,
+                               longitude: modelHit.coordinate.longitude)
+        }
+
+        // 5. Ground plane intersection + terrain elevation query.
+        if abs(rd.z) > 1e-6 {
+            let tGround = -ro.z / rd.z
+            if tGround >= 0 {
+                let hit = ro + rd * tGround
+                let geo = geoCoordinate(fromFlatWorldXY: SIMD2<Float>(hit.x, hit.y),
+                                        flatRenderPan: frameState.flatRenderPan,
+                                        renderMapSize: frameState.renderMapSize)
+                let elev = elevationSampler?(geo.longitude, geo.latitude) ?? Double(frameState.reliefDatumMetres)
+                return .ground(latitude: geo.latitude,
+                               longitude: geo.longitude,
+                               elevationMeters: elev)
+            }
+        }
+        return nil
+    }
+
+    private static func computeWaterLocalBounds(_ data: Data) -> (min: SIMD3<Float>, max: SIMD3<Float>)? {
+        let stride = MemoryLayout<EndureWaterVertex>.stride
+        let count = data.count / stride
+        guard count > 0 else { return nil }
+        var lo = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+        var hi = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+        data.withUnsafeBytes { raw in
+            let ptr = raw.bindMemory(to: EndureWaterVertex.self)
+            for i in 0..<count {
+                let p = SIMD3<Float>(ptr[i].px, ptr[i].py, ptr[i].pz)
+                lo = simd_min(lo, p)
+                hi = simd_max(hi, p)
+            }
+        }
+        return (lo, hi)
+    }
+}

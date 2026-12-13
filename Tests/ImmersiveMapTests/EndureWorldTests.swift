@@ -1,0 +1,588 @@
+// Copyright (c) 2025-2026 Endure.
+// SPDX-License-Identifier: MIT
+
+@testable import ImmersiveMap
+import CoreGraphics
+import Metal
+import simd
+import XCTest
+
+final class EndureWorldTests: XCTestCase {
+    // MARK: - 1. Struct Layout Size & Alignment Parity Tests
+
+    func testUniformAndVertexStructLayoutParity() {
+        // Uniforms: strictly 16-byte aligned and matching EndureUniforms.h
+        XCTAssertEqual(MemoryLayout<EndureEnvironmentUniforms>.stride, 160)
+        XCTAssertEqual(MemoryLayout<EndureEnvironmentUniforms>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<EndureTileTransformUniforms>.stride, 160)
+        XCTAssertEqual(MemoryLayout<EndureTileTransformUniforms>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<EndureWeatherUniforms>.stride, 112)
+        XCTAssertEqual(MemoryLayout<EndureWeatherUniforms>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<EndureRouteUniforms>.stride, 48)
+        XCTAssertEqual(MemoryLayout<EndureRouteUniforms>.alignment, 16)
+
+        // Vertex & instance structs: exact tightly packed stream matching EndureVertexDescriptors
+        XCTAssertEqual(MemoryLayout<EndureBuildingVertex>.stride, 56)
+        XCTAssertEqual(MemoryLayout<EndureInstancedVertex>.stride, 36)
+        XCTAssertEqual(MemoryLayout<EndureInstanceRecord>.stride, 80)
+        XCTAssertEqual(MemoryLayout<EndureInstanceRecord>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<EndureWaterVertex>.stride, 40)
+        XCTAssertEqual(MemoryLayout<EndureRouteVertex>.stride, 36)
+        XCTAssertEqual(MemoryLayout<EndureVolumeVertex>.stride, 40)
+        XCTAssertEqual(MemoryLayout<EndureLightningVertex>.stride, 16)
+    }
+
+    // MARK: - 2. ReplacedBuildings Suppression & No-Double-Buildings Tests
+
+    func testReplacedBuildingsSupportsAppHiddenIdsAndProceduralCoveredTiles() {
+        var replaced = ReplacedBuildings.none
+        XCTAssertTrue(replaced.isEmpty)
+
+        // ModelArchive zoom-scoped IDs + appHiddenOsmIds union cleanly
+        replaced.formUnion(byMapTileZoom: [15: [101, 102]])
+        replaced.appHiddenOsmIds = [201, 202]
+        XCTAssertFalse(replaced.isEmpty)
+        XCTAssertEqual(replaced.allModelArchiveIds, [101, 102])
+        XCTAssertEqual(replaced.ids(forMapTileZoom: 15), [101, 102, 201, 202])
+        XCTAssertEqual(replaced.ids(forMapTileZoom: 14), [201, 202])
+        XCTAssertEqual(replaced.ids(forMapTileZoom: 16), [101, 102, 201, 202])
+
+        // Procedural covered tiles suppress exact tile, child tiles, and 4-quarter parents
+        let z15NW = Tile(x: 100, y: 200, z: 15)
+        let z15NE = Tile(x: 101, y: 200, z: 15)
+        let z15SW = Tile(x: 100, y: 201, z: 15)
+        let z15SE = Tile(x: 101, y: 201, z: 15)
+        let z14Parent = Tile(x: 50, y: 100, z: 14)
+        let z16Child = Tile(x: 200, y: 400, z: 16)
+        let z15Other = Tile(x: 999, y: 999, z: 15)
+
+        replaced.proceduralCoveredTiles.insert(z15NW)
+        XCTAssertTrue(replaced.isTileCoveredByProcedural(z15NW))
+        XCTAssertTrue(replaced.isTileCoveredByProcedural(z16Child), "Finer child tile of covered z15 must be suppressed")
+        XCTAssertFalse(replaced.isTileCoveredByProcedural(z15Other))
+        XCTAssertFalse(replaced.isTileCoveredByProcedural(z14Parent), "Parent with only 1 of 4 covered quarters stays partially visible")
+        XCTAssertEqual(replaced.visibleQuarterMask(for: z14Parent), 0b1110, "Quarter 0 (NW) is masked out while quarters 1-3 remain visible")
+
+        // Covering all 4 z15 children suppresses the z14 parent completely
+        replaced.proceduralCoveredTiles.formUnion([z15NE, z15SW, z15SE])
+        XCTAssertTrue(replaced.isTileCoveredByProcedural(z14Parent))
+        XCTAssertEqual(replaced.visibleQuarterMask(for: z14Parent), 0)
+    }
+
+    // MARK: - 3. Environment Sync & Weather Pacing Tests
+
+    func testEnvironmentSyncsSceneSettingsAndWeatherPacing() {
+        let base = ImmersiveMapSettings.day
+        let nightEnv = EndureEnvironmentSettings(
+            sunDirection: SIMD3<Float>(-0.5, 0.35, 0.78),
+            nightFactor: 1.0,
+            duskFactor: 0.2,
+            fogColor: SIMD3<Float>(0.05, 0.08, 0.14)
+        )
+        let synced = nightEnv.applying(to: base)
+        XCTAssertEqual(synced.scene.fog.horizonColor, nightEnv.fogColor)
+        XCTAssertEqual(synced.scene.groundFog.color, nightEnv.fogColor)
+        XCTAssertGreaterThan(synced.scene.light.direction.z, 0.2)
+        XCTAssertGreaterThan(synced.scene.starfield.brightnessMax, 0.9)
+
+        XCTAssertFalse(EndureWeatherSettings.clear.needsContinuousRendering)
+        XCTAssertTrue(EndureWeatherSettings(precipMode: .rain, precipIntensity: 0.6).needsContinuousRendering)
+        XCTAssertTrue(EndureWeatherSettings(cloudCover: 0.4).needsContinuousRendering)
+        XCTAssertTrue(EndureWeatherSettings(lightningFlash: 0.5).needsContinuousRendering)
+    }
+
+    // MARK: - 4. Unified Ray-Picking Priority & Geometry Tests
+
+    func testPickPriorityOrderPropsThenBuildingsThenWaterThenSceneModelsThenGround() {
+        let lat = 37.422
+        let lng = -122.084
+        let renderMapSize = 1024.0
+        let merc = ImmersiveMapProjection.worldMercator(latitude: lat * .pi / 180.0, longitude: lng * .pi / 180.0)
+        let flatPan = ImmersiveMapProjection.flatPan(fromCenterWorldMercator: merc)
+
+        // Straight-down orthographic camera centered at (0, 0, 10) looking at (0, 0, 0)
+        // Maps world x in [-1, 1], y in [-1, 1], z in [10, -10] to clip [-1, 1] x [-1, 1] x [0, 1]
+        let ortho = simd_float4x4(columns: (
+            SIMD4<Float>(1, 0, 0, 0),
+            SIMD4<Float>(0, 1, 0, 0),
+            SIMD4<Float>(0, 0, -0.05, 0),
+            SIMD4<Float>(0, 0, 0.5, 1)
+        ))
+        let frameState = EndurePickFrameState(
+            projectionView: ortho,
+            inverseProjectionView: ortho.inverse,
+            cameraEyeWorld: SIMD3<Float>(0, 0, 10),
+            flatRenderPan: flatPan,
+            renderMapSize: renderMapSize,
+            isFlatMode: true,
+            reliefDatumMetres: 0,
+            reliefStrength: 0,
+            reliefUnitsPerMetre: 0
+        )
+
+        let centerPoint = CGPoint(x: 50, y: 50)
+        let viewport = CGSize(width: 100, height: 100)
+
+        let propBatch = EndureInstancedBatchPayload(
+            batchKey: "trees",
+            assetId: "oak",
+            instances: [
+                EndureInstanceInput(id: "tree-42",
+                                    latitude: lat,
+                                    longitude: lng,
+                                    elevationMeters: 0,
+                                    boundingRadiusMeters: 25)
+            ],
+            revision: 1
+        )
+        let buildingTile = EndureProceduralBuildingTilePayload(
+            key: "15/5270/12708",
+            tile: Tile(x: 5270, y: 12708, z: 15),
+            tileLat: lat,
+            tileLng: lng,
+            vertices: Data(),
+            opaqueIndices: Data(),
+            contactIndices: Data(),
+            buildingPickSpans: [
+                EndureBuildingPickSpan(osmId: 987654,
+                                       seed: 0.42,
+                                       minMeters: SIMD3<Float>(-20, 0, -20),
+                                       maxMeters: SIMD3<Float>(20, 30, 20))
+            ],
+            revision: 1
+        )
+        let waterVerts: [EndureWaterVertex] = [
+            EndureWaterVertex(pos: SIMD3<Float>(-50, 0, -50), materialId: 16),
+            EndureWaterVertex(pos: SIMD3<Float>(50, 0, 50), materialId: 16)
+        ]
+        let waterData = waterVerts.withUnsafeBytes { Data($0) }
+        let waterTile = EndureWaterTilePayload(
+            key: "water-0",
+            originLat: lat,
+            originLng: lng,
+            vertices: waterData,
+            indices: Data(),
+            bodyTypes: ["lake"],
+            isDynamic: false,
+            revision: 1
+        )
+
+        // 1) Prop beats building, water, scene model, and ground
+        let hit1 = EndurePickMath.pick(
+            viewPoint: centerPoint,
+            viewportSize: viewport,
+            frameState: frameState,
+            instancedBatches: ["trees": propBatch],
+            buildingTiles: [buildingTile.key: buildingTile],
+            waterTiles: [waterTile.key: waterTile],
+            elevationSampler: { _, _ in 42.0 },
+            sceneModelHitTester: { _, _ in (id: 7, coordinate: GeoCoordinate(latitude: lat, longitude: lng)) }
+        )
+        if case let .prop(batchKey, assetId, instanceId, _, _, _) = hit1 {
+            XCTAssertEqual(batchKey, "trees")
+            XCTAssertEqual(assetId, "oak")
+            XCTAssertEqual(instanceId, "tree-42")
+        } else {
+            XCTFail("Expected prop hit first, got \(String(describing: hit1))")
+        }
+
+        // 2) Building beats water, scene model, and ground
+        let hit2 = EndurePickMath.pick(
+            viewPoint: centerPoint,
+            viewportSize: viewport,
+            frameState: frameState,
+            instancedBatches: [:],
+            buildingTiles: [buildingTile.key: buildingTile],
+            waterTiles: [waterTile.key: waterTile],
+            elevationSampler: { _, _ in 42.0 },
+            sceneModelHitTester: { _, _ in (id: 7, coordinate: GeoCoordinate(latitude: lat, longitude: lng)) }
+        )
+        if case let .proceduralBuilding(tileKey, osmId, seed, _, _, _) = hit2 {
+            XCTAssertEqual(tileKey, "15/5270/12708")
+            XCTAssertEqual(osmId, 987654)
+            XCTAssertEqual(seed, 0.42, accuracy: 1e-5)
+        } else {
+            XCTFail("Expected proceduralBuilding hit, got \(String(describing: hit2))")
+        }
+
+        // 3) Water beats scene model and ground
+        let hit3 = EndurePickMath.pick(
+            viewPoint: centerPoint,
+            viewportSize: viewport,
+            frameState: frameState,
+            instancedBatches: [:],
+            buildingTiles: [:],
+            waterTiles: [waterTile.key: waterTile],
+            elevationSampler: { _, _ in 42.0 },
+            sceneModelHitTester: { _, _ in (id: 7, coordinate: GeoCoordinate(latitude: lat, longitude: lng)) }
+        )
+        if case let .water(tileKey, bodyTypes, _, _, _) = hit3 {
+            XCTAssertEqual(tileKey, "water-0")
+            XCTAssertEqual(bodyTypes, ["lake"])
+        } else {
+            XCTFail("Expected water hit, got \(String(describing: hit3))")
+        }
+
+        // 4) Scene model beats ground
+        let hit4 = EndurePickMath.pick(
+            viewPoint: centerPoint,
+            viewportSize: viewport,
+            frameState: frameState,
+            instancedBatches: [:],
+            buildingTiles: [:],
+            waterTiles: [:],
+            elevationSampler: { _, _ in 42.0 },
+            sceneModelHitTester: { _, _ in (id: 7, coordinate: GeoCoordinate(latitude: lat, longitude: lng)) }
+        )
+        if case let .sceneModel(id, _, _) = hit4 {
+            XCTAssertEqual(id, 7)
+        } else {
+            XCTFail("Expected sceneModel hit, got \(String(describing: hit4))")
+        }
+
+        // 5) Ground fallback returns sampled elevation
+        let hit5 = EndurePickMath.pick(
+            viewPoint: centerPoint,
+            viewportSize: viewport,
+            frameState: frameState,
+            instancedBatches: [:],
+            buildingTiles: [:],
+            waterTiles: [:],
+            elevationSampler: { _, _ in 42.5 },
+            sceneModelHitTester: nil
+        )
+        if case let .ground(hitLat, hitLng, elev) = hit5 {
+            XCTAssertEqual(hitLat, lat, accuracy: 1e-3)
+            XCTAssertEqual(hitLng, lng, accuracy: 1e-3)
+            XCTAssertEqual(elev, 42.5, accuracy: 1e-4)
+        } else {
+            XCTFail("Expected ground hit, got \(String(describing: hit5))")
+        }
+    }
+
+    // MARK: - 5. Offscreen Metal GPU Render Verification (All Endure Pipelines)
+
+    func testOffscreenMetalRenderAllEndureWorldSubsystems() throws {
+        let device = try MetalTestEnvironment.requireDevice(needsReadback: true)
+        let bundle = try ImmersiveMapResourceBundle.bundle()
+        let library = try RendererSetup.makeLibrary(metalDevice: device, bundle: bundle)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+
+        let build = SharedGPUResourceBuild(device: device,
+                                           library: library,
+                                           resourceBundle: bundle,
+                                           pixelFormat: .bgra8Unorm,
+                                           sampleCount: 1)
+        let resources = EndureSharedResources.make(build)
+        let shadowFallback = FallbackDepthTexture.make(device: device,
+                                                       pixelFormat: ShadowCascadeAtlas.depthPixelFormat,
+                                                       arrayLength: ShadowCascadeAtlas.sliceCount,
+                                                       label: "TestShadowFallback")
+
+        let width = 128
+        let height = 128
+
+        let colorDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm,
+                                                                 width: width,
+                                                                 height: height,
+                                                                 mipmapped: false)
+        colorDesc.usage = [.renderTarget, .shaderRead]
+        colorDesc.storageMode = .shared
+        let colorTex = try XCTUnwrap(device.makeTexture(descriptor: colorDesc))
+        let postOutTex = try XCTUnwrap(device.makeTexture(descriptor: colorDesc))
+
+        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .mapDepthStencil,
+                                                                 width: width,
+                                                                 height: height,
+                                                                 mipmapped: false)
+        depthDesc.usage = [.renderTarget, .shaderRead]
+        depthDesc.storageMode = .private
+        let depthTex = try XCTUnwrap(device.makeTexture(descriptor: depthDesc))
+
+        // Build a synthetic facade atlas where alpha = 255 (glass) everywhere so night windows light up
+        let glassAtlas = EndureSharedResources.makeSolidRGBA8Texture(
+            device: device,
+            rgba: [120, 150, 190, 255],
+            label: "TestGlassAtlas"
+        )
+        let paletteTex = EndureSharedResources.makeSolidRGBA8Texture(
+            device: device,
+            rgba: [210, 195, 175, 255],
+            label: "TestPalette"
+        )
+
+        // Identity NDC ortho transform so local metres in [-10, 10] map straight to clip space
+        let ortho = simd_float4x4(columns: (
+            SIMD4<Float>(0.1, 0, 0, 0),
+            SIMD4<Float>(0, 0.1, 0, 0),
+            SIMD4<Float>(0, 0, 0.05, 0),
+            SIMD4<Float>(0, 0, 0.5, 1)
+        ))
+        var tileTransform = EndureTileTransformUniforms(
+            mvp: ortho,
+            modelToWorld: matrix_identity_float4x4,
+            cameraLocalPos: SIMD4<Float>(0, 2, -20, 1),
+            tileWorldOffset: SIMD4<Float>(0, 0, 0, 0)
+        )
+        // Night environment so lit windows, instanced night glow, pool lamps, and bloom are all exercised
+        var env = EndureEnvironmentSettings(
+            sunDirection: SIMD3<Float>(0.3, 0.6, 0.7),
+            nightFactor: 1.0,
+            sunColor: SIMD3<Float>(0.9, 0.85, 0.8),
+            duskFactor: 0.2,
+            ambientColor: SIMD3<Float>(0.25, 0.30, 0.42),
+            localHour: 21.0,
+            fogNearMeters: 500,
+            fogFarMeters: 2500,
+            snowDepthMeters: 0.15,
+            wetness: 0.5,
+            bloomStrength: 0.45,
+            ssaoStrength: 0.35,
+            lightningFlash: 0.4,
+            iceCover: 0.3,
+            windSpeedMps: 6.0,
+            swellHeightMeters: 1.2,
+            rainIntensity: 0.8,
+            cloudCover: 0.7
+        ).makeUniforms(frameTimeSeconds: 2.5)
+        var shadowUniform = ShadowUniform.disabled
+        var groundFogUniform = GroundFogUniform.disabled
+
+        // 1) Procedural building quad: bottom half = basement band (wallUv.y < 0), top half = lit night facade
+        let bldgVerts: [EndureBuildingVertex] = [
+            // Basement quad (x in [-8, -2], y in [-8, 0]) -> wallUv.y = -2.0 (basement band)
+            EndureBuildingVertex(pos: SIMD3<Float>(-8, -8, 0), normal: SIMD3<Float>(0, 0, -1), uv: SIMD2<Float>(0.5, 0.5), wallUv: SIMD2<Float>(1, -2.0), seedFacade: SIMD4<Float>(0.13, 1, 3.0, 0)),
+            EndureBuildingVertex(pos: SIMD3<Float>(-2, -8, 0), normal: SIMD3<Float>(0, 0, -1), uv: SIMD2<Float>(0.5, 0.5), wallUv: SIMD2<Float>(7, -2.0), seedFacade: SIMD4<Float>(0.13, 1, 3.0, 0)),
+            EndureBuildingVertex(pos: SIMD3<Float>(-2,  0, 0), normal: SIMD3<Float>(0, 0, -1), uv: SIMD2<Float>(0.5, 0.5), wallUv: SIMD2<Float>(7, -0.1), seedFacade: SIMD4<Float>(0.13, 1, 3.0, 0)),
+            EndureBuildingVertex(pos: SIMD3<Float>(-8,  0, 0), normal: SIMD3<Float>(0, 0, -1), uv: SIMD2<Float>(0.5, 0.5), wallUv: SIMD2<Float>(1, -0.1), seedFacade: SIMD4<Float>(0.13, 1, 3.0, 0)),
+            // Upper lit wall quad (x in [-8, -2], y in [0, 8]) -> wallUv.y in [1..9]
+            EndureBuildingVertex(pos: SIMD3<Float>(-8,  0, 0), normal: SIMD3<Float>(0, 0, -1), uv: SIMD2<Float>(0.5, 0.5), wallUv: SIMD2<Float>(0, 1.0), seedFacade: SIMD4<Float>(0.99, 2, 3.0, 0)),
+            EndureBuildingVertex(pos: SIMD3<Float>(-2,  0, 0), normal: SIMD3<Float>(0, 0, -1), uv: SIMD2<Float>(0.5, 0.5), wallUv: SIMD2<Float>(12, 1.0), seedFacade: SIMD4<Float>(0.99, 2, 3.0, 0)),
+            EndureBuildingVertex(pos: SIMD3<Float>(-2,  8, 0), normal: SIMD3<Float>(0, 0, -1), uv: SIMD2<Float>(0.5, 0.5), wallUv: SIMD2<Float>(12, 10.0), seedFacade: SIMD4<Float>(0.99, 2, 3.0, 0)),
+            EndureBuildingVertex(pos: SIMD3<Float>(-8,  8, 0), normal: SIMD3<Float>(0, 0, -1), uv: SIMD2<Float>(0.5, 0.5), wallUv: SIMD2<Float>(0, 10.0), seedFacade: SIMD4<Float>(0.99, 2, 3.0, 0))
+        ]
+        let bldgIndices: [UInt32] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]
+        let bldgVB = try XCTUnwrap(device.makeBuffer(bytes: bldgVerts, length: bldgVerts.count * MemoryLayout<EndureBuildingVertex>.stride))
+        let bldgIB = try XCTUnwrap(device.makeBuffer(bytes: bldgIndices, length: bldgIndices.count * MemoryLayout<UInt32>.stride))
+
+        // 2) Instanced night-lit kit prop in top-right quadrant (x in [2, 8], y in [2, 8])
+        let propVerts: [EndureInstancedVertex] = [
+            EndureInstancedVertex(pos: SIMD3<Float>(-3, -3, 0), normal: SIMD3<Float>(0, 0, -1), uv: SIMD2<Float>(0, 0), windFlex: 0.4),
+            EndureInstancedVertex(pos: SIMD3<Float>( 3, -3, 0), normal: SIMD3<Float>(0, 0, -1), uv: SIMD2<Float>(1, 0), windFlex: 0.4),
+            EndureInstancedVertex(pos: SIMD3<Float>( 3,  3, 0), normal: SIMD3<Float>(0, 0, -1), uv: SIMD2<Float>(1, 1), windFlex: 0.8),
+            EndureInstancedVertex(pos: SIMD3<Float>(-3,  3, 0), normal: SIMD3<Float>(0, 0, -1), uv: SIMD2<Float>(0, 1), windFlex: 0.8)
+        ]
+        let propIndices: [UInt32] = [0, 1, 2, 0, 2, 3]
+        var mirroredModel = matrix_identity_float4x4
+        mirroredModel.columns.0.x = -1.0 // mirrored instance (det < 0)
+        mirroredModel.columns.3 = SIMD4<Float>(5, 5, 0, 1)
+        let instRecs = [EndureInstanceRecord(model: mirroredModel,
+                                             tint: SIMD3<Float>(1, 1, 1),
+                                             flags: EndureInstanceRecord.flagNightLit | EndureInstanceRecord.flagWindFlex)]
+        let propVB = try XCTUnwrap(device.makeBuffer(bytes: propVerts, length: propVerts.count * MemoryLayout<EndureInstancedVertex>.stride))
+        let propIB = try XCTUnwrap(device.makeBuffer(bytes: propIndices, length: propIndices.count * MemoryLayout<UInt32>.stride))
+        let instBuf = try XCTUnwrap(device.makeBuffer(bytes: instRecs, length: MemoryLayout<EndureInstanceRecord>.stride))
+
+        // 3) Water quad (pool materialId = 17) in bottom-right quadrant (x in [2, 8], y in [-8, -2])
+        let waterVerts: [EndureWaterVertex] = [
+            EndureWaterVertex(pos: SIMD3<Float>(2, -8, 0), normal: SIMD3<Float>(0, 1, 0), materialId: 17),
+            EndureWaterVertex(pos: SIMD3<Float>(8, -8, 0), normal: SIMD3<Float>(0, 1, 0), materialId: 17),
+            EndureWaterVertex(pos: SIMD3<Float>(8, -2, 0), normal: SIMD3<Float>(0, 1, 0), materialId: 17),
+            EndureWaterVertex(pos: SIMD3<Float>(2, -2, 0), normal: SIMD3<Float>(0, 1, 0), materialId: 17)
+        ]
+        let waterVB = try XCTUnwrap(device.makeBuffer(bytes: waterVerts, length: waterVerts.count * MemoryLayout<EndureWaterVertex>.stride))
+        let waterIB = try XCTUnwrap(device.makeBuffer(bytes: propIndices, length: propIndices.count * MemoryLayout<UInt32>.stride))
+
+        // 4) Draped route ribbon across center (x in [-1, 1], y in [-9, 9])
+        let routeVerts: [EndureRouteVertex] = [
+            EndureRouteVertex(pos: SIMD3<Float>(-1, -9, -0.5), uv: SIMD2<Float>(-1, 0), color: SIMD4<Float>(0.2, 0.7, 1.0, 1)),
+            EndureRouteVertex(pos: SIMD3<Float>( 1, -9, -0.5), uv: SIMD2<Float>( 1, 0), color: SIMD4<Float>(0.2, 0.7, 1.0, 1)),
+            EndureRouteVertex(pos: SIMD3<Float>( 1,  9, -0.5), uv: SIMD2<Float>( 1, 1), color: SIMD4<Float>(0.2, 0.7, 1.0, 1)),
+            EndureRouteVertex(pos: SIMD3<Float>(-1,  9, -0.5), uv: SIMD2<Float>(-1, 1), color: SIMD4<Float>(0.2, 0.7, 1.0, 1))
+        ]
+        let routeVB = try XCTUnwrap(device.makeBuffer(bytes: routeVerts, length: routeVerts.count * MemoryLayout<EndureRouteVertex>.stride))
+        var routeUniforms = EndureRouteUniforms(
+            activeColor: SIMD4<Float>(0.2, 0.7, 1.0, 1.0),
+            remainingColor: SIMD4<Float>(0.7, 0.7, 0.8, 0.8),
+            glowParams: SIMD4<Float>(0.6, 0.35, 1.2, 0)
+        )
+
+        // 5) Weather uniforms (rain particles + clouds + lightning)
+        var weatherUniforms = EndureWeatherUniforms(
+            viewProj: ortho,
+            cameraPosAndMode: SIMD4<Float>(0, 0, 0, Float(EndurePrecipMode.rain.rawValue)),
+            cameraRightAndPower: SIMD4<Float>(1, 0, 0, 0.85),
+            cameraUpAndScale: SIMD4<Float>(0, 1, 0, 0.9)
+        )
+        let boltVerts = [
+            EndureLightningVertex(px: -4, py: 9, pz: -1, intensity: 1.0),
+            EndureLightningVertex(px:  4, py: -9, pz: -1, intensity: 1.0)
+        ]
+        let boltVB = try XCTUnwrap(device.makeBuffer(bytes: boltVerts, length: boltVerts.count * MemoryLayout<EndureLightningVertex>.stride))
+
+        // Encode World Pass
+        let cmdBuf = try XCTUnwrap(queue.makeCommandBuffer())
+        let worldPass = MTLRenderPassDescriptor()
+        worldPass.colorAttachments[0].texture = colorTex
+        worldPass.colorAttachments[0].loadAction = .clear
+        worldPass.colorAttachments[0].storeAction = .store
+        worldPass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        worldPass.depthAttachment.texture = depthTex
+        worldPass.depthAttachment.loadAction = .clear
+        worldPass.depthAttachment.storeAction = .store
+        worldPass.depthAttachment.clearDepth = 1.0
+        worldPass.stencilAttachment.texture = depthTex
+        worldPass.stencilAttachment.loadAction = .clear
+        worldPass.stencilAttachment.storeAction = .dontCare
+        worldPass.stencilAttachment.clearStencil = 0
+
+        let enc = try XCTUnwrap(cmdBuf.makeRenderCommandEncoder(descriptor: worldPass))
+        enc.setCullMode(.none)
+        enc.setDepthStencilState(resources.surfaceMaskState)
+        enc.setStencilReferenceValue(TileSourceStencilPriority.surfaceMaskBit)
+        enc.setFragmentBytes(&groundFogUniform, length: MemoryLayout<GroundFogUniform>.stride, index: 12)
+
+        // Draw procedural building (basement + upper facade)
+        enc.setRenderPipelineState(resources.buildingPipeline)
+        enc.setVertexBuffer(bldgVB, offset: 0, index: 0)
+        enc.setVertexBytes(&tileTransform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
+        enc.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
+        enc.setFragmentBytes(&tileTransform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
+        enc.setFragmentBytes(&shadowUniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
+        enc.setFragmentTexture(paletteTex, index: 0)
+        enc.setFragmentTexture(glassAtlas, index: 1)
+        enc.setFragmentTexture(shadowFallback, index: 2)
+        enc.drawIndexedPrimitives(type: .triangle, indexCount: bldgIndices.count, indexType: .uint32, indexBuffer: bldgIB, indexBufferOffset: 0)
+
+        // Draw instanced night-lit kit prop
+        enc.setRenderPipelineState(resources.instancedPipeline)
+        enc.setVertexBuffer(propVB, offset: 0, index: 0)
+        enc.setVertexBytes(&tileTransform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
+        enc.setVertexBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 2)
+        enc.setVertexBuffer(instBuf, offset: 0, index: 3)
+        enc.setFragmentTexture(resources.fallbackWhiteTexture, index: 0)
+        enc.setFragmentTexture(shadowFallback, index: 1)
+        enc.drawIndexedPrimitives(type: .triangle, indexCount: propIndices.count, indexType: .uint32, indexBuffer: propIB, indexBufferOffset: 0, instanceCount: 1)
+
+        // Draw water quad
+        enc.setDepthStencilState(resources.depthReadOnlyState)
+        enc.setRenderPipelineState(resources.waterPipeline)
+        enc.setVertexBuffer(waterVB, offset: 0, index: 0)
+        enc.setVertexBytes(&tileTransform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
+        enc.setFragmentTexture(shadowFallback, index: 0)
+        enc.drawIndexedPrimitives(type: .triangle, indexCount: propIndices.count, indexType: .uint32, indexBuffer: waterIB, indexBufferOffset: 0)
+
+        // Draw draped route
+        enc.setRenderPipelineState(resources.routePipeline)
+        enc.setVertexBuffer(routeVB, offset: 0, index: 0)
+        enc.setVertexBytes(&tileTransform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
+        enc.setFragmentBytes(&routeUniforms, length: MemoryLayout<EndureRouteUniforms>.stride, index: 1)
+        enc.drawIndexedPrimitives(type: .triangle, indexCount: propIndices.count, indexType: .uint32, indexBuffer: waterIB, indexBufferOffset: 0)
+
+        // Draw weather particles + lightning
+        enc.setRenderPipelineState(resources.precipPipeline)
+        enc.setVertexBytes(&weatherUniforms, length: MemoryLayout<EndureWeatherUniforms>.stride, index: 0)
+        enc.setVertexBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: 3600)
+
+        enc.setRenderPipelineState(resources.lightningPipeline)
+        enc.setVertexBuffer(boltVB, offset: 0, index: 0)
+        enc.setVertexBytes(&weatherUniforms, length: MemoryLayout<EndureWeatherUniforms>.stride, index: 1)
+        enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: boltVerts.count)
+        enc.endEncoding()
+
+        // Encode Bloom post-pass into postOutTex
+        let postPass = MTLRenderPassDescriptor()
+        postPass.colorAttachments[0].texture = postOutTex
+        postPass.colorAttachments[0].loadAction = .dontCare
+        postPass.colorAttachments[0].storeAction = .store
+        let postEnc = try XCTUnwrap(cmdBuf.makeRenderCommandEncoder(descriptor: postPass))
+        postEnc.setRenderPipelineState(resources.bloomPipeline)
+        postEnc.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
+        postEnc.setFragmentTexture(colorTex, index: 0)
+        postEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        postEnc.endEncoding()
+
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+
+        XCTAssertNil(cmdBuf.error, "Offscreen Endure Metal pass must complete with zero GPU errors")
+
+        // Read back rendered BGRA pixels and verify every quadrant rendered non-zero pixels
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        colorTex.getBytes(&pixels,
+                          bytesPerRow: width * 4,
+                          from: MTLRegionMake2D(0, 0, width, height),
+                          mipmapLevel: 0)
+
+        func regionBrightness(xRange: Range<Int>, yRange: Range<Int>) -> Int {
+            var sum = 0
+            for y in yRange {
+                for x in xRange {
+                    let o = (y * width + x) * 4
+                    sum += Int(pixels[o]) + Int(pixels[o + 1]) + Int(pixels[o + 2])
+                }
+            }
+            return sum
+        }
+
+        // Top-left (y 15..55, x 15..45): lit night building facade
+        let upperFacadeSum = regionBrightness(xRange: 16..<46, yRange: 16..<56)
+        // Bottom-left (y 72..112, x 16..46): darkened basement band (wallUv.y < 0, zero windows)
+        let basementSum = regionBrightness(xRange: 16..<46, yRange: 72..<112)
+        // Top-right (y 16..46, x 80..110): night-lit instanced kit prop
+        let instancedPropSum = regionBrightness(xRange: 80..<110, yRange: 16..<46)
+        // Bottom-right (y 80..110, x 80..110): pool water + caustics
+        let waterSum = regionBrightness(xRange: 80..<110, yRange: 80..<110)
+        // Center strip (y 20..108, x 60..68): draped 3D route ribbon
+        let routeSum = regionBrightness(xRange: 60..<68, yRange: 20..<108)
+
+        XCTAssertGreaterThan(basementSum, 0, "Basement band must render non-zero stone pixels")
+        XCTAssertGreaterThan(upperFacadeSum, 0, "Building facade must render non-zero pixels")
+        XCTAssertGreaterThan(instancedPropSum, 0, "Night-lit instanced kit prop must render non-zero pixels")
+        XCTAssertGreaterThan(waterSum, 0, "Pool water quad must render non-zero pixels")
+        XCTAssertGreaterThan(routeSum, 0, "Draped route ribbon must render non-zero pixels")
+
+        // Also verify bloom output texture has non-zero pixels
+        var postPixels = [UInt8](repeating: 0, count: width * height * 4)
+        postOutTex.getBytes(&postPixels,
+                            bytesPerRow: width * 4,
+                            from: MTLRegionMake2D(0, 0, width, height),
+                            mipmapLevel: 0)
+        let postSum = postPixels.reduce(0) { $0 + Int($1) }
+        XCTAssertGreaterThan(postSum, 0, "Bloom post pass must output non-zero pixels")
+    }
+
+    // MARK: - 6. Geometry Builder Unit Tests
+
+    func testDrapedRouteAndOverlayVolumeBuilders() {
+        let route = EndureDrapedRoute(
+            id: "r1",
+            points: [
+                EndureDrapedRoutePoint(latitude: 37.420, longitude: -122.084),
+                EndureDrapedRoutePoint(latitude: 37.421, longitude: -122.083),
+                EndureDrapedRoutePoint(latitude: 37.422, longitude: -122.084)
+            ],
+            widthMeters: 10
+        )
+        let builtRoute = EndureGeometryBuilders.buildDrapedRouteMesh(route: route) { _, _ in 120.0 }
+        XCTAssertNotNil(builtRoute)
+        XCTAssertEqual(builtRoute?.vertices.count, 6)
+        XCTAssertEqual(builtRoute?.indices.count, 12)
+        // Terrain elevation (120m) + default offset (0.45m)
+        XCTAssertEqual(builtRoute?.vertices.first?.py ?? 0, 120.45, accuracy: 0.01)
+
+        let volumes: [EndureOverlayVolume] = [
+            EndureOverlayVolume(id: "fire", latitude: 37.42, longitude: -122.08, kind: .wildfireHotspot(frp: 4.0), color: SIMD4<Float>(1, 0.3, 0.05, 0.9)),
+            EndureOverlayVolume(id: "perim", latitude: 37.42, longitude: -122.08, kind: .firePerimeter(radiusMeters: 200), color: SIMD4<Float>(1, 0.2, 0.0, 0.6)),
+            EndureOverlayVolume(id: "aqi", latitude: 37.421, longitude: -122.08, kind: .aqiColumn(aqi: 150, heightMeters: 90), color: SIMD4<Float>(0.9, 0.2, 0.2, 0.7)),
+            EndureOverlayVolume(id: "smoke", latitude: 37.422, longitude: -122.08, kind: .smokePlume(heightMeters: 250, radiusMeters: 60), color: SIMD4<Float>(0.4, 0.4, 0.42, 0.5))
+        ]
+        let builtVol = EndureGeometryBuilders.buildOverlayVolumesMesh(volumes: volumes) { _, _ in 50.0 }
+        XCTAssertNotNil(builtVol)
+        XCTAssertGreaterThan(builtVol?.vertices.count ?? 0, 100)
+        // Wildfire hotspot with frp=4.0 must reach 50 + 4*50 = 250m height (or smoke plume 50+250=300m)
+        let maxY = builtVol?.vertices.map(\.py).max() ?? 0
+        XCTAssertGreaterThanOrEqual(maxY, 250.0)
+    }
+}

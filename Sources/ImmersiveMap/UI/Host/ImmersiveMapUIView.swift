@@ -83,6 +83,7 @@ public class ImmersiveMapUIView: UIView {
          pinsController: ImmersiveMapPinsController?,
          sceneModelsController: ImmersiveMapSceneModelsController? = nil,
          terrainController: ImmersiveMapTerrainController? = nil,
+         endureController: ImmersiveMapEndureController? = nil,
          cameraPosition: ImmersiveMapCameraPosition?,
          cameraController: ImmersiveMapCameraController?,
          selectionController: ImmersiveMapSelectionController?,
@@ -107,6 +108,7 @@ public class ImmersiveMapUIView: UIView {
                                     frameRenderedAction: frameRenderedAction,
                                     terrainSurroundingsAction: terrainSurroundingsAction,
                                     reliefLoadedAction: reliefLoadedAction)
+        hostRuntime.syncEndureController(endureController)
         hostRuntime.updateAnnotationContent(annotationContent)
     }
 
@@ -161,6 +163,7 @@ public class ImmersiveMapUIView: UIView {
                 layersController: ImmersiveMapLayersController? = nil,
                 tileGridController: ImmersiveMapTileGridController? = nil,
                 terrainController: ImmersiveMapTerrainController? = nil,
+                endureController: ImmersiveMapEndureController? = nil,
                 cameraController: ImmersiveMapCameraController?,
                 selectionController: ImmersiveMapSelectionController?,
                 pinTapAction: ((ImmersiveMapPinTapEvent) -> Void)?,
@@ -179,6 +182,7 @@ public class ImmersiveMapUIView: UIView {
                            layersController: layersController,
                            tileGridController: tileGridController,
                            terrainController: terrainController,
+                           endureController: endureController,
                            cameraController: cameraController,
                            selectionController: selectionController,
                            pinTapAction: pinTapAction,
@@ -228,6 +232,7 @@ public class ImmersiveMapUIView: UIView {
                             pinsController: ImmersiveMapPinsController?,
                             sceneModelsController: ImmersiveMapSceneModelsController?,
                             terrainController: ImmersiveMapTerrainController? = nil,
+                            endureController: ImmersiveMapEndureController? = nil,
                             cameraPosition: ImmersiveMapCameraPosition?,
                             cameraController: ImmersiveMapCameraController?,
                             selectionController: ImmersiveMapSelectionController?,
@@ -242,6 +247,7 @@ public class ImmersiveMapUIView: UIView {
                            pinsController: pinsController,
                            sceneModelsController: sceneModelsController,
                            terrainController: terrainController,
+                           endureController: endureController,
                            cameraController: cameraController,
                            selectionController: selectionController,
                            pinTapAction: pinTapAction,

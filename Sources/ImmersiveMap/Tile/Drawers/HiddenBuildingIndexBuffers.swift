@@ -95,6 +95,13 @@ final class HiddenBuildingIndexBuffers {
         }
 
         let extruded = tile.tileBuffers.extruded
+        let visibleQuarterMask = replacedBuildings.visibleQuarterMask(for: tile.tile)
+        if visibleQuarterMask == 0 {
+            entries[key] = Entry(tile: tile, generation: generation, runs: [], indices: .none)
+            sweepIfNeeded()
+            return .none
+        }
+
         let zoom = tile.tile.z
         let hiddenIDs: Set<UInt64>
         if let known = hiddenIDsByZoom[zoom] {
@@ -103,7 +110,27 @@ final class HiddenBuildingIndexBuffers {
             hiddenIDs = replacedBuildings.ids(forMapTileZoom: zoom)
             hiddenIDsByZoom[zoom] = hiddenIDs
         }
-        let runs = extruded.indexRuns(hiding: hiddenIDs)
+        var runs = extruded.indexRuns(hiding: hiddenIDs)
+        if visibleQuarterMask != TileQuarters.all,
+           extruded.quarterIndexStarts.count == TileQuarters.count + 1 {
+            let allowedQuarterRuns = TileQuarters.runs(starts: extruded.quarterIndexStarts,
+                                                       whole: 0..<extruded.indicesCount,
+                                                       mask: visibleQuarterMask)
+            if let existingRuns = runs {
+                var clipped: [Range<Int>] = []
+                for qRun in allowedQuarterRuns {
+                    for run in existingRuns {
+                        let overlap = run.clamped(to: qRun)
+                        if overlap.isEmpty == false {
+                            clipped.append(overlap)
+                        }
+                    }
+                }
+                runs = clipped
+            } else {
+                runs = allowedQuarterRuns
+            }
+        }
         if let known = entry, known.runs == runs {
             // Another set of hidden buildings that takes the same ones out
             // of this tile: its working buffer stands.

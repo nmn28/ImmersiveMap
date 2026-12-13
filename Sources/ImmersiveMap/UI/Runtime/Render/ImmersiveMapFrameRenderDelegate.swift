@@ -46,5 +46,6 @@ final class ImmersiveMapFrameRenderDelegate: ImmersiveMapRenderDriverFrameDelega
 
     private func prepareRenderLoopFrame(currentTime: CFTimeInterval) {
         cameraAnimationRuntime.advanceAnimationsIfNeeded(currentTime: currentTime)
+        renderRuntime.invokeBeforeFrame(timestamp: currentTime)
     }
 }

@@ -53,6 +53,10 @@ final class ImmersiveMapHostRuntime {
         createRenderer(settings: settings,
                        cameraPosition: initialCameraPosition)
         runtimeGraph.cameraRuntime.syncPitchControlValue()
+        runtimeGraph.endureRuntime.onEnvironmentSettingsChanged = { [weak self] _ in
+            guard let self else { return }
+            self.applySettings(self.runtimeGraph.cameraRuntime.currentSettings)
+        }
         subscribeToPowerStateNotifications()
         subscribeToArchiveDepthChanges()
     }
@@ -133,6 +137,7 @@ final class ImmersiveMapHostRuntime {
                 layersController: ImmersiveMapLayersController? = nil,
                 tileGridController: ImmersiveMapTileGridController? = nil,
                 terrainController: ImmersiveMapTerrainController? = nil,
+                endureController: ImmersiveMapEndureController? = nil,
                 cameraController: ImmersiveMapCameraController?,
                 selectionController: ImmersiveMapSelectionController?,
                 pinTapAction: ((ImmersiveMapPinTapEvent) -> Void)?,
@@ -162,6 +167,7 @@ final class ImmersiveMapHostRuntime {
                         reliefLoadedAction: reliefLoadedAction)
         syncLayersController(layersController)
         syncTileGridController(tileGridController)
+        syncEndureController(endureController)
         syncTourVideoRecorder(tourVideoRecorder)
         updateAnnotationContent(annotationContent)
         runtimeGraph.cameraCommandHandler.applyCameraPosition(cameraPosition)
@@ -181,6 +187,15 @@ final class ImmersiveMapHostRuntime {
     func syncTileGridController(_ tileGridController: ImmersiveMapTileGridController?) {
         runtimeGraph.tileGridRuntime.attachController(tileGridController,
                                                       renderRuntime: runtimeGraph.renderRuntime)
+    }
+
+    /// Attaches the Endure 3D World controller (`ImmersiveMapEndureController`),
+    /// nil when not used.
+    func syncEndureController(_ endureController: ImmersiveMapEndureController?) {
+        runtimeGraph.endureRuntime.attachController(endureController,
+                                                    renderRuntime: runtimeGraph.renderRuntime,
+                                                    viewportRuntime: runtimeGraph.viewportRuntime,
+                                                    sceneModelSelection: runtimeGraph.sceneModelSelection)
     }
 
     func updateAnnotationContent(_ annotationContent: AnnotationViewContent?) {
@@ -221,6 +236,7 @@ final class ImmersiveMapHostRuntime {
                         reliefLoadedAction: nil)
         syncLayersController(nil)
         syncTileGridController(nil)
+        syncEndureController(nil)
         syncTourVideoRecorder(nil)
         updateAnnotationContent(nil)
     }
@@ -233,8 +249,10 @@ final class ImmersiveMapHostRuntime {
         // The debug panel's live edits ride on top: SwiftUI re-sends the app's
         // own value on every update of the hierarchy, which would otherwise
         // revert a slider as soon as anything else on screen changed.
-        let settings = (runtimeGraph.debugPanelRuntime?.applyingOverrides(to: settings) ?? settings)
-            .resolvingArchiveDepth()
+        let settings = runtimeGraph.endureRuntime.applyingEnvironmentOverride(
+            to: (runtimeGraph.debugPanelRuntime?.applyingOverrides(to: settings) ?? settings)
+                .resolvingArchiveDepth()
+        )
         let currentSettings = runtimeGraph.cameraRuntime.currentSettings
         guard currentSettings != settings else {
             return
@@ -397,6 +415,7 @@ final class ImmersiveMapHostRuntime {
         self.renderer = renderer
         runtimeGraph.renderRuntime.attachRenderer(renderer)
         runtimeGraph.terrainRuntime.attachStore(renderer.groundReliefStore)
+        runtimeGraph.endureRuntime.attachReliefStore(renderer.groundReliefStore)
         runtimeGraph.pinRuntime.markSnapshotDirty()
         runtimeGraph.sceneModelRuntime.markSnapshotDirty()
         requestFrame()
@@ -432,6 +451,7 @@ final class ImmersiveMapHostRuntime {
         pendingRendererCreation = nil
         renderer?.prepareForDiscard()
         runtimeGraph.terrainRuntime.detachStore()
+        runtimeGraph.endureRuntime.attachReliefStore(nil)
         runtimeGraph.renderRuntime.detachRenderer()
         renderer = nil
         runtimeGraph.cameraRuntime.clearRenderCamera()
@@ -451,6 +471,7 @@ final class ImmersiveMapHostRuntime {
             detachedGraph.layerRuntime.detachController()
             detachedGraph.tileGridRuntime.detachController()
             detachedGraph.terrainRuntime.detachController()
+            detachedGraph.endureRuntime.detachController(renderRuntime: detachedGraph.renderRuntime)
             detachedGraph.cameraRuntime.detachController()
             detachedGraph.selectionHandler.syncController(nil)
             detachedGraph.renderRuntime.stop()

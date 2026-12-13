@@ -35,6 +35,7 @@ public struct ImmersiveMapView: View {
     private var layersController: ImmersiveMapLayersController?
     private var tileGridController: ImmersiveMapTileGridController?
     private var terrainController: ImmersiveMapTerrainController?
+    private var endureController: ImmersiveMapEndureController?
     private var cameraController: ImmersiveMapCameraController?
     private var cameraUIControls: CameraUIControls?
     /// The controller the camera buttons drive when the app attaches none:
@@ -98,6 +99,7 @@ public struct ImmersiveMapView: View {
                                         layersController: layersController,
                                         tileGridController: tileGridController,
                                         terrainController: terrainController,
+                                        endureController: endureController,
                                         cameraPosition: cameraPosition,
                                         cameraController: cameraController,
                                         selectionController: selectionController,
@@ -140,6 +142,7 @@ private struct ImmersiveMapUIViewRepresentable: UIViewRepresentable {
     let layersController: ImmersiveMapLayersController?
     let tileGridController: ImmersiveMapTileGridController?
     let terrainController: ImmersiveMapTerrainController?
+    let endureController: ImmersiveMapEndureController?
     let cameraPosition: ImmersiveMapCameraPosition?
     let cameraController: ImmersiveMapCameraController?
     let selectionController: ImmersiveMapSelectionController?
@@ -162,6 +165,7 @@ private struct ImmersiveMapUIViewRepresentable: UIViewRepresentable {
                                        pinsController: pinsController,
                                        sceneModelsController: sceneModelsController,
                                        terrainController: terrainController,
+                                       endureController: endureController,
                                        cameraPosition: cameraPosition,
                                        cameraController: cameraController,
                                        selectionController: selectionController,
@@ -179,6 +183,7 @@ private struct ImmersiveMapUIViewRepresentable: UIViewRepresentable {
                                         pinsController: pinsController,
                                         sceneModelsController: sceneModelsController,
                                         terrainController: terrainController,
+                                        endureController: endureController,
                                         cameraPosition: cameraPosition,
                                         cameraController: cameraController,
                                         selectionController: selectionController,
@@ -199,6 +204,7 @@ private struct ImmersiveMapUIViewRepresentable: UIViewRepresentable {
                       layersController: layersController,
                       tileGridController: tileGridController,
                       terrainController: terrainController,
+                      endureController: endureController,
                       cameraController: cameraController,
                       selectionController: selectionController,
                       pinTapAction: pinTapAction,
@@ -225,6 +231,7 @@ private struct ImmersiveMapUIViewRepresentable: NSViewRepresentable {
     let layersController: ImmersiveMapLayersController?
     let tileGridController: ImmersiveMapTileGridController?
     let terrainController: ImmersiveMapTerrainController?
+    let endureController: ImmersiveMapEndureController?
     let cameraPosition: ImmersiveMapCameraPosition?
     let cameraController: ImmersiveMapCameraController?
     let selectionController: ImmersiveMapSelectionController?
@@ -247,6 +254,7 @@ private struct ImmersiveMapUIViewRepresentable: NSViewRepresentable {
                                        pinsController: pinsController,
                                        sceneModelsController: sceneModelsController,
                                        terrainController: terrainController,
+                                       endureController: endureController,
                                        cameraPosition: cameraPosition,
                                        cameraController: cameraController,
                                        selectionController: selectionController,
@@ -264,6 +272,7 @@ private struct ImmersiveMapUIViewRepresentable: NSViewRepresentable {
                                         pinsController: pinsController,
                                         sceneModelsController: sceneModelsController,
                                         terrainController: terrainController,
+                                        endureController: endureController,
                                         cameraPosition: cameraPosition,
                                         cameraController: cameraController,
                                         selectionController: selectionController,
@@ -284,6 +293,7 @@ private struct ImmersiveMapUIViewRepresentable: NSViewRepresentable {
                       layersController: layersController,
                       tileGridController: tileGridController,
                       terrainController: terrainController,
+                      endureController: endureController,
                       cameraController: cameraController,
                       selectionController: selectionController,
                       pinTapAction: pinTapAction,
@@ -356,6 +366,16 @@ public extension ImmersiveMapView {
     func terrainController(_ controller: ImmersiveMapTerrainController?) -> ImmersiveMapView {
         var view = self
         view.terrainController = controller
+        return view
+    }
+
+    /// Attaches the Endure 3D World controller owning native Metal procedural
+    /// buildings, instanced kits/props/landmarks, 4-regime water & ice, GPU weather,
+    /// terrain-draped routes, overlay volumes, and unified ray-picking.
+    /// See ``ImmersiveMapEndureController``.
+    func endureController(_ controller: ImmersiveMapEndureController?) -> ImmersiveMapView {
+        var view = self
+        view.endureController = controller
         return view
     }
 

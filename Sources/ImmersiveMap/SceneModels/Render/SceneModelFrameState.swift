@@ -25,24 +25,99 @@ struct ReplacedBuildings: Equatable {
 
     /// Left out of the map tiles of one zoom, by that zoom.
     var byMapTileZoom: [Int: Set<UInt64>] = [:]
+    /// Building OSM feature IDs hidden explicitly by the app (for example,
+    /// replaced by procedural landmarks, kit buildings, or user overrides).
+    var appHiddenOsmIds: Set<UInt64> = []
+    /// Map tiles whose plain building extrusions are atomically replaced by
+    /// loaded procedural building tiles (zero double buildings).
+    var proceduralCoveredTiles: Set<Tile> = []
 
     var isEmpty: Bool {
         byMapTileZoom.values.allSatisfy(\.isEmpty)
+            && appHiddenOsmIds.isEmpty
+            && proceduralCoveredTiles.isEmpty
+    }
+
+    /// All OSM IDs replaced by `ModelArchive` tiles across every zoom level.
+    var allModelArchiveIds: Set<UInt64> {
+        var result: Set<UInt64> = []
+        for ids in byMapTileZoom.values {
+            result.formUnion(ids)
+        }
+        return result
     }
 
     /// The ids left out of a map tile of `zoom`: the list of that zoom, and
     /// for a tile deeper than every list the deepest one, since the tiles
     /// below the archive's deepest carry the same one feature per element.
     /// A shallower tile with no list of its own takes none: its ids are
-    /// groups the deeper lists know nothing of.
+    /// groups the deeper lists know nothing of. `appHiddenOsmIds` are always
+    /// included across every zoom.
     func ids(forMapTileZoom zoom: Int) -> Set<UInt64> {
+        var result: Set<UInt64>
         if let exact = byMapTileZoom[zoom] {
-            return exact
+            result = exact
+        } else if let deepest = byMapTileZoom.keys.max(), zoom > deepest {
+            result = byMapTileZoom[deepest] ?? []
+        } else {
+            result = []
         }
-        if let deepest = byMapTileZoom.keys.max(), zoom > deepest {
-            return byMapTileZoom[deepest] ?? []
+        if appHiddenOsmIds.isEmpty == false {
+            result.formUnion(appHiddenOsmIds)
         }
-        return []
+        return result
+    }
+
+    /// True when `tile` is completely covered by one or more procedural
+    /// building tiles (exact match, ancestor match, or all four child quarters).
+    func isTileCoveredByProcedural(_ tile: Tile) -> Bool {
+        guard proceduralCoveredTiles.isEmpty == false else {
+            return false
+        }
+        if proceduralCoveredTiles.contains(tile) {
+            return true
+        }
+        for covered in proceduralCoveredTiles {
+            if covered.z < tile.z, tile.findParentTile(atZoom: covered.z) == covered {
+                return true
+            }
+        }
+        if tile.z < ImmersiveMapTileID.maximumZoom {
+            var coveredQuarters = 0
+            for quarter in 0..<TileQuarters.count {
+                let child = TileQuarters.child(of: tile, quarter: quarter)
+                if proceduralCoveredTiles.contains(child) {
+                    coveredQuarters += 1
+                }
+            }
+            if coveredQuarters == TileQuarters.count {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns a 4-bit mask of quarters (`TileQuarters`) of `tile` that are
+    /// NOT covered by procedural building tiles (`TileQuarters.all` when none
+    /// of its children are covered, `0` when all four are covered).
+    func visibleQuarterMask(for tile: Tile) -> UInt8 {
+        guard proceduralCoveredTiles.isEmpty == false else {
+            return TileQuarters.all
+        }
+        if isTileCoveredByProcedural(tile) {
+            return 0
+        }
+        guard tile.z < ImmersiveMapTileID.maximumZoom else {
+            return TileQuarters.all
+        }
+        var mask: UInt8 = 0
+        for quarter in 0..<TileQuarters.count {
+            let child = TileQuarters.child(of: tile, quarter: quarter)
+            if proceduralCoveredTiles.contains(child) == false {
+                mask |= UInt8(1 << quarter)
+            }
+        }
+        return mask
     }
 
     mutating func formUnion(byMapTileZoom other: [Int: Set<UInt64>]) {

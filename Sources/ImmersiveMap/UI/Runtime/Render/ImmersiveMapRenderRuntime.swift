@@ -13,6 +13,9 @@ package final class ImmersiveMapRenderRuntime {
     /// The app's `onFrameRendered` action, if any. Called on the main thread
     /// from the display-link callback, after the frame committed.
     private var frameRenderedAction: ((ImmersiveMapRenderedFrame) -> Void)?
+    /// The Endure controller's `onBeforeFrame` callback invoked on the main thread
+    /// inside the ProMotion display-link tick right before rendering.
+    private var beforeFrameAction: ((Double) -> Void)?
     /// The app's `onTerrainSurroundingsChange` action, if any, called on the
     /// main thread after a frame whose reading differs from the last one
     /// delivered, and after the first frame.
@@ -61,6 +64,15 @@ package final class ImmersiveMapRenderRuntime {
 
     func setFrameRenderedAction(_ action: ((ImmersiveMapRenderedFrame) -> Void)?) {
         frameRenderedAction = action
+    }
+
+    func setBeforeFrameAction(_ action: ((Double) -> Void)?) {
+        beforeFrameAction = action
+    }
+
+    @MainActor
+    func invokeBeforeFrame(timestamp: Double) {
+        beforeFrameAction?(timestamp)
     }
 
     /// An action set where there was none hears the current reading with
@@ -117,6 +129,11 @@ package final class ImmersiveMapRenderRuntime {
 
     func setInteractionRenderingActive(_ isActive: Bool) {
         driver.setActivity(.interaction,
+                           active: isActive)
+    }
+
+    func setEndureContinuousRenderingActive(_ isActive: Bool) {
+        driver.setActivity(.endureContinuous,
                            active: isActive)
     }
 

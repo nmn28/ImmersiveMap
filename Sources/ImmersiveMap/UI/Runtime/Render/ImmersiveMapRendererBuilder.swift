@@ -14,6 +14,7 @@ final class ImmersiveMapRendererBuilder {
     private let layerRuntime: ImmersiveMapLayerRuntime
     private let tileGridRuntime: ImmersiveMapTileGridRuntime
     private let terrainRuntime: ImmersiveMapTerrainRuntime
+    private let endureRuntime: ImmersiveMapEndureRuntime
     private let renderRuntime: ImmersiveMapRenderRuntime
     private let selectionHandler: ImmersiveMapSelectionHandler
     private let debugOverlayControls: DebugOverlayControlState
@@ -28,6 +29,7 @@ final class ImmersiveMapRendererBuilder {
          layerRuntime: ImmersiveMapLayerRuntime,
          tileGridRuntime: ImmersiveMapTileGridRuntime,
          terrainRuntime: ImmersiveMapTerrainRuntime,
+         endureRuntime: ImmersiveMapEndureRuntime,
          renderRuntime: ImmersiveMapRenderRuntime,
          selectionHandler: ImmersiveMapSelectionHandler,
          debugOverlayControls: DebugOverlayControlState,
@@ -41,6 +43,7 @@ final class ImmersiveMapRendererBuilder {
         self.layerRuntime = layerRuntime
         self.tileGridRuntime = tileGridRuntime
         self.terrainRuntime = terrainRuntime
+        self.endureRuntime = endureRuntime
         self.renderRuntime = renderRuntime
         self.selectionHandler = selectionHandler
         self.debugOverlayControls = debugOverlayControls
@@ -67,6 +70,7 @@ final class ImmersiveMapRendererBuilder {
                                      sceneModelSource: sceneModelRuntime,
                                      layerSource: layerRuntime,
                                      tileGridSource: tileGridRuntime,
+                                     endureSource: endureRuntime,
                                      styleRuntime: styleRuntime,
                                      settings: settings,
                                      debugOverlayControls: debugOverlayControls,

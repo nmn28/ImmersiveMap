@@ -55,6 +55,8 @@ final class RenderPersistentContext {
     /// The tile grid: where the frame reads the app's side of it from, and
     /// its pipelines (`TileGridRenderSubsystem`).
     let tileGridSource: TileGridRenderSource
+    /// Endure 3D world content source (`EndureWorldRenderSubsystem`).
+    let endureSource: EndureRenderSource
 
     // MARK: - Pin and Debug Resources
 
@@ -77,6 +79,7 @@ final class RenderPersistentContext {
          sceneModelSource: SceneModelRenderSource,
          layerSource: LayerRenderSource,
          tileGridSource: TileGridRenderSource = EmptyTileGridRenderSource(),
+         endureSource: EndureRenderSource = EmptyEndureRenderSource(),
          styleRuntime: MapStyleRuntime,
          config: ImmersiveMapSettings,
          eventSink: RenderFrameEventSink,
@@ -136,6 +139,7 @@ final class RenderPersistentContext {
         self.treeModelStore.eventSink = eventSink
         self.layerSource = layerSource
         self.tileGridSource = tileGridSource
+        self.endureSource = endureSource
         self.layerMeshStore = LayerMeshStore(device: metal.device)
         self.layerMeshStore.eventSink = eventSink
 
