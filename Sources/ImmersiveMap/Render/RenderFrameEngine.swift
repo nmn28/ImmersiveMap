@@ -545,6 +545,7 @@ final class RenderFrameEngine {
                             planningZoom: cameraFrameState.planningZoom,
                             terrainFollowReport: renderCamera.lastTerrainFollowReport,
                             terrainSurroundings: terrainSurroundings,
+                            nightFactor: persistentContext.endureSource.currentNightFactor(),
                             resolvedPresentation: resolvedPresentation,
                             visibleContent: visibleContent,
                             shadowFrameState: shadowFrameState,

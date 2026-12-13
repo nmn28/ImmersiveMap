@@ -9,6 +9,13 @@ import ModelTileFormat
 struct StaticModelCasterKey: Hashable {
     let tile: ObjectIdentifier
     let worldWrap: Int8
+    let landmarksOnly: Bool
+
+    init(tile: ObjectIdentifier, worldWrap: Int8, landmarksOnly: Bool = false) {
+        self.tile = tile
+        self.worldWrap = worldWrap
+        self.landmarksOnly = landmarksOnly
+    }
 }
 
 /// The map's own buildings a frame leaves out, by tile feature id: a model

@@ -124,6 +124,11 @@ final class ImmersiveMapEndureRuntime: EndureRenderSource, @unchecked Sendable {
         return controller?.snapshot()
     }
 
+    func currentNightFactor() -> Float {
+        let controller = lock.withLock { attachedController }
+        return controller?.currentNightFactor() ?? 0
+    }
+
     func reportGpuMemoryBytes(_ bytes: Int) {
         let controller = lock.withLock { attachedController }
         controller?.updateGpuMemoryBytes(bytes)

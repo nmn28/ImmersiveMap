@@ -83,12 +83,22 @@ vertex float4 modelTileShadowVertexShader(ModelTileVertexIn vertexIn [[stage_in]
     return casters.lightProjectionView * (modelMatrix * float4(vertexIn.position, 1.0));
 }
 
+// 16-byte per-draw lighting uniform (buffer(5)) mirroring ModelTileLightingUniform.
+struct ModelTileLighting {
+    float nightFactor;
+    float landmarkUplight;
+    float isLandmark;
+    float _pad;
+};
+
 // No analytic lighting, matching the building extrusion and the scene
 // models: the texture's color darkens only where the shadow map says the
-// sun is occluded. The channel values are sampled raw, with no sRGB decode,
-// as every model texture is.
+// sun is occluded, with night cooling and warm architectural floodlight
+// uplighting on Endure landmarks (`id.hasPrefix("lmk_")`). The channel
+// values are sampled raw, with no sRGB decode, as every model texture is.
 fragment half4 modelTileFragmentShader(ModelTileVertexOut in [[stage_in]],
                                        constant Shadow& shadow [[buffer(4)]],
+                                       constant ModelTileLighting& lighting [[buffer(5)]],
                                        constant GroundFog& groundFog [[buffer(kGroundFogBufferIndex)]],
                                        texture2d_array<half> baseColorTextures [[texture(0)]],
                                        depth2d_array<float> shadowMap [[texture(1)]],
@@ -99,5 +109,16 @@ fragment half4 modelTileFragmentShader(ModelTileVertexOut in [[stage_in]],
     half4 base = baseColorTextures.sample(baseColorSampler, in.uv, in.layer);
     half shadowFactor = half(sampleShadowFactor(shadow, shadowMap, in.worldPosition, in.worldNormal));
     half3 lit = base.rgb * shadowColorMultiplier(shadow, shadowFactor);
-    return half4(applyGroundFog(lit, in.worldPosition, groundFog), 1.0h);
+    half nightFactor = saturate(half(lighting.nightFactor));
+    half landmarkUplight = saturate(half(lighting.landmarkUplight));
+    if (nightFactor > 0.01h) {
+        lit *= mix(half3(1.0h), half3(0.42h, 0.46h, 0.58h), nightFactor * 0.65h);
+    }
+    if (landmarkUplight > 0.01h) {
+        // Warm architectural floodlight uplighting matching EnvPropsLayer / EndureInstanced.metal:156.
+        lit += base.rgb * half3(0.58h, 0.50h, 0.42h) * landmarkUplight;
+    }
+    half3 fogged = applyGroundFog(lit, in.worldPosition, groundFog);
+    half3 finalColor = lighting.isLandmark > 0.5f ? mix(lit, fogged, 0.45h) : fogged;
+    return half4(finalColor, 1.0h);
 }

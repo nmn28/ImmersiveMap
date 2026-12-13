@@ -105,23 +105,59 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
         shadowCasterItems.removeAll(keepingCapacity: true)
         guard let store else { return }
         let settings = frameContext.services.settings.modelArchive
-        let isRaised = frameContext.renderSurfaceMode == .flat && frameContext.planningZoom >= settings.minimumZoom
+        let isNearRaised = frameContext.renderSurfaceMode == .flat && frameContext.planningZoom >= settings.minimumZoom
+        let isLandmarkRaised = frameContext.renderSurfaceMode == .flat && frameContext.planningZoom >= settings.landmarkMinimumZoom
         let time = frameContext.time
 
         let detail = ModelTilePlanner.detail(atZoom: frameContext.planningZoom, current: self.detail, settings: settings)
         self.detail = detail
         // Below the models' zoom the map's base tiles are coarser than
         // every level and want none: nothing is loaded ahead.
-        let baseMapZoom = isRaised ? frameContext.visibleContent.tileZoomLevel : Int.max
+        let baseMapZoom = isNearRaised ? frameContext.visibleContent.tileZoomLevel : Int.max
         frameContext.state[ModelTileFrameState.self].baseMapZoom = baseMapZoom
-        let wanted = ModelTilePlanner.tileZoom(of: detail, missingZooms: store.missingZooms).map { zoom in
-            Self.wantedTiles(visibleTiles: frameContext.visibleContent.visibleTiles,
-                             zoom: zoom,
-                             baseMapZoom: baseMapZoom)
-        } ?? []
+        let nearWanted: [WantedTile] = isNearRaised
+            ? (ModelTilePlanner.tileZoom(of: detail, missingZooms: store.missingZooms).map { zoom in
+                Self.wantedTiles(visibleTiles: frameContext.visibleContent.visibleTiles,
+                                 zoom: zoom,
+                                 baseMapZoom: baseMapZoom)
+            } ?? [])
+            : []
+
+        let flatRenderState = frameContext.resolvedPresentation.flatRenderState
+        let frustum = Frustum(pv: frameContext.cameraMatrices.projectionView)
+
+        var visibleHorizonWanted: [WantedTile] = []
+        if isLandmarkRaised && store.missingZooms.contains(ModelTileDetail.low.tileZoom) == false {
+            let cameraPosition = frameContext.mapCameraState.cameraPosition()
+            let horizonCandidates = Self.landmarkHorizonTiles(
+                centerLatitude: cameraPosition.latitudeDegrees,
+                centerLongitude: cameraPosition.longitudeDegrees,
+                worldWrap: 0,
+                nearWanted: nearWanted,
+                minDistanceMeters: settings.landmarkViewDistanceMeters
+            )
+            let unitsPerMeter = ImmersiveMapProjection.worldUnitsPerMeter(
+                latitudeRadians: cameraPosition.latitudeDegrees * (.pi / 180.0),
+                renderMapSize: flatRenderState.renderMapSize
+            )
+            let maxLandmarkHeightWorld = Float(900.0 * unitsPerMeter)
+            visibleHorizonWanted = horizonCandidates.filter { candidate in
+                Self.isHorizonCandidateVisible(candidate,
+                                               flatRenderState: flatRenderState,
+                                               maxHeightWorld: maxLandmarkHeightWorld,
+                                               frustum: frustum)
+            }
+        }
+
+        // Request near-field tiles first (highest load priority), followed by
+        // frustum-visible coarsest-LOD horizon tiles, in one store call so both
+        // sets stay protected from cache eviction.
         var tiles: [Tile] = []
         var seenTiles = Set<Tile>()
-        for wantedTile in wanted where seenTiles.insert(wantedTile.tile).inserted {
+        for wantedTile in nearWanted where seenTiles.insert(wantedTile.tile).inserted {
+            tiles.append(wantedTile.tile)
+        }
+        for wantedTile in visibleHorizonWanted where seenTiles.insert(wantedTile.tile).inserted {
             tiles.append(wantedTile.tile)
         }
         let (ready, pending) = store.meshes(for: tiles)
@@ -137,7 +173,7 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
         }
         let readyTiles = Set(meshesByTile.keys)
         let pendingTiles = Set(pending)
-        let plan = ModelTilePlanner.plan(wanted: wanted,
+        let plan = ModelTilePlanner.plan(wanted: nearWanted,
                                          state: { tile in
                                              if readyTiles.contains(tile) { return .ready }
                                              return pendingTiles.contains(tile) ? .pending : .absent
@@ -155,15 +191,23 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
         // the map's buildings do. Below their zoom they draw nothing and
         // stand in for no building: the buildings, if they draw there,
         // stay whole.
-        let drawnTiles = isRaised ? plan.drawn : []
-        shownTiles = Set(drawnTiles)
-        rise.advance(keys: drawnTiles, time: time, seconds: riseSeconds, overlaps: Self.overlap)
+        let nearDrawn = isNearRaised ? plan.drawn : []
+        shownTiles = Set(nearDrawn)
+
+        let horizonDrawn: [WantedTile] = visibleHorizonWanted.filter { candidate in
+            guard let mesh = meshesByTile[candidate.tile],
+                  mesh.landmarkIndexRanges.isEmpty == false else {
+                return false
+            }
+            return nearDrawn.contains(where: { Self.overlap($0, candidate) }) == false
+        }
+
+        let allDrawn = nearDrawn + horizonDrawn
+        rise.advance(keys: allDrawn, time: time, seconds: riseSeconds, overlaps: Self.overlap)
         frameContext.state[ExtrusionRiseFrameState.self].isRising = frameContext.state[ExtrusionRiseFrameState.self].isRising || rise.isAnimating
-        guard drawnTiles.isEmpty == false else { return }
+        guard allDrawn.isEmpty == false else { return }
         var riseSignature: Float = 0
 
-        let flatRenderState = frameContext.resolvedPresentation.flatRenderState
-        let frustum = Frustum(pv: frameContext.cameraMatrices.projectionView)
         // The shadow passes cull with the light's frustum (the far window's,
         // which holds the near one): a tile outside the view still casts
         // into it.
@@ -172,12 +216,21 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
         }
 
         var state = frameContext.state[SceneModelFrameState.self]
-        var namedTiles = Set<Tile>()
-        for drawnTile in drawnTiles {
-            guard let mesh = meshesByTile[drawnTile.tile] else { continue }
-            // Drawn, in view or not: its buildings go.
-            if namedTiles.insert(mesh.tile).inserted {
-                state.replacedBuildings.formUnion(byMapTileZoom: mesh.replacedBuildingIDs)
+        var namedNearTiles = Set<Tile>()
+        var namedLandmarkTiles = Set<Tile>()
+
+        func emitDrawItem(for drawnTile: WantedTile, landmarksOnly: Bool) {
+            guard let mesh = meshesByTile[drawnTile.tile] else { return }
+            if landmarksOnly {
+                guard mesh.landmarkIndexRanges.isEmpty == false else { return }
+                if namedLandmarkTiles.insert(mesh.tile).inserted {
+                    state.replacedBuildings.formUnion(byMapTileZoom: mesh.landmarkReplacedBuildingIDs)
+                }
+            } else {
+                // Drawn, in view or not: its buildings go.
+                if namedNearTiles.insert(mesh.tile).inserted {
+                    state.replacedBuildings.formUnion(byMapTileZoom: mesh.replacedBuildingIDs)
+                }
             }
 
             let worldWrap = drawnTile.worldWrap
@@ -191,19 +244,28 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
             let item = ModelTileDrawItem(mesh: mesh,
                                          modelMatrix: Matrix.translationMatrix(x: 0, y: 0, z: -depth) * placement.modelMatrix
                                              * mesh.positionMatrix,
-                                         isRising: heightScale < 1)
+                                         isRising: heightScale < 1,
+                                         landmarksOnly: landmarksOnly)
             let center = placement.origin + (mesh.boundsMinimum + mesh.boundsMaximum) * 0.5 * placement.scale
                 - SIMD3<Float>(0, 0, depth)
             let radius = simd_length(mesh.boundsMaximum - mesh.boundsMinimum) * 0.5 * placement.scale
-            guard radius > 0 else { continue }
+            guard radius > 0 else { return }
 
             if let shadowFrustum, shadowFrustum.isSphereVisible(center: center, radius: radius) {
                 shadowCasterItems.append(item)
                 state.staticShadowCasters.insert(StaticModelCasterKey(tile: ObjectIdentifier(mesh),
-                                                                      worldWrap: worldWrap))
+                                                                      worldWrap: worldWrap,
+                                                                      landmarksOnly: landmarksOnly))
             }
-            guard frustum.isSphereVisible(center: center, radius: radius) else { continue }
+            guard frustum.isSphereVisible(center: center, radius: radius) else { return }
             drawItems.append(item)
+        }
+
+        for drawnTile in nearDrawn {
+            emitDrawItem(for: drawnTile, landmarksOnly: false)
+        }
+        for drawnTile in horizonDrawn {
+            emitDrawItem(for: drawnTile, landmarksOnly: true)
         }
         frameContext.state[ModelTileFrameState.self].riseSignature = riseSignature
         state.hasShadowCasters = state.hasShadowCasters || shadowCasterItems.isEmpty == false
@@ -305,6 +367,105 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
         return wanted
     }
 
+    /// Coarsest-LOD (`z = 14`) tiles around `(centerLatitude, centerLongitude)`
+    /// guaranteeing at least `minDistanceMeters` of landmark reach in every
+    /// direction, ordered nearest first and excluding any tile that shares
+    /// ground with `nearWanted` in the same copy of the world.
+    static func landmarkHorizonTiles(centerLatitude: Double,
+                                     centerLongitude: Double,
+                                     worldWrap: Int8,
+                                     nearWanted: [WantedTile],
+                                     minDistanceMeters: Double) -> [WantedTile] {
+        guard minDistanceMeters.isFinite, minDistanceMeters > 0 else { return [] }
+        let zoom = ModelTileDetail.low.tileZoom
+        let side = 1 << zoom
+        let metersPerTile = (ImmersiveMapProjection.earthCircumferenceMeters
+                             * max(cos(centerLatitude * .pi / 180.0), 0.15)) / Double(side)
+        let tileRadius = Int(min(max(ceil((minDistanceMeters / metersPerTile) + 0.5), 1.0), 5.0))
+
+        let maxLatitudeDegrees = ImmersiveMapProjection.maxMercatorLatitude * (180.0 / .pi)
+        let clampedLatitudeRadians = min(max(centerLatitude, -maxLatitudeDegrees), maxLatitudeDegrees) * (.pi / 180.0)
+        let longitudeRadians = centerLongitude * (.pi / 180.0)
+        let normalizedCenter = ImmersiveMapProjection.worldMercator(latitude: clampedLatitudeRadians,
+                                                                    longitude: longitudeRadians)
+        let centerTile = Tile.containing(normalizedWorld: normalizedCenter, zoom: zoom)
+
+        var nearZ14 = Set<WantedTile>()
+        var nearCoarser: [WantedTile] = []
+        for near in nearWanted {
+            if near.tile.z >= zoom {
+                if let parent = near.tile.findParentTile(atZoom: zoom) {
+                    nearZ14.insert(WantedTile(tile: parent, worldWrap: near.worldWrap))
+                }
+            } else {
+                nearCoarser.append(near)
+            }
+        }
+
+        var offsets: [(dx: Int, dy: Int, distSq: Int)] = []
+        offsets.reserveCapacity((2 * tileRadius + 1) * (2 * tileRadius + 1))
+        for dy in -tileRadius...tileRadius {
+            for dx in -tileRadius...tileRadius {
+                offsets.append((dx, dy, dx * dx + dy * dy))
+            }
+        }
+        offsets.sort { lhs, rhs in
+            if lhs.distSq != rhs.distSq { return lhs.distSq < rhs.distSq }
+            let lhsManhattan = abs(lhs.dx) + abs(lhs.dy)
+            let rhsManhattan = abs(rhs.dx) + abs(rhs.dy)
+            if lhsManhattan != rhsManhattan { return lhsManhattan < rhsManhattan }
+            if lhs.dy != rhs.dy { return lhs.dy < rhs.dy }
+            return lhs.dx < rhs.dx
+        }
+
+        var result: [WantedTile] = []
+        var seen = Set<WantedTile>()
+        for offset in offsets {
+            let y = centerTile.y + offset.dy
+            guard y >= 0, y < side else { continue }
+            var x = centerTile.x + offset.dx
+            var wrapInt = Int(worldWrap)
+            while x < 0 {
+                x += side
+                wrapInt -= 1
+            }
+            while x >= side {
+                x -= side
+                wrapInt += 1
+            }
+            guard let wrap = Int8(exactly: wrapInt) else { continue }
+            let candidate = WantedTile(tile: Tile(x: x, y: y, z: zoom), worldWrap: wrap)
+            guard seen.insert(candidate).inserted else { continue }
+            if nearZ14.contains(candidate) { continue }
+            if nearCoarser.contains(where: { $0.worldWrap == wrap && $0.tile.sharesGround(with: candidate.tile) }) {
+                continue
+            }
+            result.append(candidate)
+        }
+        return result
+    }
+
+    private static func isHorizonCandidateVisible(_ candidate: WantedTile,
+                                                  flatRenderState: FlatRenderState,
+                                                  maxHeightWorld: Float,
+                                                  frustum: Frustum) -> Bool {
+        let originAndSize = ImmersiveMapProjection.flatTileOriginAndSize(
+            x: candidate.tile.x,
+            y: candidate.tile.y,
+            z: candidate.tile.z,
+            worldWrap: candidate.worldWrap,
+            flatRenderPan: flatRenderState.pan,
+            renderMapSize: flatRenderState.renderMapSize
+        )
+        let halfSize = originAndSize.z * 0.5
+        let halfHeight = max(maxHeightWorld, 0) * 0.5
+        let center = SIMD3<Float>(originAndSize.x + halfSize,
+                                  originAndSize.y + halfSize,
+                                  halfHeight)
+        let radius = simd_length(SIMD3<Float>(halfSize, halfSize, halfHeight))
+        return radius > 0 && frustum.isSphereVisible(center: center, radius: radius)
+    }
+
     func contributePassAvailability(settings _: ImmersiveMapSettings,
                                     builder: inout RenderPassAvailabilityBuilder) {
         builder.sceneModelsEnabled = builder.sceneModelsEnabled || drawItems.isEmpty == false
@@ -327,6 +488,7 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
                                  shadowBinding: shadowBinding,
                                  items: drawItems,
                                  depthBias: depthBias,
+                                 nightFactor: frameContext.nightFactor,
                                  pipeline: pipeline,
                                  surfaceMaskState: surfaceMaskState,
                                  depthDisabledState: depthDisabledState)

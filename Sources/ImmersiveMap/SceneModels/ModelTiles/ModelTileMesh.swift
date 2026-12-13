@@ -22,10 +22,20 @@ final class ModelTileMesh: @unchecked Sendable {
     let tile: Tile
     /// Every index of the tile: what one draw of the tile takes.
     let indexCount: Int
+    /// Coalesced index ranges of non-landmark models (photo buildings, CC0
+    /// models, etc.) in `indexBuffer`.
+    let regularIndexRanges: [Range<Int>]
+    /// Coalesced index ranges of Endure landmark models (`id.hasPrefix("lmk_")`)
+    /// in `indexBuffer`.
+    let landmarkIndexRanges: [Range<Int>]
     /// The tile feature ids of the map buildings the tile's models stand
     /// in for, the ones the map's schema can name, by the zoom of the map
     /// tiles each list is for.
     let replacedBuildingIDs: [Int: Set<UInt64>]
+    /// The tile feature ids replaced exclusively by landmark models in this
+    /// tile, keyed by map tile zoom (used when the tile draws in
+    /// `landmarksOnly` horizon mode).
+    let landmarkReplacedBuildingIDs: [Int: Set<UInt64>]
     /// The bounds of the whole tile, in tile space.
     let boundsMinimum: SIMD3<Float>
     let boundsMaximum: SIMD3<Float>
@@ -39,6 +49,46 @@ final class ModelTileMesh: @unchecked Sendable {
     let texture: MTLTexture
     /// What the tile holds on the GPU, the cost the store budgets by.
     let costInBytes: Int
+
+    /// Whether a model id in the archive identifies an Endure landmark
+    /// (100% of baked archive landmarks use the `"lmk_"` prefix; photo
+    /// buildings use `"photo_"`).
+    static func isLandmarkModelID(_ id: String) -> Bool {
+        id.hasPrefix("lmk_")
+    }
+
+    /// Splits a tile's models (sorted by `firstIndex`) into coalesced index
+    /// ranges for regular models vs. landmarks. Falls back to putting
+    /// `0..<totalIndexCount` in `regular` if `models` is empty.
+    static func partitionIndexRanges(models: [ModelTileContents.Model],
+                                     totalIndexCount: Int) -> (regular: [Range<Int>], landmark: [Range<Int>]) {
+        guard models.isEmpty == false else {
+            return totalIndexCount > 0 ? ([0..<totalIndexCount], []) : ([], [])
+        }
+        var regular: [Range<Int>] = []
+        var landmark: [Range<Int>] = []
+        let sorted = models.sorted { $0.firstIndex < $1.firstIndex }
+        for model in sorted {
+            guard model.indexCount > 0 else { continue }
+            let start = max(0, model.firstIndex)
+            let end = min(totalIndexCount, start + model.indexCount)
+            guard start < end else { continue }
+            if isLandmarkModelID(model.id) {
+                appendCoalesced(start..<end, to: &landmark)
+            } else {
+                appendCoalesced(start..<end, to: &regular)
+            }
+        }
+        return (regular, landmark)
+    }
+
+    private static func appendCoalesced(_ range: Range<Int>, to ranges: inout [Range<Int>]) {
+        if let last = ranges.last, last.upperBound >= range.lowerBound {
+            ranges[ranges.count - 1] = last.lowerBound..<max(last.upperBound, range.upperBound)
+        } else {
+            ranges.append(range)
+        }
+    }
 
     /// Whether the device samples the textures a model tile carries. ASTC
     /// is on every Apple GPU, and absent from the Intel Macs' and from
@@ -136,18 +186,27 @@ final class ModelTileMesh: @unchecked Sendable {
         self.texture = texture
         self.costInBytes = contents.vertexRange.count + contents.indexRange.count + contents.textureRange.count
         self.indexCount = contents.indexCount
+        let partitioned = Self.partitionIndexRanges(models: contents.models, totalIndexCount: contents.indexCount)
+        self.regularIndexRanges = partitioned.regular
+        self.landmarkIndexRanges = partitioned.landmark
         self.boundsMinimum = contents.boundsMinimum
         self.boundsMaximum = contents.boundsMaximum
         self.positionMatrix = contents.positionMatrix
         var replaced: [Int: Set<UInt64>] = [:]
+        var landmarkReplaced: [Int: Set<UInt64>] = [:]
         for model in contents.models {
+            let isLandmark = Self.isLandmarkModelID(model.id)
             for entry in model.replacedBuildings {
                 if let featureID = schema.tileFeatureID(of: ImmersiveMapOSMElement(entry.element)) {
                     replaced[entry.mapTileZoom, default: []].insert(featureID)
+                    if isLandmark {
+                        landmarkReplaced[entry.mapTileZoom, default: []].insert(featureID)
+                    }
                 }
             }
         }
         self.replacedBuildingIDs = replaced
+        self.landmarkReplacedBuildingIDs = landmarkReplaced
     }
 
     /// Each texture layer of each mip level with its place in the tile's

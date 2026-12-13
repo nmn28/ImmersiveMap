@@ -4,6 +4,16 @@
 import Metal
 import simd
 
+/// 16-byte fragment uniform mirroring `ModelTileLighting` in `ModelTile.metal` (`buffer(5)`).
+struct ModelTileLightingUniform: Equatable {
+    static let bufferIndex = 5
+
+    var nightFactor: Float
+    var landmarkUplight: Float
+    var isLandmark: Float
+    var pad: Float = 0
+}
+
 /// One model tile, placed for the frame and ready to encode.
 struct ModelTileDrawItem {
     let mesh: ModelTileMesh
@@ -15,6 +25,9 @@ struct ModelTileDrawItem {
     /// Whether the tile is still partly under the ground, coming up: what
     /// is below the ground is not drawn.
     var isRising = false
+    /// When true, only the tile's `landmarkIndexRanges` are drawn (used for
+    /// long-range coarsest-LOD horizon landmarks beyond the near-field view).
+    var landmarksOnly = false
 }
 
 enum ModelTileDrawer {
@@ -22,13 +35,15 @@ enum ModelTileDrawer {
     /// raising the surface mask bit where they land so the horizon's haze
     /// passes them by. They are drawn nearer in depth than they stand by
     /// `depthBias`, a share of their distance from the eye
-    /// (`ModelArchiveSettings.depthBias`). A tile binds its buffer and its
-    /// texture array once and draws every model it holds in one call.
+    /// (`ModelArchiveSettings.depthBias`). Regular models and Endure
+    /// landmarks (`lmk_*`) draw as coalesced sub-ranges of the same
+    /// zero-copy index buffer with per-class lighting uniforms.
     static func draw(renderEncoder: MTLRenderCommandEncoder,
                      cameraUniform: CameraUniform,
                      shadowBinding: ShadowReceiverBinding,
                      items: [ModelTileDrawItem],
                      depthBias: Float,
+                     nightFactor: Float = 0,
                      pipeline: ModelTilePipeline,
                      surfaceMaskState: MTLDepthStencilState,
                      depthDisabledState: MTLDepthStencilState) {
@@ -47,18 +62,23 @@ enum ModelTileDrawer {
         renderEncoder.setFragmentTexture(shadowBinding.texture, index: 1)
         renderEncoder.setFragmentSamplerState(pipeline.baseColorSampler, index: 0)
 
-        // Every standing tile under one pipeline and one state: one draw
-        // a tile.
+        let clampedNight = min(max(nightFactor, 0), 1)
+        var regularLighting = ModelTileLightingUniform(nightFactor: clampedNight,
+                                                       landmarkUplight: 0,
+                                                       isLandmark: 0)
+        var landmarkLighting = ModelTileLightingUniform(nightFactor: clampedNight,
+                                                        landmarkUplight: clampedNight > 0.01 ? clampedNight : 0,
+                                                        isLandmark: 1)
+
+        // Every standing tile under one pipeline and one state.
         renderEncoder.setRenderPipelineState(pipeline.pipelineState)
         renderEncoder.setDepthStencilState(surfaceMaskState)
         renderEncoder.setStencilReferenceValue(TileSourceStencilPriority.surfaceMaskBit)
         for item in items where item.mesh.indexCount > 0 && item.isRising == false {
-            bind(item, renderEncoder: renderEncoder, withTextures: true)
-            renderEncoder.drawIndexedPrimitives(type: .triangle,
-                                                indexCount: item.mesh.indexCount,
-                                                indexType: .uint32,
-                                                indexBuffer: item.mesh.indexBuffer,
-                                                indexBufferOffset: 0)
+            drawColorRanges(of: item,
+                            renderEncoder: renderEncoder,
+                            regularLighting: &regularLighting,
+                            landmarkLighting: &landmarkLighting)
         }
 
         // A tile coming up out of the ground, with what is still below the
@@ -66,12 +86,10 @@ enum ModelTileDrawer {
         if items.contains(where: \.isRising) {
             renderEncoder.setRenderPipelineState(pipeline.belowGroundClippedPipelineState)
             for item in items where item.isRising && item.mesh.indexCount > 0 {
-                bind(item, renderEncoder: renderEncoder, withTextures: true)
-                renderEncoder.drawIndexedPrimitives(type: .triangle,
-                                                    indexCount: item.mesh.indexCount,
-                                                    indexType: .uint32,
-                                                    indexBuffer: item.mesh.indexBuffer,
-                                                    indexBufferOffset: 0)
+                drawColorRanges(of: item,
+                                renderEncoder: renderEncoder,
+                                regularLighting: &regularLighting,
+                                landmarkLighting: &landmarkLighting)
             }
         }
 
@@ -80,8 +98,43 @@ enum ModelTileDrawer {
         renderEncoder.setDepthStencilState(depthDisabledState)
     }
 
+    private static func drawColorRanges(of item: ModelTileDrawItem,
+                                        renderEncoder: MTLRenderCommandEncoder,
+                                        regularLighting: inout ModelTileLightingUniform,
+                                        landmarkLighting: inout ModelTileLightingUniform) {
+        let hasRegular = item.landmarksOnly == false && item.mesh.regularIndexRanges.isEmpty == false
+        let hasLandmarks = item.mesh.landmarkIndexRanges.isEmpty == false
+        guard hasRegular || hasLandmarks else { return }
+
+        bind(item, renderEncoder: renderEncoder, withTextures: true)
+        if hasRegular {
+            renderEncoder.setFragmentBytes(&regularLighting,
+                                           length: MemoryLayout<ModelTileLightingUniform>.stride,
+                                           index: ModelTileLightingUniform.bufferIndex)
+            for range in item.mesh.regularIndexRanges {
+                renderEncoder.drawIndexedPrimitives(type: .triangle,
+                                                    indexCount: range.count,
+                                                    indexType: .uint32,
+                                                    indexBuffer: item.mesh.indexBuffer,
+                                                    indexBufferOffset: range.lowerBound * MemoryLayout<UInt32>.stride)
+            }
+        }
+        if hasLandmarks {
+            renderEncoder.setFragmentBytes(&landmarkLighting,
+                                           length: MemoryLayout<ModelTileLightingUniform>.stride,
+                                           index: ModelTileLightingUniform.bufferIndex)
+            for range in item.mesh.landmarkIndexRanges {
+                renderEncoder.drawIndexedPrimitives(type: .triangle,
+                                                    indexCount: range.count,
+                                                    indexType: .uint32,
+                                                    indexBuffer: item.mesh.indexBuffer,
+                                                    indexBufferOffset: range.lowerBound * MemoryLayout<UInt32>.stride)
+            }
+        }
+    }
+
     /// Depth-only replay of the tiles from the light's orthographic camera,
-    /// cull `.none`, like the scene models' casters: one draw a tile.
+    /// cull `.none`, like the scene models' casters.
     static func drawShadowCasters(renderEncoder: MTLRenderCommandEncoder,
                                   lightProjectionView: matrix_float4x4,
                                   items: [ModelTileDrawItem],
@@ -97,13 +150,25 @@ enum ModelTileDrawer {
         var castersValue = ShadowCasterUniform(lightProjectionView: lightProjectionView)
         renderEncoder.setVertexBytes(&castersValue, length: MemoryLayout<ShadowCasterUniform>.stride, index: 1)
 
-        for item in items {
-            bind(item, renderEncoder: renderEncoder, withTextures: false)
-            renderEncoder.drawIndexedPrimitives(type: .triangle,
-                                                indexCount: item.mesh.indexCount,
-                                                indexType: .uint32,
-                                                indexBuffer: item.mesh.indexBuffer,
-                                                indexBufferOffset: 0)
+        for item in items where item.mesh.indexCount > 0 {
+            if item.landmarksOnly {
+                guard item.mesh.landmarkIndexRanges.isEmpty == false else { continue }
+                bind(item, renderEncoder: renderEncoder, withTextures: false)
+                for range in item.mesh.landmarkIndexRanges {
+                    renderEncoder.drawIndexedPrimitives(type: .triangle,
+                                                        indexCount: range.count,
+                                                        indexType: .uint32,
+                                                        indexBuffer: item.mesh.indexBuffer,
+                                                        indexBufferOffset: range.lowerBound * MemoryLayout<UInt32>.stride)
+                }
+            } else {
+                bind(item, renderEncoder: renderEncoder, withTextures: false)
+                renderEncoder.drawIndexedPrimitives(type: .triangle,
+                                                    indexCount: item.mesh.indexCount,
+                                                    indexType: .uint32,
+                                                    indexBuffer: item.mesh.indexBuffer,
+                                                    indexBufferOffset: 0)
+            }
         }
 
         renderEncoder.setDepthClipMode(.clip)

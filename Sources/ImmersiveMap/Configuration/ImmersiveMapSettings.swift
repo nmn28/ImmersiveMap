@@ -2402,6 +2402,14 @@ public struct ImmersiveMapSettings: Equatable, Sendable {
         /// small move. Zero swaps at the zoom itself, both ways. Applies
         /// live.
         public var detailSwitchMargin: Double
+        /// The minimum camera zoom at which long-range archive landmarks
+        /// (`id.hasPrefix("lmk_")`) draw from coarsest-LOD (`z = 14`) tiles.
+        /// Below `minimumZoom` only landmarks draw (`landmarksOnly = true`).
+        /// Applies live.
+        public var landmarkMinimumZoom: Double
+        /// The minimum ground view distance in meters guaranteed for archive
+        /// landmarks via coarsest-LOD (`z = 14`) horizon tiles. Applies live.
+        public var landmarkViewDistanceMeters: Double
 
         public init(archiveURL: URL?,
                     requestHeaders: [String: String],
@@ -2411,7 +2419,9 @@ public struct ImmersiveMapSettings: Equatable, Sendable {
                     minimumZoom: Double,
                     mediumDetailZoom: Double,
                     highDetailZoom: Double,
-                    detailSwitchMargin: Double) {
+                    detailSwitchMargin: Double,
+                    landmarkMinimumZoom: Double = 12.0,
+                    landmarkViewDistanceMeters: Double = 4500.0) {
             self.archiveURL = archiveURL
             self.requestHeaders = requestHeaders
             self.memoryBudgetInBytes = memoryBudgetInBytes
@@ -2421,6 +2431,8 @@ public struct ImmersiveMapSettings: Equatable, Sendable {
             self.mediumDetailZoom = mediumDetailZoom
             self.highDetailZoom = highDetailZoom
             self.detailSwitchMargin = detailSwitchMargin
+            self.landmarkMinimumZoom = landmarkMinimumZoom
+            self.landmarkViewDistanceMeters = landmarkViewDistanceMeters
         }
 
         /// The bias at a camera zoom, within its range.
@@ -2448,6 +2460,8 @@ public struct ImmersiveMapSettings: Equatable, Sendable {
             settings.mediumDetailZoom = other.mediumDetailZoom
             settings.highDetailZoom = other.highDetailZoom
             settings.detailSwitchMargin = other.detailSwitchMargin
+            settings.landmarkMinimumZoom = other.landmarkMinimumZoom
+            settings.landmarkViewDistanceMeters = other.landmarkViewDistanceMeters
             return settings
         }
     }
@@ -2910,7 +2924,9 @@ public extension ImmersiveMapSettings {
                               minimumZoom: Double? = nil,
                               mediumDetailZoom: Double? = nil,
                               highDetailZoom: Double? = nil,
-                              detailSwitchMargin: Double? = nil) -> ImmersiveMapSettings {
+                              detailSwitchMargin: Double? = nil,
+                              landmarkMinimumZoom: Double? = nil,
+                              landmarkViewDistanceMeters: Double? = nil) -> ImmersiveMapSettings {
         var settings = self
         if let memoryBudgetInBytes {
             settings.modelArchive.memoryBudgetInBytes = memoryBudgetInBytes
@@ -2932,6 +2948,12 @@ public extension ImmersiveMapSettings {
         }
         if let detailSwitchMargin {
             settings.modelArchive.detailSwitchMargin = detailSwitchMargin
+        }
+        if let landmarkMinimumZoom {
+            settings.modelArchive.landmarkMinimumZoom = landmarkMinimumZoom
+        }
+        if let landmarkViewDistanceMeters {
+            settings.modelArchive.landmarkViewDistanceMeters = landmarkViewDistanceMeters
         }
         return settings
     }

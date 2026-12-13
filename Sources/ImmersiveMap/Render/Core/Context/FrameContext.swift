@@ -130,6 +130,9 @@ struct FrameContext {
     /// plain (`GroundReliefSurroundings`), nil off the terrain or while the
     /// terrain under the point is on its way.
     let terrainSurroundings: ImmersiveMapTerrainSurroundings?
+    /// Active Endure night factor in `[0, 1]` (0 = day, 1 = night), mirrored from
+    /// `EndureEnvironmentSettings.nightFactor` (`sunDirAndNight.w`).
+    let nightFactor: Float
 
     var zoomLevel: Int {
         Int(mapCameraState.zoom)
@@ -150,6 +153,7 @@ struct FrameContext {
          planningZoom: Double? = nil,
          terrainFollowReport: TerrainFollowReport? = nil,
          terrainSurroundings: ImmersiveMapTerrainSurroundings? = nil,
+         nightFactor: Float = 0,
          resolvedPresentation: ResolvedPresentationState,
          visibleContent: VisibleContentState = .empty,
          state: FrameStateBoard = FrameStateBoard(),
@@ -170,6 +174,7 @@ struct FrameContext {
         self.planningZoom = planningZoom ?? resolvedPresentation.semanticWorldState.cameraState.zoom
         self.terrainFollowReport = terrainFollowReport
         self.terrainSurroundings = terrainSurroundings
+        self.nightFactor = nightFactor
         self.resolvedPresentation = resolvedPresentation
         self.visibleContent = visibleContent
         self.commandBuffer = commandBuffer

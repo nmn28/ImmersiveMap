@@ -110,15 +110,23 @@ struct EndureWorldSnapshot: Sendable {
 /// Internal protocol bridged by `ImmersiveMapEndureRuntime` into `RenderPersistentContext`.
 protocol EndureRenderSource: AnyObject, Sendable {
     func currentEndureSnapshot() -> EndureWorldSnapshot?
+    func currentNightFactor() -> Float
     func reportGpuMemoryBytes(_ bytes: Int)
     func reportModelArchiveReplacedOsmIds(_ ids: Set<UInt64>)
     func recordPickFrameState(_ state: EndurePickFrameState)
     func requestOverlayFrame()
 }
 
+extension EndureRenderSource {
+    func currentNightFactor() -> Float {
+        currentEndureSnapshot()?.environment.nightFactor ?? 0
+    }
+}
+
 /// Empty fallback source used when no `ImmersiveMapEndureController` is attached.
 final class EmptyEndureRenderSource: EndureRenderSource, @unchecked Sendable {
     func currentEndureSnapshot() -> EndureWorldSnapshot? { nil }
+    func currentNightFactor() -> Float { 0 }
     func reportGpuMemoryBytes(_ bytes: Int) {}
     func reportModelArchiveReplacedOsmIds(_ ids: Set<UInt64>) {}
     func recordPickFrameState(_ state: EndurePickFrameState) {}
@@ -179,6 +187,7 @@ private final class EndureControllerStateBox: @unchecked Sendable {
 
     var currentGpuBytes: Int { lock.withLock { reportedGpuBytes } }
     var currentReplacedOsmIds: Set<UInt64> { lock.withLock { modelArchiveReplacedOsmIds } }
+    var currentNightFactor: Float { lock.withLock { environment.nightFactor } }
 
     func setEnvironment(_ settings: EndureEnvironmentSettings) {
         lock.withLock {
@@ -876,6 +885,10 @@ public final class ImmersiveMapEndureController {
 
     nonisolated func snapshot() -> EndureWorldSnapshot {
         stateBox.makeSnapshot()
+    }
+
+    nonisolated func currentNightFactor() -> Float {
+        stateBox.currentNightFactor
     }
 
     nonisolated func updateGpuMemoryBytes(_ bytes: Int) {
