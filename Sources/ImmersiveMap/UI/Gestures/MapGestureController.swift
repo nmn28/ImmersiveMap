@@ -98,8 +98,8 @@ final class MapGestureController: NSObject, UIGestureRecognizerDelegate {
         if gestureRecognizer === doubleTapGesture, isDoubleTapWanted == false {
             return false
         }
-        // The long press exists only while a feature picks by it.
-        if gestureRecognizer === longPressGesture, mapView?.tapHandler.isClaimed(.secondary) != true {
+        // The long press exists while a feature picks by it or `.onLongPress` is attached.
+        if gestureRecognizer === longPressGesture, mapView?.tapHandler.isLongPressHandled != true {
             return false
         }
         guard let mapView,
@@ -146,6 +146,7 @@ final class MapGestureController: NSObject, UIGestureRecognizerDelegate {
         mapView.addGestureRecognizer(tapGesture)
 
         longPressGesture.addTarget(self, action: #selector(handleLongPress(_:)))
+        longPressGesture.minimumPressDuration = 0.5
         longPressGesture.delegate = self
         mapView.addGestureRecognizer(longPressGesture)
 
@@ -170,12 +171,11 @@ final class MapGestureController: NSObject, UIGestureRecognizerDelegate {
         mapView.tapHandler.handleMapTap(at: gesture.location(in: mapView))
     }
 
-    /// A long press picks for a feature that picks by the secondary tap
-    /// (the tile grid, by its settings), as the press is recognized.
+    /// A long press dispatches to secondary-tap features and/or `.onLongPress`.
     @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
         guard let mapView, gesture.state == .began else { return }
 
-        mapView.tapHandler.handleClaimedTap(.secondary, at: gesture.location(in: mapView))
+        mapView.tapHandler.handleLongPress(at: gesture.location(in: mapView))
     }
 
     /// Double tap zooms the map in by one zoom level toward the tap point:

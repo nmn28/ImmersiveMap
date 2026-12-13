@@ -66,6 +66,14 @@ struct EndureRouteUniforms {
     var glowParams: SIMD4<Float>
 }
 
+/// Swift mirror of `EndureUserLocationUniforms` in `EndureOverlays.metal` (112 bytes).
+struct EndureUserLocationUniforms {
+    var mvp: simd_float4x4
+    var centerAndHalfExtent: SIMD4<Float>
+    var radiiAndHeading: SIMD4<Float>
+    var colorAndMode: SIMD4<Float>
+}
+
 // MARK: - Packed GPU Vertex & Instance Structs (matched in EndureUniforms.h)
 
 /// Swift mirror of `EndureBuildingVertex` in `EndureUniforms.h` (56 bytes, 14 floats).

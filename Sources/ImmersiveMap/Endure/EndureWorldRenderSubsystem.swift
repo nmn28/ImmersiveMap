@@ -96,6 +96,8 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     private var instancedAssetsGPU: [String: InstancedAssetGPU] = [:]
     private var routeMeshesGPU: [RouteGPU] = []
     private var routeMeshesRevision: UInt64 = 0
+    private var mvtRouteMeshesGPU: [RouteGPU] = []
+    private var mvtRouteSignature: (overlayRev: UInt64, storeRev: UInt64, zoomBucket: Int, tilesHash: Int) = (0, 0, -1, 0)
     private var volumeMeshGPU: VolumeGPU?
     private var volumeMeshRevision: UInt64 = 0
     private var cachedReliefSignature: GroundReliefFrame.ShadowSignature?
@@ -107,11 +109,14 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     private var preparedInstancedDraws: [PreparedInstancedBatch] = []
     private var preparedWaterDraws: [(water: WaterTileGPU, transform: EndureTileTransformUniforms)] = []
     private var preparedRouteDraws: [(route: RouteGPU, transform: EndureTileTransformUniforms)] = []
+    private var preparedMvtRouteDraws: [(route: RouteGPU, transform: EndureTileTransformUniforms)] = []
     private var preparedVolumeDraw: (volume: VolumeGPU, transform: EndureTileTransformUniforms)?
+    private var preparedUserLocationDraws: [EndureUserLocationUniforms] = []
     private var preparedWeatherUniforms: EndureWeatherUniforms?
     private var preparedLightningBuffer: MTLBuffer?
     private var preparedLightningVertexCount: Int = 0
     private var needsSceneModelsLayer: Bool = false
+    private var needsAppLayersLayer: Bool = false
 
     init(device: MTLDevice,
          source: EndureRenderSource,
@@ -134,11 +139,14 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         preparedInstancedDraws.removeAll(keepingCapacity: true)
         preparedWaterDraws.removeAll(keepingCapacity: true)
         preparedRouteDraws.removeAll(keepingCapacity: true)
+        preparedMvtRouteDraws.removeAll(keepingCapacity: true)
         preparedVolumeDraw = nil
+        preparedUserLocationDraws.removeAll(keepingCapacity: true)
         preparedWeatherUniforms = nil
         preparedLightningBuffer = nil
         preparedLightningVertexCount = 0
         needsSceneModelsLayer = false
+        needsAppLayersLayer = false
 
         // Report ModelArchive replaced OSM IDs back to the controller so the host app
         // can atomically suppress matching procedural buildings/props.
@@ -361,7 +369,114 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             needsSceneModelsLayer = true
         }
 
-        // 6. Prepare GPU weather (precipitation + cloud strata dome + lightning bolts).
+        // 6. Prepare Secondary MVT Route Overlays (async tile fetches + Metal route ribbons in .appLayers).
+        let visibleMvtOverlays = snapshot.mvtRouteOverlays.filter(\.visible)
+        if visibleMvtOverlays.isEmpty == false {
+            var allVisibleTilesByOverlay: [(EndureMvtRouteOverlayConfig, [EndureTileCoord])] = []
+            var hasher = Hasher()
+            let sourceRef = self.source
+            for overlay in visibleMvtOverlays {
+                let tiles = EndureVisibleTileMath.visibleTiles(
+                    frameContext: frameContext,
+                    minZoom: overlay.minZoom,
+                    maxZoom: overlay.maxZoom
+                )
+                snapshot.mvtRouteTileStore.setVisibleTiles(tiles, forOverlayId: overlay.id)
+                hasher.combine(overlay.id)
+                for coord in tiles {
+                    hasher.combine(coord)
+                    snapshot.mvtRouteTileStore.scheduleFetchIfNeeded(overlay: overlay, coord: coord) {
+                        sourceRef.requestOverlayFrame()
+                    }
+                }
+                allVisibleTilesByOverlay.append((overlay, tiles))
+            }
+            let zoomBucket = Int(round(frameContext.planningZoom * 2.0))
+            let newSig = (
+                overlayRev: snapshot.mvtRouteOverlaysRevision,
+                storeRev: snapshot.mvtRouteTileStore.revision,
+                zoomBucket: zoomBucket,
+                tilesHash: hasher.finalize()
+            )
+            if newSig != mvtRouteSignature {
+                mvtRouteSignature = newSig
+                var combinedRoutes: [EndureDrapedRoute] = []
+                for (overlay, tiles) in allVisibleTilesByOverlay {
+                    combinedRoutes.append(contentsOf: snapshot.mvtRouteTileStore.buildDrapedRoutes(
+                        for: overlay,
+                        visibleTiles: tiles,
+                        zoom: frameContext.planningZoom
+                    ))
+                }
+                rebuildMvtRoutes(combinedRoutes, elevationSampler: elevSampler)
+            }
+            for routeGPU in mvtRouteMeshesGPU {
+                let transform = EndurePickMath.makeFlatTransform(
+                    originLat: routeGPU.originLat,
+                    originLng: routeGPU.originLng,
+                    originElevationMeters: 0,
+                    cameraUniform: cameraUniform,
+                    flatRenderPan: flatState.pan,
+                    renderMapSize: flatState.renderMapSize,
+                    reliefDatumMetres: reliefDatum,
+                    reliefStrength: reliefStrength,
+                    reliefUnitsPerMetre: reliefUnits
+                )
+                preparedMvtRouteDraws.append((routeGPU, transform))
+                needsAppLayersLayer = true
+            }
+        } else if mvtRouteMeshesGPU.isEmpty == false {
+            mvtRouteMeshesGPU.removeAll()
+            mvtRouteSignature = (0, 0, -1, 0)
+        }
+
+        // 7. Prepare Apple-Maps-style User Location Puck, Accuracy Circle & Heading Cone (.appLayers).
+        if let userLoc = snapshot.userLocation, userLoc.isRenderable, let coord = userLoc.coordinate {
+            let latRad = coord.latitude * .pi / 180.0
+            let lngRad = coord.longitude * .pi / 180.0
+            let centerXY = ImmersiveMapProjection.flatWorldPosition(
+                latitude: latRad,
+                longitude: lngRad,
+                flatRenderPan: flatState.pan,
+                renderMapSize: flatState.renderMapSize
+            )
+            let upm = Float(ImmersiveMapProjection.worldUnitsPerMeter(
+                latitudeRadians: latRad,
+                renderMapSize: flatState.renderMapSize
+            ))
+            let elevMeters = elevSampler(coord.longitude, coord.latitude) ?? 0
+            let worldZ: Float
+            if reliefStrength > 0.001 && reliefUnits > 0 {
+                worldZ = (Float(elevMeters) - reliefDatum) * reliefUnits * reliefStrength
+            } else {
+                worldZ = 0
+            }
+            // Keep puck radius ~10.5pt in screen space across zooms.
+            let worldSizePerPoint = Float(flatState.renderMapSize) / Float(max(512.0 * pow(2.0, frameContext.planningZoom), 1.0))
+            let puckRadiusWorld = max(10.5 * worldSizePerPoint, 1e-6)
+            let accuracyRadiusWorld = Float(max(0, userLoc.accuracyMeters)) * upm
+            let headingRad = Float((userLoc.headingDegrees ?? 0) * .pi / 180.0)
+            let hasHeading: Float = userLoc.headingDegrees != nil ? 1.0 : 0.0
+            let appleBlue = SIMD3<Float>(0.0, 122.0 / 255.0, 1.0)
+
+            if accuracyRadiusWorld > puckRadiusWorld * 0.5 {
+                preparedUserLocationDraws.append(EndureUserLocationUniforms(
+                    mvp: cameraUniform.matrix,
+                    centerAndHalfExtent: SIMD4<Float>(centerXY.x, centerXY.y, accuracyRadiusWorld * 1.05, worldZ),
+                    radiiAndHeading: SIMD4<Float>(puckRadiusWorld, accuracyRadiusWorld, headingRad, hasHeading),
+                    colorAndMode: SIMD4<Float>(appleBlue.x, appleBlue.y, appleBlue.z, 0.0)
+                ))
+            }
+            preparedUserLocationDraws.append(EndureUserLocationUniforms(
+                mvp: cameraUniform.matrix,
+                centerAndHalfExtent: SIMD4<Float>(centerXY.x, centerXY.y, puckRadiusWorld * 3.8, worldZ),
+                radiiAndHeading: SIMD4<Float>(puckRadiusWorld, accuracyRadiusWorld, headingRad, hasHeading),
+                colorAndMode: SIMD4<Float>(appleBlue.x, appleBlue.y, appleBlue.z, 1.0)
+            ))
+            needsAppLayersLayer = true
+        }
+
+        // 8. Prepare GPU weather (precipitation + cloud strata dome + lightning bolts).
         let weather = snapshot.weather
         if weather.needsContinuousRendering {
             let eyeGeo = EndurePickMath.geoCoordinate(
@@ -426,6 +541,9 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         if needsSceneModelsLayer {
             builder.sceneModelsEnabled = true
         }
+        if needsAppLayersLayer {
+            builder.appLayersEnabled = true
+        }
     }
 
     func encode(layer: RenderLayer, encoder: MTLRenderCommandEncoder, frameContext: FrameContext) {
@@ -444,6 +562,9 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
 
         case .sceneModels:
             encodeTranslucentAndOverlayGeometry(encoder: encoder, frameContext: frameContext)
+
+        case .appLayers:
+            encodeAppLayerOverlays(encoder: encoder, frameContext: frameContext)
 
         default:
             return
@@ -695,6 +816,53 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         encoder.setDepthStencilState(depthDisabledState)
     }
 
+    // MARK: - World Pass (.appLayers): Secondary MVT Routes & Apple-Maps User Location Puck
+
+    private func encodeAppLayerOverlays(encoder: MTLRenderCommandEncoder,
+                                        frameContext: FrameContext) {
+        guard needsAppLayersLayer else { return }
+
+        encoder.setCullMode(.none)
+        encoder.setDepthStencilState(depthDisabledState)
+
+        // 1. Secondary MVT route polylines + white selection glow underlays.
+        if preparedMvtRouteDraws.isEmpty == false {
+            GroundFogUniform.bind(GroundFogUniform.resolveForBuildings(frameContext: frameContext), encoder: encoder)
+            var env = currentEnvUniforms
+            encoder.setRenderPipelineState(resources.routePipeline)
+            encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
+            for item in preparedMvtRouteDraws {
+                var transform = item.transform
+                var routeUniforms = EndureRouteUniforms(
+                    activeColor: item.route.route.activeColor,
+                    remainingColor: item.route.route.remainingColor,
+                    glowParams: SIMD4<Float>(item.route.route.progress,
+                                             item.route.route.glowWidthFraction,
+                                             Float(frameContext.time),
+                                             0)
+                )
+                encoder.setVertexBuffer(item.route.vertexBuffer, offset: 0, index: 0)
+                encoder.setVertexBytes(&transform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
+                encoder.setFragmentBytes(&routeUniforms, length: MemoryLayout<EndureRouteUniforms>.stride, index: 1)
+                encoder.drawIndexedPrimitives(type: .triangle,
+                                              indexCount: item.route.indexCount,
+                                              indexType: .uint32,
+                                              indexBuffer: item.route.indexBuffer,
+                                              indexBufferOffset: 0)
+            }
+        }
+
+        // 2. Apple-Maps-style user location accuracy circle, compass heading cone & blue dot.
+        if preparedUserLocationDraws.isEmpty == false {
+            encoder.setRenderPipelineState(resources.userLocationPipeline)
+            for var uniforms in preparedUserLocationDraws {
+                encoder.setVertexBytes(&uniforms, length: MemoryLayout<EndureUserLocationUniforms>.stride, index: 0)
+                encoder.setFragmentBytes(&uniforms, length: MemoryLayout<EndureUserLocationUniforms>.stride, index: 0)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+            }
+        }
+    }
+
     // MARK: - GPU Cache Synchronization
 
     private func syncTextures(_ payload: EndureTextureUploadPayload?) {
@@ -829,7 +997,18 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                                revision: UInt64,
                                elevationSampler: (Double, Double) -> Double?) {
         routeMeshesRevision = revision
-        routeMeshesGPU.removeAll(keepingCapacity: true)
+        routeMeshesGPU = buildRouteGPUBuffers(routes, elevationSampler: elevationSampler)
+    }
+
+    private func rebuildMvtRoutes(_ routes: [EndureDrapedRoute],
+                                  elevationSampler: (Double, Double) -> Double?) {
+        mvtRouteMeshesGPU = buildRouteGPUBuffers(routes, elevationSampler: elevationSampler)
+    }
+
+    private func buildRouteGPUBuffers(_ routes: [EndureDrapedRoute],
+                                      elevationSampler: (Double, Double) -> Double?) -> [RouteGPU] {
+        var result: [RouteGPU] = []
+        result.reserveCapacity(routes.count)
         for route in routes {
             guard let built = EndureGeometryBuilders.buildDrapedRouteMesh(route: route, elevationSampler: elevationSampler),
                   let vb = device.makeBuffer(bytes: built.vertices,
@@ -840,7 +1019,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                                              options: .storageModeShared) else {
                 continue
             }
-            routeMeshesGPU.append(RouteGPU(
+            result.append(RouteGPU(
                 originLat: built.originLat,
                 originLng: built.originLng,
                 vertexBuffer: vb,
@@ -850,6 +1029,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 gpuBytes: vb.length + ib.length
             ))
         }
+        return result
     }
 
     private func rebuildVolumes(_ volumes: [EndureOverlayVolume],
@@ -892,6 +1072,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         for w in waterTilesGPU.values { total += w.gpuBytes }
         for a in instancedAssetsGPU.values { total += a.gpuBytes }
         for r in routeMeshesGPU { total += r.gpuBytes }
+        for r in mvtRouteMeshesGPU { total += r.gpuBytes }
         if let v = volumeMeshGPU { total += v.gpuBytes }
         return total
     }
@@ -900,6 +1081,8 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         // Drop non-essential cached route/volume meshes; controller will rebuild on next frame.
         routeMeshesGPU.removeAll()
         routeMeshesRevision = 0
+        mvtRouteMeshesGPU.removeAll()
+        mvtRouteSignature = (0, 0, -1, 0)
         volumeMeshGPU = nil
         volumeMeshRevision = 0
     }

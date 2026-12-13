@@ -37,6 +37,7 @@ final class MapGestureController: NSObject, NSGestureRecognizerDelegate {
     private var clickSequence = MapClickSequence()
     private let rotationGesture: NSRotationGestureRecognizer
     private let magnificationGesture: NSMagnificationGestureRecognizer
+    private let longPressGesture: NSPressGestureRecognizer
     private var panMode: PanMode = .pan
 
     init(mapView: ImmersiveMapNSView) {
@@ -46,6 +47,7 @@ final class MapGestureController: NSObject, NSGestureRecognizerDelegate {
         self.clickObserver = MapClickObserver()
         self.rotationGesture = NSRotationGestureRecognizer()
         self.magnificationGesture = NSMagnificationGestureRecognizer()
+        self.longPressGesture = NSPressGestureRecognizer()
         super.init()
 
         configureGestures(in: mapView)
@@ -82,6 +84,9 @@ final class MapGestureController: NSObject, NSGestureRecognizerDelegate {
     /// and the panel's buttons/toggles cannot be pressed.
     func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer,
                            shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
+        if gestureRecognizer === longPressGesture, mapView?.tapHandler.longPressAction == nil {
+            return false
+        }
         guard let mapView, let superview = mapView.superview else {
             return true
         }
@@ -126,6 +131,19 @@ final class MapGestureController: NSObject, NSGestureRecognizerDelegate {
         magnificationGesture.action = #selector(handleMagnification(_:))
         magnificationGesture.delegate = self
         mapView.addGestureRecognizer(magnificationGesture)
+
+        longPressGesture.target = self
+        longPressGesture.action = #selector(handleLongPress(_:))
+        longPressGesture.minimumPressDuration = 0.5
+        longPressGesture.allowableMovement = 4.0
+        longPressGesture.buttonMask = 0x1
+        longPressGesture.delegate = self
+        mapView.addGestureRecognizer(longPressGesture)
+    }
+
+    @objc private func handleLongPress(_ gesture: NSPressGestureRecognizer) {
+        guard let mapView, gesture.state == .began else { return }
+        mapView.tapHandler.handleLongPress(at: gesture.location(in: mapView))
     }
 
     // MARK: - Click

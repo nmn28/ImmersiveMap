@@ -11,6 +11,7 @@ import Foundation
 final class ImmersiveMapEndureRuntime: EndureRenderSource, @unchecked Sendable {
     private let lock = NSLock()
     private var attachedController: ImmersiveMapEndureController?
+    private weak var renderRuntimeRef: ImmersiveMapRenderRuntime?
     private weak var reliefStore: GroundReliefStore?
     private var activeEnvironmentOverride: EndureEnvironmentSettings?
     private var environmentSettingsChangedHandler: (@MainActor (EndureEnvironmentSettings) -> Void)?
@@ -36,6 +37,7 @@ final class ImmersiveMapEndureRuntime: EndureRenderSource, @unchecked Sendable {
         let previous = lock.withLock { () -> ImmersiveMapEndureController? in
             let prev = attachedController
             attachedController = newController
+            renderRuntimeRef = newController != nil ? renderRuntime : nil
             if newController == nil {
                 activeEnvironmentOverride = nil
             }
@@ -91,6 +93,7 @@ final class ImmersiveMapEndureRuntime: EndureRenderSource, @unchecked Sendable {
         let prev = lock.withLock { () -> ImmersiveMapEndureController? in
             let p = attachedController
             attachedController = nil
+            renderRuntimeRef = nil
             activeEnvironmentOverride = nil
             return p
         }
@@ -134,5 +137,13 @@ final class ImmersiveMapEndureRuntime: EndureRenderSource, @unchecked Sendable {
     func recordPickFrameState(_ state: EndurePickFrameState) {
         let controller = lock.withLock { attachedController }
         controller?.updatePickFrameState(state)
+    }
+
+    func requestOverlayFrame() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let runtime = self.lock.withLock { self.renderRuntimeRef }
+            runtime?.requestFrame(reason: .externalStateChanged)
+        }
     }
 }

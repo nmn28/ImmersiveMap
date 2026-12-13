@@ -54,8 +54,19 @@ struct EndureTextureUploadPayload: Sendable {
     let revision: UInt64
 }
 
+struct EndureUserLocationState: Equatable, Sendable {
+    let coordinate: GeoCoordinate?
+    let accuracyMeters: Double
+    let headingDegrees: Double?
+    let visible: Bool
+
+    var isRenderable: Bool {
+        visible && coordinate != nil
+    }
+}
+
 /// Thread-safe snapshot of all Endure world content consumed by `EndureWorldRenderSubsystem`
-/// on each frame.
+/// and `EndureRasterOverlaySubsystem` on each frame.
 struct EndureWorldSnapshot: Sendable {
     let environment: EndureEnvironmentSettings
     let weather: EndureWeatherSettings
@@ -70,6 +81,11 @@ struct EndureWorldSnapshot: Sendable {
     let drapedRoutesRevision: UInt64
     let overlayVolumes: [EndureOverlayVolume]
     let overlayVolumesRevision: UInt64
+    let rasterOverlays: [EndureRasterOverlayConfig]
+    let mvtRouteOverlays: [EndureMvtRouteOverlayConfig]
+    let mvtRouteOverlaysRevision: UInt64
+    let mvtRouteTileStore: EndureMvtRouteTileStore
+    let userLocation: EndureUserLocationState?
     let isContinuousRenderingRequested: Bool
     let version: UInt64
 
@@ -80,6 +96,8 @@ struct EndureWorldSnapshot: Sendable {
             || drapedRoutes.isEmpty == false
             || overlayVolumes.isEmpty == false
             || weather.needsContinuousRendering
+            || mvtRouteOverlays.contains(where: \.visible)
+            || userLocation?.isRenderable == true
     }
 
     var needsContinuousRendering: Bool {
@@ -90,19 +108,21 @@ struct EndureWorldSnapshot: Sendable {
 }
 
 /// Internal protocol bridged by `ImmersiveMapEndureRuntime` into `RenderPersistentContext`.
-protocol EndureRenderSource: AnyObject {
+protocol EndureRenderSource: AnyObject, Sendable {
     func currentEndureSnapshot() -> EndureWorldSnapshot?
     func reportGpuMemoryBytes(_ bytes: Int)
     func reportModelArchiveReplacedOsmIds(_ ids: Set<UInt64>)
     func recordPickFrameState(_ state: EndurePickFrameState)
+    func requestOverlayFrame()
 }
 
 /// Empty fallback source used when no `ImmersiveMapEndureController` is attached.
-final class EmptyEndureRenderSource: EndureRenderSource {
+final class EmptyEndureRenderSource: EndureRenderSource, @unchecked Sendable {
     func currentEndureSnapshot() -> EndureWorldSnapshot? { nil }
     func reportGpuMemoryBytes(_ bytes: Int) {}
     func reportModelArchiveReplacedOsmIds(_ ids: Set<UInt64>) {}
     func recordPickFrameState(_ state: EndurePickFrameState) {}
+    func requestOverlayFrame() {}
 }
 
 /// Per-frame camera + projection state recorded after each Endure update so
@@ -139,6 +159,11 @@ private final class EndureControllerStateBox: @unchecked Sendable {
     private var drapedRoutesRevision: UInt64 = 0
     private var overlayVolumes: [EndureOverlayVolume] = []
     private var overlayVolumesRevision: UInt64 = 0
+    private var rasterOverlays: [EndureRasterOverlayConfig] = []
+    private var mvtRouteOverlays: [EndureMvtRouteOverlayConfig] = []
+    private var mvtRouteOverlaysRevision: UInt64 = 0
+    let mvtRouteTileStore = EndureMvtRouteTileStore()
+    private var userLocation: EndureUserLocationState?
     private var continuousRenderingEnabled: Bool = false
     private var revisionCounter: UInt64 = 0
     private var snapshotVersion: UInt64 = 0
@@ -339,6 +364,100 @@ private final class EndureControllerStateBox: @unchecked Sendable {
         }
     }
 
+    func setRasterOverlay(_ config: EndureRasterOverlayConfig) {
+        lock.withLock {
+            if let idx = rasterOverlays.firstIndex(where: { $0.id == config.id }) {
+                rasterOverlays[idx] = config
+            } else {
+                rasterOverlays.append(config)
+            }
+            snapshotVersion &+= 1
+        }
+    }
+
+    func removeRasterOverlay(id: String) -> Bool {
+        lock.withLock {
+            let before = rasterOverlays.count
+            rasterOverlays.removeAll { $0.id == id }
+            if rasterOverlays.count != before {
+                snapshotVersion &+= 1
+                return true
+            }
+            return false
+        }
+    }
+
+    func setMvtRouteOverlay(id: String,
+                            urlTemplate: String,
+                            sourceLayer: String,
+                            minZoom: Int,
+                            maxZoom: Int,
+                            visible: Bool,
+                            filterActivityTypes: Set<String>?,
+                            selectedRouteIds: Set<String>) {
+        lock.withLock {
+            let existingNonce = mvtRouteOverlays.first(where: { $0.id == id })?.refreshNonce ?? 0
+            let config = EndureMvtRouteOverlayConfig(
+                id: id,
+                urlTemplate: urlTemplate,
+                sourceLayer: sourceLayer,
+                minZoom: minZoom,
+                maxZoom: maxZoom,
+                visible: visible,
+                filterActivityTypes: filterActivityTypes,
+                selectedRouteIds: selectedRouteIds,
+                refreshNonce: existingNonce
+            )
+            if let idx = mvtRouteOverlays.firstIndex(where: { $0.id == id }) {
+                mvtRouteOverlays[idx] = config
+            } else {
+                mvtRouteOverlays.append(config)
+            }
+            revisionCounter &+= 1
+            mvtRouteOverlaysRevision = revisionCounter
+            snapshotVersion &+= 1
+        }
+    }
+
+    func refreshMvtRouteOverlay(id: String) -> Bool {
+        var didFind = false
+        lock.withLock {
+            if let idx = mvtRouteOverlays.firstIndex(where: { $0.id == id }) {
+                let old = mvtRouteOverlays[idx]
+                mvtRouteOverlays[idx] = EndureMvtRouteOverlayConfig(
+                    id: old.id,
+                    urlTemplate: old.urlTemplate,
+                    sourceLayer: old.sourceLayer,
+                    minZoom: old.minZoom,
+                    maxZoom: old.maxZoom,
+                    visible: old.visible,
+                    filterActivityTypes: old.filterActivityTypes,
+                    selectedRouteIds: old.selectedRouteIds,
+                    refreshNonce: old.refreshNonce &+ 1
+                )
+                revisionCounter &+= 1
+                mvtRouteOverlaysRevision = revisionCounter
+                snapshotVersion &+= 1
+                didFind = true
+            }
+        }
+        mvtRouteTileStore.invalidate(overlayId: id)
+        return didFind
+    }
+
+    func mvtPickInputs() -> (EndurePickFrameState?, [EndureMvtRouteOverlayConfig]) {
+        lock.withLock {
+            (latestPickFrameState, mvtRouteOverlays)
+        }
+    }
+
+    func setUserLocation(_ state: EndureUserLocationState) {
+        lock.withLock {
+            userLocation = state
+            snapshotVersion &+= 1
+        }
+    }
+
     func pickInputs() -> (EndurePickFrameState?,
                           [String: EndureInstancedBatchPayload],
                           [String: EndureProceduralBuildingTilePayload],
@@ -370,6 +489,11 @@ private final class EndureControllerStateBox: @unchecked Sendable {
                 drapedRoutesRevision: drapedRoutesRevision,
                 overlayVolumes: overlayVolumes,
                 overlayVolumesRevision: overlayVolumesRevision,
+                rasterOverlays: rasterOverlays,
+                mvtRouteOverlays: mvtRouteOverlays,
+                mvtRouteOverlaysRevision: mvtRouteOverlaysRevision,
+                mvtRouteTileStore: mvtRouteTileStore,
+                userLocation: userLocation,
                 isContinuousRenderingRequested: continuousRenderingEnabled,
                 version: snapshotVersion
             )
@@ -601,6 +725,100 @@ public final class ImmersiveMapEndureController {
     public func setOverlayVolumes(_ volumes: [EndureOverlayVolume]) {
         stateBox.setOverlayVolumes(volumes)
         notifyStateChanged()
+    }
+
+    // MARK: - External Raster Tile Overlays (Radar / CAMS AQI)
+
+    public func setRasterOverlay(id: String,
+                                 urlTemplate: String,
+                                 minZoom: Int,
+                                 maxZoom: Int,
+                                 opacity: Float,
+                                 fadeStartZoom: Float = 99,
+                                 fadeEndZoom: Float = 99,
+                                 visible: Bool) {
+        let config = EndureRasterOverlayConfig(
+            id: id,
+            urlTemplate: urlTemplate,
+            minZoom: minZoom,
+            maxZoom: maxZoom,
+            opacity: opacity,
+            fadeStartZoom: fadeStartZoom,
+            fadeEndZoom: fadeEndZoom,
+            visible: visible
+        )
+        stateBox.setRasterOverlay(config)
+        notifyStateChanged()
+    }
+
+    public func removeRasterOverlay(id: String) {
+        if stateBox.removeRasterOverlay(id: id) {
+            notifyStateChanged()
+        }
+    }
+
+    // MARK: - Secondary MVT Route Overlay & 44pt Picking
+
+    public func setMvtRouteOverlay(id: String,
+                                   urlTemplate: String,
+                                   sourceLayer: String,
+                                   minZoom: Int,
+                                   maxZoom: Int,
+                                   visible: Bool,
+                                   filterActivityTypes: Set<String>?,
+                                   selectedRouteIds: Set<String>) {
+        stateBox.setMvtRouteOverlay(
+            id: id,
+            urlTemplate: urlTemplate,
+            sourceLayer: sourceLayer,
+            minZoom: minZoom,
+            maxZoom: maxZoom,
+            visible: visible,
+            filterActivityTypes: filterActivityTypes,
+            selectedRouteIds: selectedRouteIds
+        )
+        notifyStateChanged()
+    }
+
+    public func refreshMvtRouteOverlay(id: String) {
+        _ = stateBox.refreshMvtRouteOverlay(id: id)
+        notifyStateChanged()
+    }
+
+    public func pickMvtRoutes(at viewPoint: CGPoint,
+                              viewportSize: CGSize,
+                              radiusPoints: CGFloat = 22.0) -> [EndureMvtRouteHit] {
+        let (frameState, overlays) = stateBox.mvtPickInputs()
+        guard let frameState else { return [] }
+        return stateBox.mvtRouteTileStore.pickRoutes(
+            at: viewPoint,
+            viewportSize: viewportSize,
+            radiusPoints: radiusPoints,
+            frameState: frameState,
+            overlays: overlays
+        )
+    }
+
+    // MARK: - User Location Puck & Heading Helper
+
+    public func setUserLocation(coordinate: GeoCoordinate?,
+                                accuracyMeters: Double,
+                                headingDegrees: Double?,
+                                visible: Bool) {
+        let state = EndureUserLocationState(
+            coordinate: coordinate,
+            accuracyMeters: max(0, accuracyMeters),
+            headingDegrees: headingDegrees,
+            visible: visible
+        )
+        stateBox.setUserLocation(state)
+        notifyStateChanged()
+    }
+
+    // MARK: - Internal Testing Helpers
+
+    var mvtRouteTileStore: EndureMvtRouteTileStore {
+        stateBox.mvtRouteTileStore
     }
 
     // MARK: - Unified Ray-Picking (Props -> Procedural Buildings -> Water -> Scene Models -> Ground)

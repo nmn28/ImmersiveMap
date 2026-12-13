@@ -13,12 +13,35 @@ final class ImmersiveMapTapHandler {
     private let selectionHandler: ImmersiveMapSelectionHandler
     private let cameraRuntime: ImmersiveMapCameraRuntime
 
+    /// App-supplied long-press callback (`.onLongPress`), invoked with the
+    /// unprojected geographic coordinate and view-space location.
+    var longPressAction: ((GeoCoordinate, CGPoint) -> Void)?
+
+    /// True when either an app `.onLongPress` callback or a secondary-tap
+    /// feature (such as the tile grid) wants long-press recognition.
+    var isLongPressHandled: Bool {
+        longPressAction != nil || isClaimed(.secondary)
+    }
+
     init(controlsRuntime: ImmersiveMapControlsRuntime,
          selectionHandler: ImmersiveMapSelectionHandler,
          cameraRuntime: ImmersiveMapCameraRuntime) {
         self.controlsRuntime = controlsRuntime
         self.selectionHandler = selectionHandler
         self.cameraRuntime = cameraRuntime
+    }
+
+    func handleLongPress(at point: CGPoint) {
+        guard controlsRuntime.containsControlPoint(point) == false else {
+            return
+        }
+        if selectionHandler.isClaimed(.secondary) {
+            _ = selectionHandler.handleMapTap(at: point, kind: .secondary)
+        }
+        if let longPressAction,
+           let coordinate = cameraRuntime.coordinate(at: point) {
+            longPressAction(coordinate, point)
+        }
     }
 
     func handleBackgroundTap(at point: CGPoint) {

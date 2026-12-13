@@ -143,6 +143,7 @@ final class ImmersiveMapHostRuntime {
                 pinTapAction: ((ImmersiveMapPinTapEvent) -> Void)?,
                 sceneModelTapAction: ((ImmersiveMapSceneModelTapEvent) -> Void)? = nil,
                 layerTapAction: ((ImmersiveMapLayerTapEvent) -> Void)? = nil,
+                longPressAction: ((GeoCoordinate, CGPoint) -> Void)? = nil,
                 frameRenderedAction: ((ImmersiveMapRenderedFrame) -> Void)? = nil,
                 terrainSurroundingsAction: ((ImmersiveMapTerrainSurroundings?) -> Void)? = nil,
                 reliefLoadedAction: (() -> Void)? = nil,
@@ -162,6 +163,7 @@ final class ImmersiveMapHostRuntime {
                         pinTapAction: pinTapAction,
                         sceneModelTapAction: sceneModelTapAction,
                         layerTapAction: layerTapAction,
+                        longPressAction: longPressAction,
                         frameRenderedAction: frameRenderedAction,
                         terrainSurroundingsAction: terrainSurroundingsAction,
                         reliefLoadedAction: reliefLoadedAction)
@@ -231,6 +233,7 @@ final class ImmersiveMapHostRuntime {
                         pinTapAction: nil,
                         sceneModelTapAction: nil,
                         layerTapAction: nil,
+                        longPressAction: nil,
                         frameRenderedAction: nil,
                         terrainSurroundingsAction: nil,
                         reliefLoadedAction: nil)
@@ -291,12 +294,14 @@ final class ImmersiveMapHostRuntime {
                          pinTapAction newPinTapAction: ((ImmersiveMapPinTapEvent) -> Void)?,
                          sceneModelTapAction newSceneModelTapAction: ((ImmersiveMapSceneModelTapEvent) -> Void)? = nil,
                          layerTapAction newLayerTapAction: ((ImmersiveMapLayerTapEvent) -> Void)? = nil,
+                         longPressAction newLongPressAction: ((GeoCoordinate, CGPoint) -> Void)? = nil,
                          frameRenderedAction newFrameRenderedAction: ((ImmersiveMapRenderedFrame) -> Void)? = nil,
                          terrainSurroundingsAction newTerrainSurroundingsAction: ((ImmersiveMapTerrainSurroundings?) -> Void)? = nil,
                          reliefLoadedAction newReliefLoadedAction: (() -> Void)? = nil) {
         runtimeGraph.pinSelection.tapAction = newPinTapAction
         runtimeGraph.sceneModelSelection.tapAction = newSceneModelTapAction
         runtimeGraph.layerSelection.tapAction = newLayerTapAction
+        runtimeGraph.tapHandler.longPressAction = newLongPressAction
         runtimeGraph.layerRuntime.shapesWanted = newLayerTapAction != nil || newSelectionController != nil
         runtimeGraph.renderRuntime.setFrameRenderedAction(newFrameRenderedAction)
         runtimeGraph.renderRuntime.setTerrainSurroundingsAction(newTerrainSurroundingsAction)

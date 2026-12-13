@@ -107,6 +107,10 @@ enum RenderGraphFactory {
                                                           shadowMapTextureProvider: shadowMapTextureProvider,
                                                           shadowFallbackTexture: shadows.shadowFallbackTexture,
                                                           riseSeconds: settings.scene.extrusion.riseSeconds)
+        let endureRasterOverlaySubsystem = EndureRasterOverlaySubsystem(device: context.metalContext.device,
+                                                                        source: context.endureSource,
+                                                                        resources: shared.get(EndureSharedResources.self),
+                                                                        depthDisabledState: depth.disabled)
         let endureWorldSubsystem = EndureWorldRenderSubsystem(device: context.metalContext.device,
                                                               source: context.endureSource,
                                                               resources: shared.get(EndureSharedResources.self),
@@ -213,6 +217,7 @@ enum RenderGraphFactory {
             tileProjectionIndexSubsystem,
             sceneModelSubsystem,
             modelTileSubsystem,
+            endureRasterOverlaySubsystem,
             endureWorldSubsystem,
             // Before the labels: the buildings' rise this frame
             // (`BuildingFrameState.rise`) is the height
@@ -259,6 +264,7 @@ enum RenderGraphFactory {
             pinSubsystem,
             sceneModelSubsystem,
             modelTileSubsystem,
+            endureRasterOverlaySubsystem,
             endureWorldSubsystem,
             layerSubsystem,
             tileGridSubsystem,

@@ -47,6 +47,7 @@ public struct ImmersiveMapView: View {
     private var pinTapAction: ((ImmersiveMapPinTapEvent) -> Void)?
     private var sceneModelTapAction: ((ImmersiveMapSceneModelTapEvent) -> Void)?
     private var layerTapAction: ((ImmersiveMapLayerTapEvent) -> Void)?
+    private var longPressAction: ((GeoCoordinate, CGPoint) -> Void)?
     private var frameRenderedAction: ((ImmersiveMapRenderedFrame) -> Void)?
     private var terrainSurroundingsAction: ((ImmersiveMapTerrainSurroundings?) -> Void)?
     private var reliefLoadedAction: (() -> Void)?
@@ -106,6 +107,7 @@ public struct ImmersiveMapView: View {
                                         pinTapAction: pinTapAction,
                                         sceneModelTapAction: sceneModelTapAction,
                                         layerTapAction: layerTapAction,
+                                        longPressAction: longPressAction,
                                         frameRenderedAction: frameRenderedAction,
                                         terrainSurroundingsAction: terrainSurroundingsAction,
                                         reliefLoadedAction: reliefLoadedAction,
@@ -149,6 +151,7 @@ private struct ImmersiveMapUIViewRepresentable: UIViewRepresentable {
     let pinTapAction: ((ImmersiveMapPinTapEvent) -> Void)?
     let sceneModelTapAction: ((ImmersiveMapSceneModelTapEvent) -> Void)?
     let layerTapAction: ((ImmersiveMapLayerTapEvent) -> Void)?
+    let longPressAction: ((GeoCoordinate, CGPoint) -> Void)?
     let frameRenderedAction: ((ImmersiveMapRenderedFrame) -> Void)?
     let terrainSurroundingsAction: ((ImmersiveMapTerrainSurroundings?) -> Void)?
     let reliefLoadedAction: (() -> Void)?
@@ -172,6 +175,7 @@ private struct ImmersiveMapUIViewRepresentable: UIViewRepresentable {
                                        pinTapAction: pinTapAction,
                                        sceneModelTapAction: sceneModelTapAction,
                                        layerTapAction: layerTapAction,
+                                       longPressAction: longPressAction,
                                        frameRenderedAction: frameRenderedAction,
                                        terrainSurroundingsAction: terrainSurroundingsAction,
                                        reliefLoadedAction: reliefLoadedAction,
@@ -190,6 +194,7 @@ private struct ImmersiveMapUIViewRepresentable: UIViewRepresentable {
                                         pinTapAction: pinTapAction,
                                         sceneModelTapAction: sceneModelTapAction,
                                         layerTapAction: layerTapAction,
+                                        longPressAction: longPressAction,
                                         frameRenderedAction: frameRenderedAction,
                                         terrainSurroundingsAction: terrainSurroundingsAction,
                                         reliefLoadedAction: reliefLoadedAction,
@@ -210,6 +215,7 @@ private struct ImmersiveMapUIViewRepresentable: UIViewRepresentable {
                       pinTapAction: pinTapAction,
                       sceneModelTapAction: sceneModelTapAction,
                       layerTapAction: layerTapAction,
+                      longPressAction: longPressAction,
                       frameRenderedAction: frameRenderedAction,
                       terrainSurroundingsAction: terrainSurroundingsAction,
                       reliefLoadedAction: reliefLoadedAction,
@@ -238,6 +244,7 @@ private struct ImmersiveMapUIViewRepresentable: NSViewRepresentable {
     let pinTapAction: ((ImmersiveMapPinTapEvent) -> Void)?
     let sceneModelTapAction: ((ImmersiveMapSceneModelTapEvent) -> Void)?
     let layerTapAction: ((ImmersiveMapLayerTapEvent) -> Void)?
+    let longPressAction: ((GeoCoordinate, CGPoint) -> Void)?
     let frameRenderedAction: ((ImmersiveMapRenderedFrame) -> Void)?
     let terrainSurroundingsAction: ((ImmersiveMapTerrainSurroundings?) -> Void)?
     let reliefLoadedAction: (() -> Void)?
@@ -261,6 +268,7 @@ private struct ImmersiveMapUIViewRepresentable: NSViewRepresentable {
                                        pinTapAction: pinTapAction,
                                        sceneModelTapAction: sceneModelTapAction,
                                        layerTapAction: layerTapAction,
+                                       longPressAction: longPressAction,
                                        frameRenderedAction: frameRenderedAction,
                                        terrainSurroundingsAction: terrainSurroundingsAction,
                                        reliefLoadedAction: reliefLoadedAction,
@@ -279,6 +287,7 @@ private struct ImmersiveMapUIViewRepresentable: NSViewRepresentable {
                                         pinTapAction: pinTapAction,
                                         sceneModelTapAction: sceneModelTapAction,
                                         layerTapAction: layerTapAction,
+                                        longPressAction: longPressAction,
                                         frameRenderedAction: frameRenderedAction,
                                         terrainSurroundingsAction: terrainSurroundingsAction,
                                         reliefLoadedAction: reliefLoadedAction,
@@ -299,6 +308,7 @@ private struct ImmersiveMapUIViewRepresentable: NSViewRepresentable {
                       pinTapAction: pinTapAction,
                       sceneModelTapAction: sceneModelTapAction,
                       layerTapAction: layerTapAction,
+                      longPressAction: longPressAction,
                       frameRenderedAction: frameRenderedAction,
                       terrainSurroundingsAction: terrainSurroundingsAction,
                       reliefLoadedAction: reliefLoadedAction,
@@ -757,6 +767,14 @@ public extension ImmersiveMapView {
     func onLayerTap(_ action: @escaping (ImmersiveMapLayerTapEvent) -> Void) -> ImmersiveMapView {
         var view = self
         view.layerTapAction = action
+        return view
+    }
+
+    /// Calls `action` on a 0.5-second long press on the map surface with the
+    /// unprojected geographic coordinate and view-space point.
+    func onLongPress(_ action: @escaping (GeoCoordinate, CGPoint) -> Void) -> ImmersiveMapView {
+        var view = self
+        view.longPressAction = action
         return view
     }
 

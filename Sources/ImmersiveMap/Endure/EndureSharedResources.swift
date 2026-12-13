@@ -18,6 +18,8 @@ struct EndureSharedResources: SharedGPUResources {
     let lightningPipeline: MTLRenderPipelineState
     let routePipeline: MTLRenderPipelineState
     let volumePipeline: MTLRenderPipelineState
+    let rasterOverlayPipeline: MTLRenderPipelineState
+    let userLocationPipeline: MTLRenderPipelineState
     let bloomPipeline: MTLRenderPipelineState
     let ssaoPipeline: MTLRenderPipelineState
 
@@ -149,6 +151,16 @@ struct EndureSharedResources: SharedGPUResources {
                                             fragment: "endureVolumeFragment",
                                             vertexDescriptor: volumeVD,
                                             blending: true))
+        let rasterOverlayPipeline = try! device.makeRenderPipelineState(
+            descriptor: makeWorldDescriptor(vertex: "endureRasterOverlayVertex",
+                                            fragment: "endureRasterOverlayFragment",
+                                            vertexDescriptor: nil,
+                                            blending: true))
+        let userLocationPipeline = try! device.makeRenderPipelineState(
+            descriptor: makeWorldDescriptor(vertex: "endureUserLocationVertex",
+                                            fragment: "endureUserLocationFragment",
+                                            vertexDescriptor: nil,
+                                            blending: true))
         let bloomPipeline = try! device.makeRenderPipelineState(
             descriptor: makePostDescriptor(fragment: "endureBloomFragment"))
         let ssaoPipeline = try! device.makeRenderPipelineState(
@@ -177,6 +189,8 @@ struct EndureSharedResources: SharedGPUResources {
             lightningPipeline: lightningPipeline,
             routePipeline: routePipeline,
             volumePipeline: volumePipeline,
+            rasterOverlayPipeline: rasterOverlayPipeline,
+            userLocationPipeline: userLocationPipeline,
             bloomPipeline: bloomPipeline,
             ssaoPipeline: ssaoPipeline,
             surfaceMaskState: surfaceMaskState,
