@@ -100,6 +100,7 @@ enum RenderGraphFactory {
                                                             shadowMapTextureProvider: shadowMapTextureProvider,
                                                             shadowFallbackTexture: shadows.shadowFallbackTexture)
         let modelTileSubsystem = ModelTileRenderSubsystem(store: context.modelTileStore,
+                                                          horizonStore: context.horizonModelTileStore,
                                                           pipeline: shared.get(ModelTilePipeline.self),
                                                           extrudedDepthState: depth.scene,
                                                           surfaceMaskState: sceneModels.surfaceMaskState,

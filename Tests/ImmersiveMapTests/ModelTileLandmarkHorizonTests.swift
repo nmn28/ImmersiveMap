@@ -246,6 +246,187 @@ final class ModelTileLandmarkHorizonTests: XCTestCase {
                        "Changing landmark view distance or min zoom must apply live without recreating ModelTileStore")
     }
 
+    func testLandmarkArchiveURLBuilderAndWithDrawingBehavior() {
+        let day = ImmersiveMapSettings.day
+        XCTAssertNil(day.modelArchive.landmarkArchiveURL)
+
+        let primaryURL = URL(string: "https://cdn.example.com/models.pmtiles")!
+        let landmarkURL = URL(string: "https://cdn.example.com/landmarks.pmtiles")!
+
+        let configured = day
+            .modelArchive(primaryURL)
+            .landmarkArchive(landmarkURL)
+        XCTAssertEqual(configured.modelArchive.archiveURL, primaryURL)
+        XCTAssertEqual(configured.modelArchive.landmarkArchiveURL, landmarkURL)
+
+        // Setting modelArchive preserves landmarkArchiveURL regardless of chaining order.
+        let reversed = day
+            .landmarkArchive(landmarkURL)
+            .modelArchive(primaryURL)
+        XCTAssertEqual(reversed.modelArchive.archiveURL, primaryURL)
+        XCTAssertEqual(reversed.modelArchive.landmarkArchiveURL, landmarkURL)
+
+        // Clearing landmarkArchive sets it back to nil without affecting primary archiveURL.
+        let cleared = configured.landmarkArchive(nil)
+        XCTAssertEqual(cleared.modelArchive.archiveURL, primaryURL)
+        XCTAssertNil(cleared.modelArchive.landmarkArchiveURL)
+
+        // landmarkArchiveURL MUST stay out of withDrawing(of:) so changing it
+        // triggers horizon store recreation in RenderPersistentContext.applySettings.
+        let withoutLandmark = day.modelArchive(primaryURL).modelArchive
+        let withLandmark = configured.modelArchive
+        XCTAssertNotEqual(withoutLandmark.withDrawing(of: withLandmark), withLandmark,
+                          "Changing landmarkArchiveURL must not be treated as a drawing-only change")
+        XCTAssertNil(withoutLandmark.withDrawing(of: withLandmark).landmarkArchiveURL)
+    }
+
+    func testDualStoreRoutingLeavesPrimaryStoreUntouchedAtZ12AndZ13() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device is unavailable")
+        }
+        guard ModelTileMesh.isSupported(device: device) else {
+            throw XCTSkip("This GPU has no ASTC textures")
+        }
+        guard let library = try? device.makeDefaultLibrary(bundle: ImmersiveMapResourceBundle.bundle()) else {
+            throw XCTSkip("Compiled Metal library is unavailable")
+        }
+
+        let schema = ImmersiveMapSettings.day.mapStyle.schema
+        let primaryRequested = Locked<[Tile]>([])
+        let horizonRequested = Locked<[Tile]>([])
+
+        let primaryStore = ModelTileStore(device: device,
+                                          schema: schema,
+                                          costLimitBytes: 1 << 20,
+                                          loadTile: { tile in
+                                              primaryRequested.withLock { $0.append(tile) }
+                                              return .missing
+                                          })
+        let horizonStore = ModelTileStore(device: device,
+                                          schema: schema,
+                                          costLimitBytes: 1 << 20,
+                                          loadTile: { tile in
+                                              horizonRequested.withLock { $0.append(tile) }
+                                              return .missing
+                                          })
+
+        let pipeline = ModelTilePipeline(metalDevice: device,
+                                         pixelFormat: .bgra8Unorm,
+                                         library: library,
+                                         sampleCount: 1)
+        let depthState = try XCTUnwrap(device.makeDepthStencilState(descriptor: MTLDepthStencilDescriptor()))
+        let shadowFallback = FallbackDepthTexture.make(device: device,
+                                                       pixelFormat: ShadowCascadeAtlas.depthPixelFormat,
+                                                       arrayLength: ShadowCascadeAtlas.sliceCount,
+                                                       label: "TestShadowFallback")
+
+        let subsystem = ModelTileRenderSubsystem(store: primaryStore,
+                                                 horizonStore: horizonStore,
+                                                 pipeline: pipeline,
+                                                 extrudedDepthState: depthState,
+                                                 surfaceMaskState: depthState,
+                                                 depthDisabledState: depthState,
+                                                 shadowMapTextureProvider: { nil },
+                                                 shadowFallbackTexture: shadowFallback,
+                                                 riseSeconds: 0)
+
+        func makeFrameContext(zoom: Double, visibleTiles: [VisibleTile], tileZoomLevel: Int) -> (FrameContext, FrameDiagnostics) {
+            let lat = 37.7749
+            let lon = -122.4194
+            let norm = ImmersiveMapProjection.worldMercator(latitude: lat * .pi / 180.0,
+                                                            longitude: lon * .pi / 180.0)
+            let cameraState = ImmersiveMapCameraState(centerWorldMercator: norm, zoom: zoom, bearing: 0, pitch: 0)
+            let renderMapSize = pow(2.0, zoom) * 512.0
+            let flatPan = SIMD2<Double>(1.0 - 2.0 * norm.x, 1.0 - 2.0 * norm.y)
+            let flatState = FlatRenderState(pan: flatPan, renderMapSize: renderMapSize)
+            let presentation = ResolvedPresentationState(
+                semanticWorldState: SemanticWorldState(cameraState: cameraState),
+                presentationState: ImmersiveMapPresentationState(transition: 1.0),
+                renderNormalizationState: RenderNormalizationState(zoomScale: pow(2.0, zoom),
+                                                                   globeRenderRadius: 1.0,
+                                                                   flatRenderMapSize: renderMapSize),
+                renderSurfaceMode: .flat,
+                screenSpaceProjectionMode: .flat,
+                globeRenderState: GlobeRenderState(pan: norm,
+                                                   renderRadius: 1.0,
+                                                   globeUniform: GlobeUniform(panX: 0, panY: 0, radius: 1, transition: 1)),
+                flatRenderState: flatState
+            )
+            // Wide orthographic projection so every candidate around the camera is frustum-visible.
+            let widePV = Matrix.scaleMatrix(sx: 1e-6, sy: 1e-6, sz: 1e-6)
+            let matrices = FrameCameraMatrices(projectionView: widePV,
+                                               view: matrix_identity_float4x4,
+                                               screen: matrix_identity_float4x4)
+            let diagnostics = FrameDiagnostics(frameIndex: 1, frameDeltaTime: 1.0 / 60.0)
+            let settings = ImmersiveMapSettings.day
+            let services = FrameContextServices(diagnostics: diagnostics,
+                                                settings: settings,
+                                                baseColors: FrameBaseColors(settings.mapStyle.baseColors, atZoom: zoom),
+                                                now: Date())
+            let centerTile = Tile.containing(normalizedWorld: norm, zoom: max(tileZoomLevel, 0))
+            let visible = VisibleContentState(centerWorldMercator: norm,
+                                              center: Center(tileX: Double(centerTile.x), tileY: Double(centerTile.y)),
+                                              visibleTiles: visibleTiles,
+                                              tileZoomLevel: tileZoomLevel,
+                                              coverageVersion: 1)
+            let ctx = FrameContext(frameIndex: 1,
+                                   time: 1.0,
+                                   deltaTime: 1.0 / 60.0,
+                                   drawSize: CGSize(width: 800, height: 600),
+                                   viewport: SIMD2<Float>(800, 600),
+                                   cameraMatrices: matrices,
+                                   cameraEye: SIMD3<Float>(0, 0, 1000),
+                                   commandBuffer: nil,
+                                   services: services,
+                                   planningZoom: zoom,
+                                   resolvedPresentation: presentation,
+                                   visibleContent: visible,
+                                   diagnostics: diagnostics)
+            return (ctx, diagnostics)
+        }
+
+        // At z12 and z13 (below minimumZoom 14), primaryStore must receive ZERO fetches,
+        // while horizonStore receives the z14 horizon tiles.
+        for zoom in [12.0, 13.0] {
+            let (ctx, diagnostics) = makeFrameContext(zoom: zoom, visibleTiles: [], tileZoomLevel: Int(zoom))
+            subsystem.update(frameContext: ctx)
+            XCTAssertGreaterThan(diagnostics.counters[.modelTiles] ?? 0, 0,
+                                 "z\(zoom) should request horizon z14 tiles")
+        }
+
+        // Allow detached load tasks to fire.
+        let deadline = Date().addingTimeInterval(5)
+        while horizonRequested.withLock({ $0.isEmpty }) && Date() < deadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+
+        XCTAssertTrue(primaryRequested.withLock { $0.isEmpty },
+                      "Primary store must receive zero tile fetches at z12/z13 when horizonStore is active")
+        let horizonAtLowZoom = horizonRequested.withLock { $0 }
+        XCTAssertFalse(horizonAtLowZoom.isEmpty,
+                       "Horizon store must receive z14 landmark tiles at z12/z13")
+        XCTAssertTrue(horizonAtLowZoom.allSatisfy { $0.z == ModelTileDetail.low.tileZoom },
+                      "Horizon store must only receive coarsest-LOD z14 tiles")
+
+        // At z14 (near-field active), nearWanted goes ONLY to primaryStore and horizon goes ONLY to horizonStore.
+        let normSF = ImmersiveMapProjection.worldMercator(latitude: 37.7749 * .pi / 180.0,
+                                                          longitude: -122.4194 * .pi / 180.0)
+        let centerZ14 = Tile.containing(normalizedWorld: normSF, zoom: 14)
+        let visibleZ14 = [VisibleTile(x: centerZ14.x, y: centerZ14.y, z: 14)]
+        let (ctxZ14, diagZ14) = makeFrameContext(zoom: 14.5, visibleTiles: visibleZ14, tileZoomLevel: 14)
+        subsystem.update(frameContext: ctxZ14)
+
+        let z14Deadline = Date().addingTimeInterval(5)
+        while primaryRequested.withLock({ $0.isEmpty }) && Date() < z14Deadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        let primaryAtZ14 = Set(primaryRequested.withLock { $0 })
+        XCTAssertFalse(primaryAtZ14.isEmpty, "Primary store must fetch near tiles at z14.5")
+        XCTAssertTrue(primaryAtZ14.contains(centerZ14), "Primary store should include the visible center z14 tile")
+        XCTAssertGreaterThan(diagZ14.counters[.modelTiles] ?? 0, primaryAtZ14.count,
+                             "Diagnostics modelTiles counter should sum near and horizon counts")
+    }
+
     func testModelTileLightingUniformLayoutAndMetalPipelineCompilation() throws {
         XCTAssertEqual(MemoryLayout<ModelTileLightingUniform>.stride, 16)
         XCTAssertEqual(ModelTileLightingUniform.bufferIndex, 5)

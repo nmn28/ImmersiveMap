@@ -1251,6 +1251,16 @@ public extension ImmersiveMapView {
         return view
     }
 
+    /// Points the map at a separate archive of coarsest-LOD (`z = 14`)
+    /// landmark model tiles for long-range horizon rendering, nil to fall back
+    /// to the primary `modelArchive`. See
+    /// ``ImmersiveMapSettings/ModelArchiveSettings``.
+    func landmarkArchive(_ archiveURL: URL?) -> ImmersiveMapView {
+        var view = self
+        view.settings = view.settings?.landmarkArchive(archiveURL)
+        return view
+    }
+
     /// The model archive and how its models load and draw, in full. See
     /// ``ImmersiveMapSettings/ModelArchiveSettings``.
     func modelArchiveSettings(_ modelArchive: ImmersiveMapSettings.ModelArchiveSettings) -> ImmersiveMapView {

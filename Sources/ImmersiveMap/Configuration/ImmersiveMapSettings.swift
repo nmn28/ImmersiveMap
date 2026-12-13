@@ -2410,6 +2410,11 @@ public struct ImmersiveMapSettings: Equatable, Sendable {
         /// The minimum ground view distance in meters guaranteed for archive
         /// landmarks via coarsest-LOD (`z = 14`) horizon tiles. Applies live.
         public var landmarkViewDistanceMeters: Double
+        /// Optional separate PMTiles archive holding coarsest-LOD (`z = 14`)
+        /// landmark-only tiles for long-range horizon rendering. When set,
+        /// horizon requests are routed exclusively to this archive's store so
+        /// the primary `archiveURL` incurs zero fetches below `minimumZoom`.
+        public var landmarkArchiveURL: URL?
 
         public init(archiveURL: URL?,
                     requestHeaders: [String: String],
@@ -2421,7 +2426,8 @@ public struct ImmersiveMapSettings: Equatable, Sendable {
                     highDetailZoom: Double,
                     detailSwitchMargin: Double,
                     landmarkMinimumZoom: Double = 12.0,
-                    landmarkViewDistanceMeters: Double = 4500.0) {
+                    landmarkViewDistanceMeters: Double = 4500.0,
+                    landmarkArchiveURL: URL? = nil) {
             self.archiveURL = archiveURL
             self.requestHeaders = requestHeaders
             self.memoryBudgetInBytes = memoryBudgetInBytes
@@ -2433,6 +2439,7 @@ public struct ImmersiveMapSettings: Equatable, Sendable {
             self.detailSwitchMargin = detailSwitchMargin
             self.landmarkMinimumZoom = landmarkMinimumZoom
             self.landmarkViewDistanceMeters = landmarkViewDistanceMeters
+            self.landmarkArchiveURL = landmarkArchiveURL
         }
 
         /// The bias at a camera zoom, within its range.
@@ -2907,6 +2914,15 @@ public extension ImmersiveMapSettings {
         var settings = self
         settings.modelArchive.archiveURL = archiveURL
         settings.modelArchive.requestHeaders = headers
+        return settings
+    }
+
+    /// Points the map at a separate archive of coarsest-LOD (`z = 14`)
+    /// landmark model tiles for long-range horizon rendering, nil to fall back
+    /// to the primary `modelArchive`. See `ModelArchiveSettings`.
+    func landmarkArchive(_ archiveURL: URL?) -> ImmersiveMapSettings {
+        var settings = self
+        settings.modelArchive.landmarkArchiveURL = archiveURL
         return settings
     }
 

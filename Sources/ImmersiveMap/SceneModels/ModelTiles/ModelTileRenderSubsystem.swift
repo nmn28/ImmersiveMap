@@ -56,6 +56,9 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
     /// the open map is another store (`RenderPersistentContext`).
     private let storeProvider: () -> ModelTileStore?
     private var store: ModelTileStore? { storeProvider() }
+    /// Optional separate store for coarsest-LOD (`z = 14`) landmark horizon tiles.
+    private let horizonStoreProvider: () -> ModelTileStore?
+    private var horizonStore: ModelTileStore? { horizonStoreProvider() }
     private let pipeline: ModelTilePipeline
     private let extrudedDepthState: MTLDepthStencilState
     private let surfaceMaskState: MTLDepthStencilState
@@ -78,9 +81,10 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
     /// tiles of another level load (`ModelTilePlanner.plan`).
     private var shownTiles: Set<WantedTile> = []
 
-    /// `store` is nil for a map without a model archive: the subsystem then
-    /// does nothing.
+    /// `store` is nil for a map without a model archive; `horizonStore` is an
+    /// optional separate store for long-range `z = 14` landmark tiles.
     init(store: @escaping @autoclosure () -> ModelTileStore?,
+         horizonStore: @escaping @autoclosure () -> ModelTileStore? = nil,
          pipeline: ModelTilePipeline,
          extrudedDepthState: MTLDepthStencilState,
          surfaceMaskState: MTLDepthStencilState,
@@ -89,6 +93,7 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
          shadowFallbackTexture: MTLTexture,
          riseSeconds: TimeInterval = 0) {
         self.storeProvider = store
+        self.horizonStoreProvider = horizonStore
         self.riseSeconds = riseSeconds
         self.pipeline = pipeline
         self.extrudedDepthState = extrudedDepthState
@@ -103,9 +108,11 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
         riseSeconds = frameContext.services.settings.scene.extrusion.riseSeconds
         drawItems.removeAll(keepingCapacity: true)
         shadowCasterItems.removeAll(keepingCapacity: true)
-        guard let store else { return }
+        let store = self.store
+        let horizonStore = self.horizonStore
+        guard store != nil || horizonStore != nil else { return }
         let settings = frameContext.services.settings.modelArchive
-        let isNearRaised = frameContext.renderSurfaceMode == .flat && frameContext.planningZoom >= settings.minimumZoom
+        let isNearRaised = store != nil && frameContext.renderSurfaceMode == .flat && frameContext.planningZoom >= settings.minimumZoom
         let isLandmarkRaised = frameContext.renderSurfaceMode == .flat && frameContext.planningZoom >= settings.landmarkMinimumZoom
         let time = frameContext.time
 
@@ -115,19 +122,25 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
         // every level and want none: nothing is loaded ahead.
         let baseMapZoom = isNearRaised ? frameContext.visibleContent.tileZoomLevel : Int.max
         frameContext.state[ModelTileFrameState.self].baseMapZoom = baseMapZoom
-        let nearWanted: [WantedTile] = isNearRaised
-            ? (ModelTilePlanner.tileZoom(of: detail, missingZooms: store.missingZooms).map { zoom in
+        let nearWanted: [WantedTile]
+        if isNearRaised, let store {
+            nearWanted = ModelTilePlanner.tileZoom(of: detail, missingZooms: store.missingZooms).map { zoom in
                 Self.wantedTiles(visibleTiles: frameContext.visibleContent.visibleTiles,
                                  zoom: zoom,
                                  baseMapZoom: baseMapZoom)
-            } ?? [])
-            : []
+            } ?? []
+        } else {
+            nearWanted = []
+        }
 
         let flatRenderState = frameContext.resolvedPresentation.flatRenderState
         let frustum = Frustum(pv: frameContext.cameraMatrices.projectionView)
 
+        let effectiveHorizonStore = horizonStore ?? store
         var visibleHorizonWanted: [WantedTile] = []
-        if isLandmarkRaised && store.missingZooms.contains(ModelTileDetail.low.tileZoom) == false {
+        if isLandmarkRaised,
+           let effectiveHorizonStore,
+           effectiveHorizonStore.missingZooms.contains(ModelTileDetail.low.tileZoom) == false {
             let cameraPosition = frameContext.mapCameraState.cameraPosition()
             let horizonCandidates = Self.landmarkHorizonTiles(
                 centerLatitude: cameraPosition.latitudeDegrees,
@@ -149,38 +162,74 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
             }
         }
 
-        // Request near-field tiles first (highest load priority), followed by
-        // frustum-visible coarsest-LOD horizon tiles, in one store call so both
-        // sets stay protected from cache eviction.
-        var tiles: [Tile] = []
-        var seenTiles = Set<Tile>()
-        for wantedTile in nearWanted where seenTiles.insert(wantedTile.tile).inserted {
-            tiles.append(wantedTile.tile)
-        }
-        for wantedTile in visibleHorizonWanted where seenTiles.insert(wantedTile.tile).inserted {
-            tiles.append(wantedTile.tile)
-        }
-        let (ready, pending) = store.meshes(for: tiles)
-        // Counted apart from the scene models' own meshes: a capture
-        // waits for both, and an app tells the city's tiles from its own
-        // models.
-        frameContext.services.diagnostics.setCounter(.modelTiles, value: tiles.count)
-        frameContext.services.diagnostics.setCounter(.pendingModelTiles, value: pending.count)
+        var nearMeshesByTile: [Tile: ModelTileMesh] = [:]
+        var horizonMeshesByTile: [Tile: ModelTileMesh] = [:]
+        let nearPendingTiles: Set<Tile>
 
-        var meshesByTile: [Tile: ModelTileMesh] = [:]
-        for mesh in ready {
-            meshesByTile[mesh.tile] = mesh
+        if let horizonStore {
+            // Dual-store path: route nearWanted exclusively to primary store
+            // (0 fetches at z12/z13) and visibleHorizonWanted exclusively to horizonStore.
+            var nearTiles: [Tile] = []
+            var seenNearTiles = Set<Tile>()
+            for wantedTile in nearWanted where seenNearTiles.insert(wantedTile.tile).inserted {
+                nearTiles.append(wantedTile.tile)
+            }
+            var horizonTiles: [Tile] = []
+            var seenHorizonTiles = Set<Tile>()
+            for wantedTile in visibleHorizonWanted where seenHorizonTiles.insert(wantedTile.tile).inserted {
+                horizonTiles.append(wantedTile.tile)
+            }
+
+            let nearResult = store?.meshes(for: nearTiles) ?? (ready: [], pending: [])
+            let horizonResult = horizonStore.meshes(for: horizonTiles)
+
+            // Counted apart from the scene models' own meshes: a capture
+            // waits for both, and an app tells the city's tiles from its own
+            // models.
+            frameContext.services.diagnostics.setCounter(.modelTiles, value: nearTiles.count + horizonTiles.count)
+            frameContext.services.diagnostics.setCounter(.pendingModelTiles, value: nearResult.pending.count + horizonResult.pending.count)
+
+            for mesh in nearResult.ready {
+                nearMeshesByTile[mesh.tile] = mesh
+            }
+            for mesh in horizonResult.ready {
+                horizonMeshesByTile[mesh.tile] = mesh
+            }
+            nearPendingTiles = Set(nearResult.pending)
+        } else if let store {
+            // Single-store fallback: request near-field tiles first (highest load priority),
+            // followed by frustum-visible coarsest-LOD horizon tiles, in one store call so both
+            // sets stay protected from cache eviction.
+            var tiles: [Tile] = []
+            var seenTiles = Set<Tile>()
+            for wantedTile in nearWanted where seenTiles.insert(wantedTile.tile).inserted {
+                tiles.append(wantedTile.tile)
+            }
+            for wantedTile in visibleHorizonWanted where seenTiles.insert(wantedTile.tile).inserted {
+                tiles.append(wantedTile.tile)
+            }
+            let (ready, pending) = store.meshes(for: tiles)
+            frameContext.services.diagnostics.setCounter(.modelTiles, value: tiles.count)
+            frameContext.services.diagnostics.setCounter(.pendingModelTiles, value: pending.count)
+
+            for mesh in ready {
+                nearMeshesByTile[mesh.tile] = mesh
+                horizonMeshesByTile[mesh.tile] = mesh
+            }
+            nearPendingTiles = Set(pending)
+        } else {
+            nearPendingTiles = []
         }
-        let readyTiles = Set(meshesByTile.keys)
-        let pendingTiles = Set(pending)
+
+        let nearReadyTiles = Set(nearMeshesByTile.keys)
         let plan = ModelTilePlanner.plan(wanted: nearWanted,
                                          state: { tile in
-                                             if readyTiles.contains(tile) { return .ready }
-                                             return pendingTiles.contains(tile) ? .pending : .absent
+                                             if nearReadyTiles.contains(tile) { return .ready }
+                                             return nearPendingTiles.contains(tile) ? .pending : .absent
                                          },
                                          holdIfLoaded: { tile in
-                                             guard let mesh = store.heldMesh(of: tile) else { return false }
-                                             meshesByTile[tile] = mesh
+                                             guard let mesh = store?.heldMesh(of: tile) else { return false }
+                                             nearMeshesByTile[tile] = mesh
                                              return true
                                          },
                                          shown: shownTiles)
@@ -195,7 +244,7 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
         shownTiles = Set(nearDrawn)
 
         let horizonDrawn: [WantedTile] = visibleHorizonWanted.filter { candidate in
-            guard let mesh = meshesByTile[candidate.tile],
+            guard let mesh = horizonMeshesByTile[candidate.tile],
                   mesh.landmarkIndexRanges.isEmpty == false else {
                 return false
             }
@@ -219,8 +268,7 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
         var namedNearTiles = Set<Tile>()
         var namedLandmarkTiles = Set<Tile>()
 
-        func emitDrawItem(for drawnTile: WantedTile, landmarksOnly: Bool) {
-            guard let mesh = meshesByTile[drawnTile.tile] else { return }
+        func emitDrawItem(for drawnTile: WantedTile, mesh: ModelTileMesh, landmarksOnly: Bool) {
             if landmarksOnly {
                 guard mesh.landmarkIndexRanges.isEmpty == false else { return }
                 if namedLandmarkTiles.insert(mesh.tile).inserted {
@@ -262,10 +310,12 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
         }
 
         for drawnTile in nearDrawn {
-            emitDrawItem(for: drawnTile, landmarksOnly: false)
+            guard let mesh = nearMeshesByTile[drawnTile.tile] else { continue }
+            emitDrawItem(for: drawnTile, mesh: mesh, landmarksOnly: false)
         }
         for drawnTile in horizonDrawn {
-            emitDrawItem(for: drawnTile, landmarksOnly: true)
+            guard let mesh = horizonMeshesByTile[drawnTile.tile] else { continue }
+            emitDrawItem(for: drawnTile, mesh: mesh, landmarksOnly: true)
         }
         frameContext.state[ModelTileFrameState.self].riseSignature = riseSignature
         state.hasShadowCasters = state.hasShadowCasters || shadowCasterItems.isEmpty == false
@@ -508,5 +558,6 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
 
     func handleMemoryWarning() {
         store?.handleMemoryWarning()
+        horizonStore?.handleMemoryWarning()
     }
 }

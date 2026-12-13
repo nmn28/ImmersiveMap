@@ -41,6 +41,9 @@ final class RenderPersistentContext {
     let sceneModelMeshStore: SceneModelMeshStore
     /// The models of the model archive, nil for a map without one.
     private(set) var modelTileStore: ModelTileStore?
+    /// Separate coarsest-LOD landmark archive store for horizon rendering,
+    /// nil when `ModelArchiveSettings.landmarkArchiveURL` is unset.
+    private(set) var horizonModelTileStore: ModelTileStore?
     /// The ground relief: the terrain the flattened ground rises by and
     /// the state the frames draw it by, nil while the relief is off
     /// (`TileSettings.GroundReliefSettings`).
@@ -130,6 +133,10 @@ final class RenderPersistentContext {
                                                   device: metal.device,
                                                   schema: styleRuntime.schema)
         self.modelTileStore?.eventSink = eventSink
+        self.horizonModelTileStore = ModelTileStore.makeHorizon(settings: config,
+                                                                device: metal.device,
+                                                                schema: styleRuntime.schema)
+        self.horizonModelTileStore?.eventSink = eventSink
         self.groundRelief = GroundReliefFrameState.make(settings: config,
                                                         hillshade: config.mapStyle.frameLook.hillshade,
                                                         occlusion: config.mapStyle.frameLook.terrainOcclusion,
@@ -166,11 +173,23 @@ final class RenderPersistentContext {
         // store: the map's own tiles do not depend on the models.
         let archive = settings.modelArchive
         if appliedSettings.modelArchive.withDrawing(of: archive) != archive {
-            let eventSink = modelTileStore?.eventSink ?? tileRenderStore.eventSink
-            modelTileStore = ModelTileStore.make(settings: settings,
-                                                 device: metalContext.device,
-                                                 schema: settings.mapStyle.schema)
-            modelTileStore?.eventSink = eventSink
+            let eventSink = modelTileStore?.eventSink ?? horizonModelTileStore?.eventSink ?? tileRenderStore.eventSink
+            var prevForPrimary = appliedSettings.modelArchive.withDrawing(of: archive)
+            prevForPrimary.landmarkArchiveURL = archive.landmarkArchiveURL
+            if prevForPrimary != archive {
+                modelTileStore = ModelTileStore.make(settings: settings,
+                                                     device: metalContext.device,
+                                                     schema: settings.mapStyle.schema)
+                modelTileStore?.eventSink = eventSink
+            }
+            var prevForHorizon = appliedSettings.modelArchive.withDrawing(of: archive)
+            prevForHorizon.archiveURL = archive.archiveURL
+            if prevForHorizon != archive {
+                horizonModelTileStore = ModelTileStore.makeHorizon(settings: settings,
+                                                                   device: metalContext.device,
+                                                                   schema: settings.mapStyle.schema)
+                horizonModelTileStore?.eventSink = eventSink
+            }
         }
         if Self.preparesTilesAlike(appliedSettings, settings) == false {
             tileRenderStore.reconfigure(styleRuntime: MapStyleRuntime(settings: settings), config: settings)

@@ -104,6 +104,23 @@ final class ModelTileSourceTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: cleared.cacheFileURL(for: Self.tile).path))
     }
 
+    func testClearingOneArchivesDiskCachePreservesSiblingArchive() async throws {
+        let models = try writeArchive(name: "models.pmtiles")
+        let landmarks = try writeArchive(name: "landmarks.pmtiles")
+
+        let modelsSource = makeSource(archiveURL: models.url)
+        let landmarksSource = makeSource(archiveURL: landmarks.url)
+        _ = try await modelsSource.tileBytes(Self.tile)
+        _ = try await landmarksSource.tileBytes(Self.tile)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: modelsSource.cacheFileURL(for: Self.tile).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: landmarksSource.cacheFileURL(for: Self.tile).path))
+
+        let clearedLandmarks = makeSource(archiveURL: landmarks.url, clearsDiskCache: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: clearedLandmarks.cacheFileURL(for: Self.tile).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: modelsSource.cacheFileURL(for: Self.tile).path),
+                      "Clearing one archive's disk cache must never wipe a sibling archive's directory")
+    }
+
     func testADiscardedTileIsReadFromTheArchiveAgain() async throws {
         let archive = try writeArchive()
         let source = makeSource(archiveURL: archive.url)

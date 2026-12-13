@@ -108,6 +108,30 @@ final class ModelTileStore: @unchecked Sendable {
                               costLimitBytes: archive.memoryBudgetInBytes)
     }
 
+    /// Separate horizon landmark store backed by `landmarkArchiveURL`, with a
+    /// compact GPU budget (`<= 32 MB`) and isolated disk cache.
+    static func makeHorizon(settings: ImmersiveMapSettings,
+                            device: MTLDevice,
+                            schema: any ImmersiveMapTileSchema) -> ModelTileStore? {
+        let archive = settings.modelArchive
+        guard let landmarkArchiveURL = archive.landmarkArchiveURL else {
+            return nil
+        }
+        guard ModelTileMesh.isSupported(device: device) else {
+            if ModelTileNoticeThrottle.unsupportedDevice.shouldLog() {
+                logger.warning("ImmersiveMap: this device's GPU has no ASTC textures, so the model archive is not loaded and the map draws its own buildings.")
+            }
+            return nil
+        }
+        let budget = min(archive.memoryBudgetInBytes, 32 * 1024 * 1024)
+        return ModelTileStore(device: device,
+                              schema: schema,
+                              source: ModelTileSource(archiveURL: landmarkArchiveURL,
+                                                      settings: archive,
+                                                      clearsDiskCache: false),
+                              costLimitBytes: budget)
+    }
+
     /// The test seam: the tile bytes from a closure, and a clock.
     init(device: MTLDevice,
          schema: any ImmersiveMapTileSchema,

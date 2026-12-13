@@ -89,11 +89,12 @@ final class ModelTileSource: @unchecked Sendable {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.urlCache = nil
         let session = URLSession(configuration: configuration)
+        let tileURLTemplate = (archiveURL == settings.archiveURL) ? settings.tileURLTemplate : nil
         self.init(archive: PMTilesArchiveClient(archiveURL: archiveURL,
                                                 requestHeaders: settings.requestHeaders,
                                                 session: session,
                                                 tileType: .unknown),
-                  addresses: settings.tileURLTemplate.map {
+                  addresses: tileURLTemplate.map {
                       TileURLClient(template: $0, requestHeaders: settings.requestHeaders, session: session)
                   },
                   diskCacheSizeInBytes: settings.diskCacheSizeInBytes,
@@ -119,7 +120,7 @@ final class ModelTileSource: @unchecked Sendable {
             .appendingPathComponent("v\(Self.diskCacheVersion)")
             .appendingPathComponent(String(hasher.finalize(), radix: 16))
         if clearsDiskCache {
-            try? FileManager.default.removeItem(at: rootDirectory)
+            try? FileManager.default.removeItem(at: archiveDirectory)
         }
         let remembered = try? String(contentsOf: archiveDirectory.appendingPathComponent(Self.currentVersionFileName),
                                      encoding: .utf8)
