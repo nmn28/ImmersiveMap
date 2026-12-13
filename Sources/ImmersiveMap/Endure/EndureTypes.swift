@@ -198,10 +198,10 @@ public struct EndureEnvironmentSettings: Equatable, Sendable {
         let blendedDaySky = simd_mix(daySky, duskSky, SIMD3<Float>(repeating: dusk))
         let skyColor = simd_mix(blendedDaySky, nightSky, SIMD3<Float>(repeating: night))
 
-        updated.scene.fog.horizonColor = fogColor
-        updated.scene.fog.skyColor = skyColor
-        updated.scene.groundFog.color = fogColor
-        updated.scene.atmosphere.color = skyColor
+        updated.scene.fog.horizonColor = ImmersiveMapRGBCurve(fogColor)
+        updated.scene.fog.skyColor = ImmersiveMapRGBCurve(skyColor)
+        updated.scene.groundFog.color = ImmersiveMapRGBCurve(fogColor)
+        updated.scene.atmosphere.color = ImmersiveMapRGBCurve(skyColor)
 
         // Starfield brightens smoothly at night and dims during daytime.
         let starScale = max(0.15, night)

@@ -94,9 +94,9 @@ public enum EndureMapStylePreset: String, CaseIterable, Sendable {
 
             // Trees palette matches preset greenery.
             theme.layers.trees.palette = ImmersiveMapTreePalette(
-                crownColor: SIMD3<Float>(palette.wood.x, palette.wood.y, palette.wood.z),
-                crownShadeColor: SIMD3<Float>(palette.wood.x * 0.78, palette.wood.y * 0.78, palette.wood.z * 0.78),
-                trunkColor: isDark ? SIMD3<Float>(0.22, 0.19, 0.16) : SIMD3<Float>(0.42, 0.34, 0.26)
+                crownColor: palette.wood.map { SIMD3<Float>($0.x, $0.y, $0.z) },
+                crownShadeColor: palette.wood.map { SIMD3<Float>($0.x * 0.78, $0.y * 0.78, $0.z * 0.78) },
+                trunkColor: isDark ? [0.22, 0.19, 0.16] : [0.42, 0.34, 0.26]
             )
 
             // Label colors match preset contrast.
@@ -121,7 +121,7 @@ public enum EndureMapStylePreset: String, CaseIterable, Sendable {
             if isAncient {
                 // Hide modern roads, overview roads, extruded/flat buildings, and POIs.
                 theme.features.buildingExtrusion = false
-                theme.features.buildingFillColor = SIMD4<Float>(0, 0, 0, 0)
+                theme.features.buildingFillColor = [0, 0, 0, 0]
                 theme.roadMetrics.minimumTileZoom = ProtomapsBasemapTheme.RoadClassValues(
                     motorway: 99,
                     trunk: 99,
@@ -134,8 +134,8 @@ public enum EndureMapStylePreset: String, CaseIterable, Sendable {
                     other: 99
                 )
                 theme.layers.overviewRoads.maximumTileZoom = -1
-                theme.layers.roads.rail = SIMD4<Float>(0, 0, 0, 0)
-                theme.layers.roads.marking = SIMD4<Float>(0, 0, 0, 0)
+                theme.layers.roads.rail = [0, 0, 0, 0]
+                theme.layers.roads.marking = [0, 0, 0, 0]
                 theme.layers.aeroway = palette.earth
                 theme.layers.trees.wood = nil
                 theme.layers.trees.park = nil
@@ -144,10 +144,6 @@ public enum EndureMapStylePreset: String, CaseIterable, Sendable {
                 theme.labelVisibility.addressMinimumZoom = 99
                 theme.labelOpacity = ImmersiveMapLabelOpacity(names: 0.85, pois: 0.0)
             }
-
-            // Keep globe palette aligned with the flat preset look.
-            theme.globeLayers = nil
-            theme.globeLabels = nil
         }
 
         // Harmonize horizon/ground fog with the preset background.
@@ -169,43 +165,43 @@ public extension ImmersiveMapSettings {
 // MARK: - Verified MapLibre Protomaps Hex Palettes
 
 private struct EndureStylePalette {
-    let earth: SIMD4<Float>
-    let water: SIMD4<Float>
-    let park: SIMD4<Float>
-    let wood: SIMD4<Float>
-    let farmland: SIMD4<Float>
-    let ice: SIMD4<Float>
-    let sand: SIMD4<Float>
-    let wetland: SIMD4<Float>
-    let residential: SIMD4<Float>
-    let industrial: SIMD4<Float>
-    let boundary: SIMD4<Float>
-    let aeroway: SIMD4<Float>
-    let buildings: SIMD4<Float>
-    let roadMajor: SIMD4<Float>
-    let roadMinor: SIMD4<Float>
-    let roadPath: SIMD4<Float>
-    let rail: SIMD4<Float>
-    let roadMarking: SIMD4<Float>
-    let labelPrimary: SIMD3<Float>
-    let labelSecondary: SIMD3<Float>
-    let labelHalo: SIMD3<Float>
-    let waterLabel: SIMD3<Float>
-    let fog: SIMD3<Float>
-    let sky: SIMD3<Float>
+    let earth: ImmersiveMapRGBACurve
+    let water: ImmersiveMapRGBACurve
+    let park: ImmersiveMapRGBACurve
+    let wood: ImmersiveMapRGBACurve
+    let farmland: ImmersiveMapRGBACurve
+    let ice: ImmersiveMapRGBACurve
+    let sand: ImmersiveMapRGBACurve
+    let wetland: ImmersiveMapRGBACurve
+    let residential: ImmersiveMapRGBACurve
+    let industrial: ImmersiveMapRGBACurve
+    let boundary: ImmersiveMapRGBACurve
+    let aeroway: ImmersiveMapRGBACurve
+    let buildings: ImmersiveMapRGBACurve
+    let roadMajor: ImmersiveMapRGBACurve
+    let roadMinor: ImmersiveMapRGBACurve
+    let roadPath: ImmersiveMapRGBACurve
+    let rail: ImmersiveMapRGBACurve
+    let roadMarking: ImmersiveMapRGBACurve
+    let labelPrimary: ImmersiveMapRGBCurve
+    let labelSecondary: ImmersiveMapRGBCurve
+    let labelHalo: ImmersiveMapRGBCurve
+    let waterLabel: ImmersiveMapRGBCurve
+    let fog: ImmersiveMapRGBCurve
+    let sky: ImmersiveMapRGBCurve
 
-    static func rgba(_ hex: UInt32, alpha: Float = 1.0) -> SIMD4<Float> {
+    static func rgba(_ hex: UInt32, alpha: Float = 1.0) -> ImmersiveMapRGBACurve {
         let r = Float((hex >> 16) & 0xFF) / 255.0
         let g = Float((hex >> 8) & 0xFF) / 255.0
         let b = Float(hex & 0xFF) / 255.0
-        return SIMD4<Float>(r, g, b, alpha)
+        return ImmersiveMapRGBACurve(SIMD4<Float>(r, g, b, alpha))
     }
 
-    static func rgb(_ hex: UInt32) -> SIMD3<Float> {
+    static func rgb(_ hex: UInt32) -> ImmersiveMapRGBCurve {
         let r = Float((hex >> 16) & 0xFF) / 255.0
         let g = Float((hex >> 8) & 0xFF) / 255.0
         let b = Float(hex & 0xFF) / 255.0
-        return SIMD3<Float>(r, g, b)
+        return ImmersiveMapRGBCurve(SIMD3<Float>(r, g, b))
     }
 
     static func palette(for preset: EndureMapStylePreset) -> EndureStylePalette {

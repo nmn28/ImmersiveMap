@@ -80,8 +80,8 @@ final class EndureWorldTests: XCTestCase {
             fogColor: SIMD3<Float>(0.05, 0.08, 0.14)
         )
         let synced = nightEnv.applying(to: base)
-        XCTAssertEqual(synced.scene.fog.horizonColor, nightEnv.fogColor)
-        XCTAssertEqual(synced.scene.groundFog.color, nightEnv.fogColor)
+        XCTAssertEqual(synced.scene.fog.horizonColor, ImmersiveMapRGBCurve(nightEnv.fogColor))
+        XCTAssertEqual(synced.scene.groundFog.color, ImmersiveMapRGBCurve(nightEnv.fogColor))
         XCTAssertGreaterThan(synced.scene.light.direction.z, 0.2)
         XCTAssertGreaterThan(synced.scene.starfield.brightnessMax, 0.9)
 

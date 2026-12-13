@@ -361,7 +361,7 @@ final class Endure2DTests: XCTestCase {
         assertColor(ancientLightTheme.layers.land, hex: 0xefe5d2)
         assertColor(ancientLightTheme.layers.water, hex: 0xc4d6dc)
         XCTAssertFalse(ancientLightTheme.features.buildingExtrusion)
-        XCTAssertEqual(ancientLightTheme.features.buildingFillColor.w, 0, accuracy: 1e-5)
+        XCTAssertEqual(ancientLightTheme.features.buildingFillColor.value(atZoom: 14).w, 0, accuracy: 1e-5)
         XCTAssertEqual(ancientLightTheme.roadMetrics.minimumTileZoom.motorway, 99)
         XCTAssertEqual(ancientLightTheme.layers.overviewRoads.maximumTileZoom, -1)
         XCTAssertEqual(ancientLightTheme.labelVisibility.poiMinimumZoom, 99)
@@ -371,7 +371,7 @@ final class Endure2DTests: XCTestCase {
         assertColor(ancientDarkTheme.layers.land, hex: 0x12151b)
         assertColor(ancientDarkTheme.layers.water, hex: 0x0a121a)
         XCTAssertFalse(ancientDarkTheme.features.buildingExtrusion)
-        XCTAssertEqual(ancientDarkTheme.features.buildingFillColor.w, 0, accuracy: 1e-5)
+        XCTAssertEqual(ancientDarkTheme.features.buildingFillColor.value(atZoom: 14).w, 0, accuracy: 1e-5)
         XCTAssertEqual(ancientDarkTheme.roadMetrics.minimumTileZoom.primary, 99)
         XCTAssertEqual(ancientDarkTheme.labelVisibility.poiMinimumZoom, 99)
     }
@@ -514,13 +514,14 @@ final class Endure2DTests: XCTestCase {
 
     // MARK: - Test Helpers
 
-    private func assertColor(_ actual: SIMD4<Float>, hex: UInt32, file: StaticString = #filePath, line: UInt = #line) {
+    private func assertColor(_ actual: ImmersiveMapRGBACurve, hex: UInt32, file: StaticString = #filePath, line: UInt = #line) {
+        let color = actual.value(atZoom: 14)
         let er = Float((hex >> 16) & 0xFF) / 255.0
         let eg = Float((hex >> 8) & 0xFF) / 255.0
         let eb = Float(hex & 0xFF) / 255.0
-        XCTAssertEqual(actual.x, er, accuracy: 0.005, file: file, line: line)
-        XCTAssertEqual(actual.y, eg, accuracy: 0.005, file: file, line: line)
-        XCTAssertEqual(actual.z, eb, accuracy: 0.005, file: file, line: line)
+        XCTAssertEqual(color.x, er, accuracy: 0.005, file: file, line: line)
+        XCTAssertEqual(color.y, eg, accuracy: 0.005, file: file, line: line)
+        XCTAssertEqual(color.z, eb, accuracy: 0.005, file: file, line: line)
     }
 
     private func encodeMvtLineString(_ points: [(Int32, Int32)]) -> [UInt32] {
