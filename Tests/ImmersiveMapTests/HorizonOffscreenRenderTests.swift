@@ -93,9 +93,9 @@ final class HorizonOffscreenRenderTests: XCTestCase {
         let paleHorizon = SIMD3<Float>(0.97, 0.97, 0.98)
         let greenHorizon = SIMD3<Float>(0.2, 0.8, 0.3)
         var paleFog = ImmersiveMapSettings.day.scene.fog
-        paleFog.horizonColor = paleHorizon
+        paleFog.horizonColor = ImmersiveMapRGBCurve(paleHorizon)
         var greenFog = paleFog
-        greenFog.horizonColor = greenHorizon
+        greenFog.horizonColor = ImmersiveMapRGBCurve(greenHorizon)
         let pale = try await renderTiltedPlane(clearColor: Self.paperClearColor, fog: paleFog,
                                                groundFog: Self.thickGroundFog(zoom: 10, latitudeDegrees: 48))
         let green = try await renderTiltedPlane(clearColor: Self.paperClearColor, fog: greenFog,
@@ -156,10 +156,10 @@ final class HorizonOffscreenRenderTests: XCTestCase {
         let fixtureBuilding = SIMD4<Float>(1, 1, 0, 1)
         let configuration = ProtomapsBasemapTheme.day
             .layers { layers in
-                layers.water = Self.fixtureWater
+                layers.water = ImmersiveMapRGBACurve(Self.fixtureWater)
             }
             .features { features in
-                features.buildingFillColor = fixtureBuilding
+                features.buildingFillColor = ImmersiveMapRGBACurve(fixtureBuilding)
             }
         var settings = ImmersiveMapSettings.day
             .mapStyle(ProtomapsBasemapMapStyle(theme: configuration))
@@ -213,9 +213,7 @@ final class HorizonOffscreenRenderTests: XCTestCase {
         let frame = try await harness.renderUntilSettled(changedFrom: baseline,
                                                          startingAt: OffscreenFrameHarness.frameTime(1))
         let size = frame.size
-        let horizonPixel = Self.pixel(of: SIMD4<Double>(Double(settings.scene.fog.horizonColor.x),
-                                                        Double(settings.scene.fog.horizonColor.y),
-                                                        Double(settings.scene.fog.horizonColor.z), 1))
+        let horizonPixel = Self.pixel(of: SIMD4<Double>(SIMD4<Float>(settings.scene.fog.horizonColor.streets, 1)))
 
         // The line, read on a column of open ground near the frame's edge.
         let groundColumn = 8
@@ -351,10 +349,10 @@ final class HorizonOffscreenRenderTests: XCTestCase {
                                    groundFog: ImmersiveMapSettings.GroundFogSettings) async throws -> RenderedFrame {
         let configuration = ProtomapsBasemapTheme.day
             .layers { layers in
-                layers.water = Self.fixtureWater
+                layers.water = ImmersiveMapRGBACurve(Self.fixtureWater)
                 // The clear colour is the theme's land.
-                layers.land = SIMD4<Float>(Float(clearColor.x), Float(clearColor.y),
-                                           Float(clearColor.z), Float(clearColor.w))
+                layers.land = ImmersiveMapRGBACurve(SIMD4<Float>(Float(clearColor.x), Float(clearColor.y),
+                                                                 Float(clearColor.z), Float(clearColor.w)))
             }
         var settings = ImmersiveMapSettings.day
             .mapStyle(ProtomapsBasemapMapStyle(theme: configuration))

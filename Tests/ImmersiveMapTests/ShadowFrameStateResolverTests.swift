@@ -26,7 +26,7 @@ final class ShadowFrameStateResolverTests: XCTestCase {
 
     /// World units of a coverage curve at the tests' zoom.
     private static func radius(_ coverage: ImmersiveMapZoomCurve) -> Float {
-        Float(Double(coverage.value(atZoom: zoom, interpolation: .geometric)) * unitsPerMeter)
+        Float(Double(coverage.value(atZoom: zoom)) * unitsPerMeter)
     }
 
     // MARK: - Gates
@@ -327,6 +327,17 @@ final class ShadowFrameStateResolverTests: XCTestCase {
                        "Below 1 the taps would collapse onto the sample point and the tent would be gone")
     }
 
+    /// The kernel and the tint are read at the frame's zoom.
+    func testTheSoftnessAndTheTintFollowTheZoom() throws {
+        var scene = Self.makeScene()
+        scene.shadows.softness = [0: 1, 22: 2]
+        scene.shadows.tint = [0: [0, 0, 0], 22: [1, 1, 1]]
+        let uniform = try XCTUnwrap(Self.resolve(scene: scene)).shadowUniform
+        XCTAssertGreaterThan(uniform.near.tentSpread, 1)
+        XCTAssertLessThan(uniform.near.tentSpread, 2)
+        XCTAssertEqual(uniform.tint.x, uniform.near.tentSpread - 1, accuracy: 1e-5, "Both at the same zoom")
+    }
+
     /// Softening the edge must not move it, and must not cost a refit: the
     /// window, its texel size and its bias are the same at every softness, so
     /// only the ramp around the boundary changes.
@@ -335,7 +346,7 @@ final class ShadowFrameStateResolverTests: XCTestCase {
         scene.shadows.softness = 1.0
         let plain = try XCTUnwrap(Self.resolve(scene: scene))
 
-        scene.shadows.softness = ShadowFrameStateResolver.softnessRange.upperBound
+        scene.shadows.softness = ImmersiveMapZoomCurve(ShadowFrameStateResolver.softnessRange.upperBound)
         let softest = try XCTUnwrap(Self.resolve(scene: scene))
 
         XCTAssertEqual(plain.shadowUniform.near.texelSizeUV, softest.shadowUniform.near.texelSizeUV)
@@ -690,8 +701,8 @@ final class ShadowFrameStateResolverTests: XCTestCase {
         var scene = Self.makeScene()
         // Shadows at every zoom read here: the default strength is off at 14.
         scene.shadows.strength = 0.22
-        scene.shadows.nearCoverageMeters = [14: 6000, 18: 500]
-        scene.shadows.farCoverageMeters = [14: 24_000, 18: 600]
+        scene.shadows.nearCoverageMeters = .init([14: 6000, 18: 500], interpolation: .geometric)
+        scene.shadows.farCoverageMeters = .init([14: 24_000, 18: 600], interpolation: .geometric)
         let overview = try XCTUnwrap(Self.resolve(scene: scene, zoom: 14))
         let street = try XCTUnwrap(Self.resolve(scene: scene, zoom: 18))
         XCTAssertEqual(overview.shadowUniform.near.fadeEndDistance, Float(6000 * Self.unitsPerMeter),
@@ -702,7 +713,7 @@ final class ShadowFrameStateResolverTests: XCTestCase {
         XCTAssertFalse(street.shadowUniform.far.isEnabled, "600 m does not reach past 500 m's band")
         let between = try XCTUnwrap(Self.resolve(scene: scene, zoom: 16))
         XCTAssertEqual(between.shadowUniform.near.fadeEndDistance, Float(sqrt(6000.0 * 500) * Self.unitsPerMeter),
-                       accuracy: Float(2 * Self.unitsPerMeter), "Geometric between the stops")
+                       accuracy: Float(2 * Self.unitsPerMeter), "As the curve runs between the stops")
     }
 
     func testSliceRectsAndFadeFollowTheCoverage() throws {
