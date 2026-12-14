@@ -125,13 +125,40 @@ enum SkinnedGLBLoader {
                     normals = generateNormals(positions: positions, indices: indexData.asUInt32)
                 }
 
-                let uvs: [SIMD2<Float>]
-                if let uvAccessorIndex = primitive.attributes["TEXCOORD_0"] {
-                    uvs = try readVec2Float(accessorIndex: uvAccessorIndex,
-                                            document: document,
-                                            buffers: buffers)
+                let baseColorTexInfo: GLTFTextureInfo? = {
+                    guard let matIdx = primitive.material,
+                          let materials = document.materials,
+                          materials.indices.contains(matIdx) else { return nil }
+                    return materials[matIdx].pbrMetallicRoughness?.baseColorTexture
+                }()
+                let texCoordChannel = baseColorTexInfo?.extensions?.khrTextureTransform?.texCoord
+                    ?? baseColorTexInfo?.texCoord
+                    ?? 0
+                let uvAttrKey = "TEXCOORD_\(texCoordChannel)"
+                let rawUvs: [SIMD2<Float>]
+                if let uvAccessorIndex = primitive.attributes[uvAttrKey] ?? primitive.attributes["TEXCOORD_0"] {
+                    rawUvs = try readVec2Float(accessorIndex: uvAccessorIndex,
+                                               document: document,
+                                               buffers: buffers)
                 } else {
-                    uvs = Array(repeating: SIMD2<Float>(0, 0), count: vertexCount)
+                    rawUvs = Array(repeating: SIMD2<Float>(0, 0), count: vertexCount)
+                }
+                let uvs: [SIMD2<Float>]
+                if let tr = baseColorTexInfo?.extensions?.khrTextureTransform {
+                    let ox = tr.offset?.first ?? 0
+                    let oy = (tr.offset?.count ?? 0) > 1 ? tr.offset![1] : 0
+                    let sx = tr.scale?.first ?? 1
+                    let sy = (tr.scale?.count ?? 0) > 1 ? tr.scale![1] : 1
+                    let rot = tr.rotation ?? 0
+                    let c = cos(rot)
+                    let s = sin(rot)
+                    uvs = rawUvs.map { uv in
+                        let su = uv.x * sx
+                        let sv = uv.y * sy
+                        return SIMD2<Float>(c * su + s * sv + ox, -s * su + c * sv + oy)
+                    }
+                } else {
+                    uvs = rawUvs
                 }
 
                 let hasSkinAttributes = primitive.attributes["JOINTS_0"] != nil
@@ -918,6 +945,23 @@ enum SkinnedGLBLoader {
 
     private struct GLTFTextureInfo: Decodable {
         let index: Int
+        let texCoord: Int?
+        let extensions: GLTFTextureInfoExtensions?
+    }
+
+    private struct GLTFTextureInfoExtensions: Decodable {
+        let khrTextureTransform: GLTFTextureTransform?
+
+        private enum CodingKeys: String, CodingKey {
+            case khrTextureTransform = "KHR_texture_transform"
+        }
+    }
+
+    private struct GLTFTextureTransform: Decodable {
+        let offset: [Float]?
+        let rotation: Float?
+        let scale: [Float]?
+        let texCoord: Int?
     }
 
     private struct GLTFTexture: Decodable {
