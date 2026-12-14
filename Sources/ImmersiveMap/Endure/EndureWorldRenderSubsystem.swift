@@ -1184,7 +1184,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             let texture: MTLTexture?
             let texBytes: Int
             if let texData = payload.textureRGBA, let size = payload.textureSize {
-                texture = EndureSharedResources.makeRGBA8Texture(
+                texture = EndureSharedResources.makeSRGBRGBA8Texture(
                     device: device,
                     data: texData,
                     width: size.0,

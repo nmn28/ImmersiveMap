@@ -9,8 +9,8 @@ using namespace metal;
 // Tree-pattern pack-building kit instancing shader.
 // Mirrors Trees.metal (per-tile uniform via setVertexBytes + immutable per-tile
 // instance buffer + single-buffer module geometry) with Endure solar lighting,
-// 2-cascade CSM shadows, snow/wetness, moonlit night wall floor, STATUS.md night
-// window glow, distance fog, and linearToSRGB output.
+// 2-cascade CSM shadows, snow/wetness, moonlit night wall floor, deterministic
+// per-window night grid with late-night thinning, distance fog, and linearToSRGB output.
 
 /// Specializes standard (false) vs night-lit (true) submesh index draws from the
 /// exact same per-tile instance buffer with zero instance duplication.
@@ -29,9 +29,12 @@ struct EndureKitTileVertexOut {
     float4 position [[position]];
     float3 worldPos;
     half3  worldNormal;
+    float3 localPos;
+    float3 localNormal;
     float2 uv;
     uint   flags;
     float  seed;
+    float  instSeed [[flat]];
     float  camDistM;
 };
 
@@ -107,9 +110,12 @@ vertex EndureKitTileVertexOut endureKitTileVertex(EndureKitTileVertexIn in [[sta
     }
     out.worldPos = worldPos.xyz;
     out.worldNormal = half3(worldNormal);
+    out.localPos = in.pos;
+    out.localNormal = in.normal;
     out.uv = in.uv;
     out.flags = uint(max(inst.meta.x, 0.0) + 0.5);
     out.seed = inst.meta.y;
+    out.instSeed = fract(sin(dot(float2(inst.row0.w, inst.row1.w), float2(12.9898, 78.233))) * 43758.5453);
     out.camDistM = length(worldPos.xyz - camera.eye) / safeUpm;
     return out;
 }
@@ -146,10 +152,6 @@ fragment half4 endureKitTileFragment(EndureKitTileVertexOut in [[stage_in]],
     // Wetness darkening (reduced under snow cover).
     albedo *= (1.0 - 0.16 * wetness * (1.0 - snowAmt));
 
-    // Moonlit night wall floor so unlit masonry stays legible under moonlight.
-    float3 nightWallLin = max(albedo * float3(0.32, 0.38, 0.54), float3(0.024, 0.034, 0.062));
-    albedo = mix(albedo, nightWallLin, uNight * 0.65);
-
     // Convert Endure Y-up sun direction (+X east, +Y up, +Z north) to Z-up (+X east, +Y north, +Z up).
     float3 sunDir = normalize(float3(env.sunDirAndNight.x, env.sunDirAndNight.z, env.sunDirAndNight.y));
     float3 lightDir = sunDir.z > 0.0
@@ -161,18 +163,37 @@ fragment half4 endureKitTileFragment(EndureKitTileVertexOut in [[stage_in]],
     float3 shadowTint = shadowColorMultiplier(shadow, shadowFactor);
 
     float hemi = 0.5 + 0.5 * nW.z;
-    float3 moonAmbient = float3(0.05, 0.075, 0.13) * uNight * (0.65 + 0.35 * hemi);
-    float3 ambient = env.ambientColorAndHour.rgb * mix(0.75, 1.12, hemi) + moonAmbient;
+    float3 ambient = env.ambientColorAndHour.rgb * mix(0.75, 1.12, hemi);
     float3 direct = env.sunColorAndDusk.rgb * ndotl * shadowFactor;
+    float3 shadowMod = mix(float3(1.0), shadowTint, 0.55);
 
-    // Exact STATUS.md Night Glow rule: (1.0, 0.77, 0.42) * 0.8 when uNight > 0.5.
+    float3 dayOut = albedo * (ambient + direct) * shadowMod;
+
+    // Apple-Maps-style cool-blue moonlit night floor so kits are never pitch-black at night.
+    float3 nightFill = mix(float3(0.55, 0.62, 0.74), float3(0.88, 0.92, 1.0), hemi * 0.6 + ndotl * 0.4);
+    float3 nightLight = max(direct + ambient, nightFill * 0.85);
+    float3 nightTint = mix(albedo * float3(0.36, 0.42, 0.54), float3(0.14, 0.18, 0.26), 0.25);
+    float3 nightOut = nightTint * nightLight * shadowMod;
+
+    // Deterministic per-window night occupancy & late-night thinning (10PM-2AM),
+    // matching endure-buildings.wgsl and endure-kit-tiles.wgsl 1:1.
     bool isNightLit = kForceNightLit || ((in.flags & kEndureKitFlagNightLit) != 0u);
-    float3 emissive = float3(0.0);
-    if (isNightLit && uNight > 0.5) {
-        emissive += float3(1.0, 0.77, 0.42) * 0.8;
+    float3 lit;
+    if (isNightLit) {
+        float uHour = env.ambientColorAndHour.w;
+        float h = (uHour < 12.0) ? (uHour + 24.0) : uHour;
+        float litShare = (0.10 + 0.40 * fract(in.instSeed * 7.13)) * mix(1.0, 0.3, smoothstep(22.0, 26.0, h));
+        float3 absLN = abs(in.localNormal);
+        float horiz = (absLN.x > absLN.y) ? in.localPos.y : in.localPos.x;
+        float2 windowCell = float2(floor(horiz / 2.5), floor(max(in.localPos.z, 0.0) / 3.2));
+        bool isWinLit = facadeHash21(windowCell + float2(in.instSeed * 100.0, 0.0)) < litShare;
+        float3 litWinColor = mix(float3(1.0, 0.77, 0.42), float3(0.81, 0.89, 1.0), fract(in.instSeed * 3.7));
+        float3 unlitGlass = float3(0.15, 0.17, 0.22);
+        float3 nightWindow = isWinLit ? (litWinColor * 0.85) : (unlitGlass * nightLight);
+        lit = mix(dayOut, nightWindow, uNight);
+    } else {
+        lit = mix(dayOut, nightOut, uNight);
     }
-
-    float3 lit = albedo * (ambient + direct) * mix(float3(1.0), shadowTint, 0.55) + emissive;
 
     // Lightning flash illumination.
     if (env.fxParams.z > 0.001) {

@@ -751,24 +751,158 @@ final class EndureWorldTests: XCTestCase {
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
         colorTex.getBytes(&pixels, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
 
-        func regionRGBSum(xRange: Range<Int>, yRange: Range<Int>) -> Int {
+        func regionRGBStats(xRange: Range<Int>, yRange: Range<Int>) -> (sum: Int, minPixel: Int, maxPixel: Int, count: Int) {
             var sum = 0
+            var minPixel = Int.max
+            var maxPixel = 0
+            var count = 0
             for y in yRange {
                 for x in xRange {
                     let o = (y * width + x) * 4
-                    sum += Int(pixels[o]) + Int(pixels[o + 1]) + Int(pixels[o + 2])
+                    let rgb = Int(pixels[o]) + Int(pixels[o + 1]) + Int(pixels[o + 2])
+                    sum += rgb
+                    minPixel = min(minPixel, rgb)
+                    maxPixel = max(maxPixel, rgb)
+                    count += 1
                 }
             }
-            return sum
+            return (sum, minPixel, maxPixel, count)
         }
 
         // Because mirrored flips X: std quad (-8..-1) lands on right (x in 72..112),
         // night quad (1..8) lands on left (x in 16..56).
-        let nightLitSum = regionRGBSum(xRange: 18..<54, yRange: 44..<84)
-        let stdWallSum = regionRGBSum(xRange: 74..<110, yRange: 44..<84)
+        let nightLit = regionRGBStats(xRange: 18..<54, yRange: 44..<84)
+        let stdWall = regionRGBStats(xRange: 74..<110, yRange: 44..<84)
+        let avgStdPixel = stdWall.sum / max(stdWall.count, 1)
 
-        XCTAssertGreaterThan(stdWallSum, 0, "Moonlit night wall floor must keep standard kit masonry visible")
-        XCTAssertGreaterThan(nightLitSum, stdWallSum * 2, "kForceNightLit=true must emit warm STATUS.md night glow at uNight=1.0")
+        XCTAssertGreaterThan(stdWall.sum, 0, "Moonlit night wall floor must keep standard kit masonry visible")
+        XCTAssertGreaterThan(nightLit.sum, stdWall.sum, "kForceNightLit=true must include lit interior window cells brighter than unlit masonry")
+        XCTAssertGreaterThan(nightLit.maxPixel, avgStdPixel * 2, "Lit window cells must emit bright interior night glow at uNight=1.0")
+        XCTAssertLessThan(nightLit.minPixel * 3, nightLit.maxPixel * 2, "Per-window grid must mix lit windows with darker unlit glass instead of flat solid yellow")
+    }
+
+    func testInstancedShaderMoonlitNightFloorKeepsTreesLegible() throws {
+        let device = try MetalTestEnvironment.requireDevice(needsReadback: true)
+        let bundle = try ImmersiveMapResourceBundle.bundle()
+        let library = try RendererSetup.makeLibrary(metalDevice: device, bundle: bundle)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+
+        let build = SharedGPUResourceBuild(device: device,
+                                           library: library,
+                                           resourceBundle: bundle,
+                                           pixelFormat: .bgra8Unorm,
+                                           sampleCount: 1)
+        let resources = EndureSharedResources.make(build)
+        let shadowFallback = FallbackDepthTexture.make(device: device,
+                                                       pixelFormat: ShadowCascadeAtlas.depthPixelFormat,
+                                                       arrayLength: ShadowCascadeAtlas.sliceCount,
+                                                       label: "TestInstancedNightShadowFallback")
+
+        let srgbLeafTex = try XCTUnwrap(EndureSharedResources.makeSRGBRGBA8Texture(
+            device: device,
+            data: Data([64, 140, 56, 255]),
+            width: 1,
+            height: 1,
+            label: "TestTreeLeafSRGB"
+        ))
+        XCTAssertEqual(srgbLeafTex.pixelFormat, .rgba8Unorm_srgb)
+
+        let width = 64
+        let height = 64
+        let colorDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+        colorDesc.usage = [.renderTarget, .shaderRead]
+        colorDesc.storageMode = .shared
+        let colorTex = try XCTUnwrap(device.makeTexture(descriptor: colorDesc))
+
+        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .mapDepthStencil, width: width, height: height, mipmapped: false)
+        depthDesc.usage = [.renderTarget]
+        depthDesc.storageMode = .private
+        let depthTex = try XCTUnwrap(device.makeTexture(descriptor: depthDesc))
+
+        let verts: [EndureInstancedVertex] = [
+            EndureInstancedVertex(pos: SIMD3<Float>(-5, -5, 0), normal: SIMD3<Float>(0, 1, 0), uv: SIMD2<Float>(0, 0), windFlex: 0),
+            EndureInstancedVertex(pos: SIMD3<Float>( 5, -5, 0), normal: SIMD3<Float>(0, 1, 0), uv: SIMD2<Float>(1, 0), windFlex: 0),
+            EndureInstancedVertex(pos: SIMD3<Float>( 5,  5, 0), normal: SIMD3<Float>(0, 1, 0), uv: SIMD2<Float>(1, 1), windFlex: 0),
+            EndureInstancedVertex(pos: SIMD3<Float>(-5,  5, 0), normal: SIMD3<Float>(0, 1, 0), uv: SIMD2<Float>(0, 1), windFlex: 0)
+        ]
+        let indices: [UInt32] = [0, 1, 2, 0, 2, 3]
+        let records = [EndureInstanceRecord(model: matrix_identity_float4x4,
+                                            tint: SIMD3<Float>(1, 1, 1),
+                                            flags: EndureInstanceRecord.flagHasTexture)]
+
+        let vb = try XCTUnwrap(device.makeBuffer(bytes: verts, length: verts.count * MemoryLayout<EndureInstancedVertex>.stride))
+        let ib = try XCTUnwrap(device.makeBuffer(bytes: indices, length: indices.count * MemoryLayout<UInt32>.stride))
+        let instBuf = try XCTUnwrap(device.makeBuffer(bytes: records, length: MemoryLayout<EndureInstanceRecord>.stride))
+
+        let ortho = simd_float4x4(columns: (
+            SIMD4<Float>(0.2, 0, 0, 0),
+            SIMD4<Float>(0, 0.2, 0, 0),
+            SIMD4<Float>(0, 0, 0.05, 0),
+            SIMD4<Float>(0, 0, 0.5, 1)
+        ))
+        var transform = EndureTileTransformUniforms(
+            mvp: ortho,
+            modelToWorld: matrix_identity_float4x4,
+            cameraLocalPos: SIMD4<Float>(0, 2, -20, 1),
+            tileWorldOffset: SIMD4<Float>(0, 0, 0, 0)
+        )
+        // Pitch-dark night environment (zero sun, near-zero ambient) to verify moonlit nightFill floor.
+        var env = EndureEnvironmentSettings(
+            sunDirection: SIMD3<Float>(0.0, -0.5, 0.86),
+            nightFactor: 1.0,
+            sunColor: SIMD3<Float>(0.0, 0.0, 0.0),
+            ambientColor: SIMD3<Float>(0.01, 0.015, 0.025),
+            localHour: 23.0
+        ).makeUniforms(frameTimeSeconds: 0)
+        var shadowUniform = ShadowUniform.disabled
+        var groundFogUniform = GroundFogUniform.disabled
+
+        let cmdBuf = try XCTUnwrap(queue.makeCommandBuffer())
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = colorTex
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        pass.depthAttachment.texture = depthTex
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.storeAction = .dontCare
+        pass.depthAttachment.clearDepth = 1.0
+        pass.stencilAttachment.texture = depthTex
+        pass.stencilAttachment.loadAction = .clear
+        pass.stencilAttachment.storeAction = .dontCare
+        pass.stencilAttachment.clearStencil = 0
+
+        let enc = try XCTUnwrap(cmdBuf.makeRenderCommandEncoder(descriptor: pass))
+        enc.setCullMode(.none)
+        enc.setDepthStencilState(resources.surfaceMaskState)
+        enc.setStencilReferenceValue(TileSourceStencilPriority.surfaceMaskBit)
+        enc.setRenderPipelineState(resources.instancedPipeline)
+        enc.setVertexBuffer(vb, offset: 0, index: 0)
+        enc.setVertexBytes(&transform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
+        enc.setVertexBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 2)
+        enc.setVertexBuffer(instBuf, offset: 0, index: 3)
+        enc.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
+        enc.setFragmentBytes(&transform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
+        enc.setFragmentBytes(&shadowUniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
+        enc.setFragmentBytes(&groundFogUniform, length: MemoryLayout<GroundFogUniform>.stride, index: 12)
+        enc.setFragmentTexture(srgbLeafTex, index: 0)
+        enc.setFragmentTexture(shadowFallback, index: 1)
+        enc.drawIndexedPrimitives(type: .triangle, indexCount: indices.count, indexType: .uint32, indexBuffer: ib, indexBufferOffset: 0, instanceCount: 1)
+        enc.endEncoding()
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+        XCTAssertNil(cmdBuf.error)
+
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        colorTex.getBytes(&pixels, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+        let center = (32 * width + 32) * 4
+        // bgra8Unorm: B, G, R, A
+        let b = Int(pixels[center])
+        let g = Int(pixels[center + 1])
+        let r = Int(pixels[center + 2])
+        XCTAssertGreaterThan(g, 45, "Moonlit nightFill floor + linearToSRGB must keep tree foliage richly legible at night (not pitch black)")
+        XCTAssertGreaterThan(g, r, "Green foliage must preserve its green hue under moonlit nightTint")
+        XCTAssertGreaterThan(b, r, "Moonlit nightFill/nightTint must retain cool moonlight blue lift")
     }
 
     @MainActor

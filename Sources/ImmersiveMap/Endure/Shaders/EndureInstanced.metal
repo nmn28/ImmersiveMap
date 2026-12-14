@@ -130,18 +130,22 @@ fragment float4 endureInstancedFragment(EndureInstancedVertexOut in [[stage_in]]
         }
     }
 
-    float3 albedo = base.rgb;
+    // Prop albedo textures are uploaded as rgba8Unorm_sRGB -> hardware sRGB->linear decode.
+    float3 albedo = base.rgb * in.tint;
     float uNight = clamp(env.sunDirAndNight.w, 0.0, 1.0);
-    float snowDepth = env.fogParams.y;
+    float snowDepth = max(env.fogParams.y, 0.0);
+    float wetness = clamp(env.fogParams.z, 0.0, 1.0);
     float3 sunDir = normalize(env.sunDirAndNight.xyz);
     float3 nL = normalize(in.localNormal);
 
-    // Subtle snow dusting on upward-facing foliage / roofs.
+    // Subtle snow dusting on upward-facing foliage / roofs + rain wetness darkening.
+    float snowAmt = 0.0;
     if (snowDepth > 0.01) {
-        float snowAmt = smoothstep(0.01, 0.14, snowDepth) * smoothstep(0.40, 0.85, nL.y);
-        float3 snowCol = mix(float3(0.88, 0.92, 0.97), float3(0.26, 0.32, 0.44), uNight);
+        snowAmt = smoothstep(0.01, 0.14, snowDepth) * smoothstep(0.40, 0.85, nL.y);
+        float3 snowCol = mix(float3(0.92, 0.95, 0.98), float3(0.26, 0.32, 0.44), uNight);
         albedo = mix(albedo, snowCol, snowAmt * 0.65);
     }
+    albedo *= (1.0 - 0.14 * wetness * (1.0 - snowAmt));
 
     // Exact STATUS.md Night Glow rule: isNightLit && uNight > 0.5 -> emissive += (1.0, 0.77, 0.42) * 0.8
     float3 emissive = float3(0.0);
@@ -167,22 +171,41 @@ fragment float4 endureInstancedFragment(EndureInstancedVertexOut in [[stage_in]]
     float hemi = 0.5 + 0.5 * nL.y;
     float3 ambient = env.ambientColorAndHour.rgb * mix(0.78, 1.12, hemi);
     float3 direct = env.sunColorAndDusk.rgb * ndotl * shadowFactor;
+    float3 shadowMod = mix(float3(1.0), shadowTint, 0.55);
 
-    float3 lit = albedo * (ambient + direct) * mix(float3(1.0), shadowTint, 0.55) + emissive;
+    float3 dayOut = albedo * (ambient + direct) * shadowMod;
+
+    // Apple-Maps-style cool-blue moonlit night floor so trees and props stay rich moonlit
+    // green/wood at night, matching endure-kits.wgsl 1:1.
+    float3 nightFill = mix(float3(0.55, 0.62, 0.74), float3(0.88, 0.92, 1.0), hemi * 0.6 + ndotl * 0.4);
+    float3 nightLight = max(direct + ambient, nightFill * 0.85);
+    float3 nightTint = mix(albedo * float3(0.42, 0.48, 0.58), float3(0.10, 0.14, 0.20), 0.18);
+    float3 nightOut = nightTint * nightLight * shadowMod;
+
+    float3 lit = mix(dayOut, nightOut, uNight) + emissive;
 
     // Lightning flash illumination.
     if (env.fxParams.z > 0.001) {
         lit += albedo * float3(0.75, 0.85, 1.0) * env.fxParams.z * (0.25 + 0.5 * hemi);
     }
 
-    // Instance tint multiply + tap highlight tint (0.55, 0.8, 1.0).
-    lit *= in.tint;
+    // Tap highlight tint (0.55, 0.8, 1.0).
     if (isHighlighted) {
         lit *= float3(0.55, 0.8, 1.0);
     }
 
-    lit = endureApplyDistanceFog(lit, in.camDistM, env);
-    lit = float3(applyGroundFog(half3(lit), in.worldPos, groundFog));
+    // Distance fog in linear space before sRGB encoding so horizon blend matches sky & Web 1:1.
+    float fogNear = env.fogColorAndNear.w;
+    float fogFar = env.fogParams.x;
+    if (fogFar > fogNear + 1.0) {
+        float t = clamp((in.camDistM - fogNear) / (fogFar - fogNear), 0.0, 1.0);
+        float f = t * t * (3.0 - 2.0 * t);
+        float3 fogLin = endureSRGBToLinear(env.fogColorAndNear.rgb);
+        lit = mix(lit, fogLin, f * 0.85);
+    }
 
-    return float4(lit, 1.0);
+    float3 srgb = endureLinearToSRGB(lit);
+    srgb = float3(applyGroundFog(half3(srgb), in.worldPos, groundFog));
+
+    return float4(srgb, 1.0);
 }
