@@ -1452,4 +1452,595 @@ final class EndureWorldTests: XCTestCase {
         XCTAssertEqual(finalStats.kitModuleCount, 2)
         XCTAssertNotNil(subsystem.kitModules["direct/roof_02"])
     }
+
+    func testImmKitV2HeaderDirectoryChunkRoundtripAndValidation() throws {
+        let vertsA: [EndureKitVertex] = [
+            EndureKitVertex(pos: SIMD3<Float>(-3, -2, 0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.1, 0.2)),
+            EndureKitVertex(pos: SIMD3<Float>( 3, -2, 0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.9, 0.2)),
+            EndureKitVertex(pos: SIMD3<Float>( 3,  4, 5), normal: SIMD3<Float>(0, 1, 0), uv: SIMD2<Float>(0.9, 0.8)),
+            EndureKitVertex(pos: SIMD3<Float>(-3,  4, 5), normal: SIMD3<Float>(0, 1, 0), uv: SIMD2<Float>(0.1, 0.8)),
+        ]
+        let vertsB: [EndureKitVertex] = [
+            EndureKitVertex(pos: SIMD3<Float>(0, 0, 0), normal: SIMD3<Float>(1, 0, 0), uv: SIMD2<Float>(0.25, 0.25)),
+            EndureKitVertex(pos: SIMD3<Float>(2, 0, 0), normal: SIMD3<Float>(1, 0, 0), uv: SIMD2<Float>(0.75, 0.25)),
+            EndureKitVertex(pos: SIMD3<Float>(0, 2, 3), normal: SIMD3<Float>(1, 0, 0), uv: SIMD2<Float>(0.25, 0.75)),
+        ]
+        let stdA: [UInt32] = [0, 1, 2, 0, 2, 3]
+        let nightA: [UInt32] = [1, 2, 3]
+        let stdB: [UInt32] = [0, 1, 2]
+        let nightC: [UInt32] = [0, 2, 1]
+
+        let modules = [
+            ImmKitModuleInput(id: "house_both", vertices: vertsA, stdIndices: stdA, nightIndices: nightA),
+            ImmKitModuleInput(id: "shed_std_only", vertices: vertsB, stdIndices: stdB, nightIndices: []),
+            ImmKitModuleInput(id: "lantern_night_only", vertices: vertsB, stdIndices: [], nightIndices: nightC),
+        ]
+
+        // 1. Roundtrip with both deflate-raw (default) and raw codecs.
+        for codec in [ImmKitV2Codec.deflateRaw, ImmKitV2Codec.raw] {
+            let archive = try writeImmKitV2(modules: modules, dirCodec: codec, moduleCodec: codec)
+
+            // Range-friendly 32-byte header read (no directory/payload bytes needed).
+            let header = try ImmKitV2Header.read(Data(archive.prefix(ImmKitV2Header.byteCount)))
+            XCTAssertEqual(header.moduleCount, 3)
+            XCTAssertEqual(header.dirCodec, codec)
+            XCTAssertEqual(header.dirOffset, 32)
+            XCTAssertGreaterThan(header.dirCompressedBytes, 0)
+            XCTAssertGreaterThanOrEqual(header.dirUncompressedBytes, 8 + 3 * 72)
+            XCTAssertEqual(header.dirEndOffset, 32 + header.dirCompressedBytes)
+
+            // Range-friendly directory read from [0 .. dirEndOffset] prefix ONLY.
+            let dirPrefix = Data(archive.prefix(header.dirEndOffset))
+            let dir = try ImmKitV2Directory.read(dirPrefix)
+            XCTAssertEqual(dir.header, header)
+            XCTAssertEqual(dir.entries.count, 3)
+
+            // Also verify direct directory-block read [32 .. dirEndOffset] with header.
+            let dirOnly = Data(archive[header.dirOffset ..< header.dirEndOffset])
+            let dir2 = try ImmKitV2Directory.read(dirOnly, header: header)
+            XCTAssertEqual(dir2, dir)
+
+            let e0 = try XCTUnwrap(dir.entry(for: "house_both"))
+            XCTAssertEqual(e0.idHash, fnv1a64("house_both"))
+            XCTAssertEqual(e0.payloadOffset % 256, 0)
+            XCTAssertGreaterThanOrEqual(e0.payloadOffset, UInt64(header.dirEndOffset))
+            XCTAssertEqual(e0.vertexCount, vertsA.count)
+            XCTAssertEqual(e0.stdIndexCount, stdA.count)
+            XCTAssertEqual(e0.nightIndexCount, nightA.count)
+            XCTAssertEqual(e0.uncompressedBytes, vertsA.count * 32 + stdA.count * 4 + nightA.count * 4)
+            XCTAssertEqual(e0.moduleCodec, codec)
+            XCTAssertEqual(e0.aabbMin, SIMD3<Float>(-3, -2, 0))
+            XCTAssertEqual(e0.aabbMax, SIMD3<Float>(3, 4, 5))
+
+            // Range-slice e0 chunk and decode.
+            let chunk0 = Data(archive[Int(e0.payloadOffset) ..< Int(e0.payloadEndOffset)])
+            let decoded0 = try decodeImmKitV2Chunk(
+                vertexCount: e0.vertexCount,
+                stdIndexCount: e0.stdIndexCount,
+                nightIndexCount: e0.nightIndexCount,
+                codec: e0.moduleCodec,
+                chunkData: chunk0
+            )
+            XCTAssertEqual(decoded0.count, e0.uncompressedBytes)
+            decoded0.withUnsafeBytes { raw in
+                let base = raw.baseAddress!
+                let outVerts = Array(UnsafeBufferPointer(
+                    start: base.assumingMemoryBound(to: EndureKitVertex.self),
+                    count: vertsA.count
+                ))
+                XCTAssertEqual(outVerts, vertsA)
+                let outStd = Array(UnsafeBufferPointer(
+                    start: base.advanced(by: e0.vertexByteCount).assumingMemoryBound(to: UInt32.self),
+                    count: stdA.count
+                ))
+                XCTAssertEqual(outStd, stdA)
+                let outNight = Array(UnsafeBufferPointer(
+                    start: base.advanced(by: e0.vertexByteCount + e0.stdIndexByteCount).assumingMemoryBound(to: UInt32.self),
+                    count: nightA.count
+                ))
+                XCTAssertEqual(outNight, nightA)
+            }
+
+            let e1 = try XCTUnwrap(dir.entry(for: "shed_std_only"))
+            XCTAssertEqual(e1.payloadOffset % 256, 0)
+            XCTAssertEqual(e1.nightIndexCount, 0)
+            let e2 = try XCTUnwrap(dir.entry(for: "lantern_night_only"))
+            XCTAssertEqual(e2.payloadOffset % 256, 0)
+            XCTAssertEqual(e2.stdIndexCount, 0)
+            XCTAssertNil(dir.entry(for: "nonexistent"))
+        }
+
+        // 2. Verify genuine RFC 1951 raw deflate wire compatibility (no zlib 0x78 header / Adler-32).
+        // Construct a single RFC 1951 uncompressed stored block (BFINAL=1, BTYPE=00):
+        // header byte 0x01, LEN (LE u16), NLEN (~LEN LE u16), raw payload bytes.
+        let rawArchive = try writeImmKitV2(modules: [modules[1]], dirCodec: .raw, moduleCodec: .raw)
+        let rawDir = try ImmKitV2Directory.read(rawArchive)
+        let rawEntry = try XCTUnwrap(rawDir.entry(for: "shed_std_only"))
+        let rawChunk = Data(rawArchive[Int(rawEntry.payloadOffset) ..< Int(rawEntry.payloadEndOffset)])
+        let len = UInt16(rawChunk.count)
+        let nlen = ~len
+        var rfc1951StoredBlock = Data([
+            0x01,
+            UInt8(len & 0xFF), UInt8(len >> 8),
+            UInt8(nlen & 0xFF), UInt8(nlen >> 8),
+        ])
+        rfc1951StoredBlock.append(rawChunk)
+        let inflatedRfc1951 = try decodeImmKitV2Chunk(
+            vertexCount: rawEntry.vertexCount,
+            stdIndexCount: rawEntry.stdIndexCount,
+            nightIndexCount: rawEntry.nightIndexCount,
+            codec: .deflateRaw,
+            chunkData: rfc1951StoredBlock
+        )
+        XCTAssertEqual(inflatedRfc1951, rawChunk, "COMPRESSION_ZLIB must decode pure RFC 1951 raw deflate blocks")
+
+        // 3. Validation error tests.
+        let validDeflate = try writeImmKitV2(modules: modules, dirCodec: .deflateRaw, moduleCodec: .deflateRaw)
+        func writeU32(_ data: inout Data, at offset: Int, _ value: UInt32) {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { bytes in
+                data.replaceSubrange(offset ..< (offset + 4), with: bytes)
+            }
+        }
+        func assertHeaderMalformed(_ data: Data, _ label: String, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertThrowsError(try ImmKitV2Header.read(data), label, file: file, line: line) { error in
+                guard case ImmKitError.malformed = error else {
+                    XCTFail("\(label): expected ImmKitError.malformed, got \(error)", file: file, line: line)
+                    return
+                }
+            }
+        }
+        func assertDirMalformed(_ data: Data, _ label: String, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertThrowsError(try ImmKitV2Directory.read(data), label, file: file, line: line) { error in
+                guard case ImmKitError.malformed = error else {
+                    XCTFail("\(label): expected ImmKitError.malformed, got \(error)", file: file, line: line)
+                    return
+                }
+            }
+        }
+
+        // Truncated header.
+        assertHeaderMalformed(Data(repeating: 0, count: 24), "truncated v2 header")
+
+        // Bad magic.
+        var badMagic = validDeflate
+        badMagic[0] = 0x58
+        assertHeaderMalformed(badMagic, "bad magic")
+
+        // Wrong version (v1 instead of v2).
+        var badVersion = validDeflate
+        writeU32(&badVersion, at: 4, 1)
+        assertHeaderMalformed(badVersion, "wrong version")
+
+        // Zero moduleCount.
+        assertHeaderMalformed(try writeImmKitV2(modules: []), "zero moduleCount")
+
+        // Unsupported dirCodec.
+        var badCodec = validDeflate
+        writeU32(&badCodec, at: 12, 9)
+        assertHeaderMalformed(badCodec, "unsupported dirCodec")
+
+        // Wrong dirOffset (!= 32).
+        var badDirOffset = validDeflate
+        writeU32(&badDirOffset, at: 16, 40)
+        assertHeaderMalformed(badDirOffset, "wrong dirOffset")
+
+        // Non-zero reserved word.
+        var badReserved = validDeflate
+        writeU32(&badReserved, at: 28, 1)
+        assertHeaderMalformed(badReserved, "non-zero reserved")
+
+        // Truncated directory block.
+        let hdr = try ImmKitV2Header.read(validDeflate)
+        assertDirMalformed(Data(validDeflate.prefix(hdr.dirEndOffset - 1)), "truncated directory block")
+
+        // Corrupt deflate-raw directory bytes.
+        var corruptDir = validDeflate
+        corruptDir[32] ^= 0xFF
+        corruptDir[33] ^= 0xAA
+        assertDirMalformed(corruptDir, "corrupt deflate-raw directory")
+
+        // Duplicate module ID.
+        let dupArchive = try writeImmKitV2(modules: [
+            ImmKitModuleInput(id: "dup", vertices: vertsB, stdIndices: stdB),
+            ImmKitModuleInput(id: "dup", vertices: vertsB, stdIndices: stdB),
+        ])
+        assertDirMalformed(dupArchive, "duplicate module id")
+
+        // Non-finite AABB.
+        let nanArchive = try writeImmKitV2(modules: [
+            ImmKitModuleInput(
+                id: "nan_aabb",
+                vertices: vertsB,
+                stdIndices: stdB,
+                aabbMin: SIMD3<Float>(.nan, 0, 0),
+                aabbMax: SIMD3<Float>(1, 1, 1)
+            ),
+        ])
+        assertDirMalformed(nanArchive, "NaN AABB")
+
+        // Unaligned payloadOffset (modify raw directory entry directly).
+        var unalignedPayload = rawArchive
+        writeU32(&unalignedPayload, at: 32 + 8 + 16, UInt32(rawEntry.payloadOffset) + 4)
+        assertDirMalformed(unalignedPayload, "unaligned payloadOffset")
+
+        // Chunk validation errors: corrupt deflate, wrong length, out-of-range std/night index, bad tri count.
+        let validDir = try ImmKitV2Directory.read(validDeflate)
+        let validE0 = try XCTUnwrap(validDir.entry(for: "house_both"))
+        let validChunk0 = Data(validDeflate[Int(validE0.payloadOffset) ..< Int(validE0.payloadEndOffset)])
+
+        var corruptChunk = validChunk0
+        corruptChunk[0] ^= 0xFF
+        XCTAssertThrowsError(try decodeImmKitV2Chunk(
+            vertexCount: validE0.vertexCount,
+            stdIndexCount: validE0.stdIndexCount,
+            nightIndexCount: validE0.nightIndexCount,
+            codec: .deflateRaw,
+            chunkData: corruptChunk
+        ))
+
+        // Inflated output larger than expected (wrong vertexCount).
+        XCTAssertThrowsError(try decodeImmKitV2Chunk(
+            vertexCount: validE0.vertexCount - 1,
+            stdIndexCount: validE0.stdIndexCount,
+            nightIndexCount: validE0.nightIndexCount,
+            codec: .deflateRaw,
+            chunkData: validChunk0
+        ))
+
+        // Out-of-range standard index (>= vertexCount).
+        let oobStdArchive = try writeImmKitV2(modules: [
+            ImmKitModuleInput(id: "oob_std", vertices: vertsB, stdIndices: [0, 1, 99]),
+        ])
+        let oobStdDir = try ImmKitV2Directory.read(oobStdArchive)
+        let oobStdEntry = try XCTUnwrap(oobStdDir.entry(for: "oob_std"))
+        let oobStdChunk = Data(oobStdArchive[Int(oobStdEntry.payloadOffset) ..< Int(oobStdEntry.payloadEndOffset)])
+        XCTAssertThrowsError(try decodeImmKitV2Chunk(
+            vertexCount: oobStdEntry.vertexCount,
+            stdIndexCount: oobStdEntry.stdIndexCount,
+            nightIndexCount: oobStdEntry.nightIndexCount,
+            codec: oobStdEntry.moduleCodec,
+            chunkData: oobStdChunk
+        ))
+
+        // Out-of-range night index (>= vertexCount).
+        let oobNightArchive = try writeImmKitV2(modules: [
+            ImmKitModuleInput(id: "oob_night", vertices: vertsB, stdIndices: [], nightIndices: [0, 3, 1]),
+        ])
+        let oobNightDir = try ImmKitV2Directory.read(oobNightArchive)
+        let oobNightEntry = try XCTUnwrap(oobNightDir.entry(for: "oob_night"))
+        let oobNightChunk = Data(oobNightArchive[Int(oobNightEntry.payloadOffset) ..< Int(oobNightEntry.payloadEndOffset)])
+        XCTAssertThrowsError(try decodeImmKitV2Chunk(
+            vertexCount: oobNightEntry.vertexCount,
+            stdIndexCount: oobNightEntry.stdIndexCount,
+            nightIndexCount: oobNightEntry.nightIndexCount,
+            codec: oobNightEntry.moduleCodec,
+            chunkData: oobNightChunk
+        ))
+
+        // Index count not multiple of 3.
+        XCTAssertThrowsError(try decodeImmKitV2Chunk(
+            vertexCount: 4,
+            stdIndexCount: 5,
+            nightIndexCount: 0,
+            codec: .raw,
+            chunkData: Data(count: 4 * 32 + 5 * 4)
+        ))
+    }
+
+    @MainActor
+    func testImmKitV2ChunkRegistrationExactMetalBufferAndZeroCpuPackBytes() throws {
+        let device = try MetalTestEnvironment.requireDevice(needsReadback: false)
+        let bundle = try ImmersiveMapResourceBundle.bundle()
+        let library = try RendererSetup.makeLibrary(metalDevice: device, bundle: bundle)
+        let build = SharedGPUResourceBuild(device: device,
+                                           library: library,
+                                           resourceBundle: bundle,
+                                           pixelFormat: .bgra8Unorm,
+                                           sampleCount: 1)
+        let resources = EndureSharedResources.make(build)
+        let shadowFallback = FallbackDepthTexture.make(device: device,
+                                                       pixelFormat: ShadowCascadeAtlas.depthPixelFormat,
+                                                       arrayLength: ShadowCascadeAtlas.sliceCount,
+                                                       label: "TestV2ShadowFallback")
+        let depthDisabled = try XCTUnwrap(device.makeDepthStencilState(descriptor: MTLDepthStencilDescriptor()))
+
+        final class DirectControllerSource: EndureRenderSource, @unchecked Sendable {
+            let controller: ImmersiveMapEndureController
+            init(_ controller: ImmersiveMapEndureController) { self.controller = controller }
+            func currentEndureSnapshot() -> EndureWorldSnapshot? { controller.snapshot() }
+            func reportGpuMemoryBytes(_ bytes: Int) { controller.updateGpuMemoryBytes(bytes) }
+            func reportGpuStats(_ stats: EndureGpuStats) { controller.updateGpuStats(stats) }
+            func reportEvictedKitModuleKeys(_ evicted: [(key: String, revision: UInt64)]) { controller.evictKitModules(evicted) }
+            func reportUploadedKitModuleKeys(_ uploaded: [(key: String, revision: UInt64)]) { controller.markKitModulesGpuResident(uploaded) }
+            func reportModelArchiveReplacedOsmIds(_ ids: Set<UInt64>) {}
+            func recordPickFrameState(_ state: EndurePickFrameState) {}
+            func requestOverlayFrame() {}
+        }
+
+        let controller = ImmersiveMapEndureController()
+        let source = DirectControllerSource(controller)
+        let subsystem = EndureWorldRenderSubsystem(
+            device: device,
+            source: source,
+            resources: resources,
+            depthDisabledState: depthDisabled,
+            shadowMapTextureProvider: { nil },
+            shadowFallbackTexture: shadowFallback
+        )
+
+        let verts: [EndureKitVertex] = [
+            EndureKitVertex(pos: SIMD3<Float>(-4.0, -2.5, 0.0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.1, 0.2)),
+            EndureKitVertex(pos: SIMD3<Float>( 4.0, -2.5, 0.0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.9, 0.2)),
+            EndureKitVertex(pos: SIMD3<Float>( 4.0,  2.5, 7.5), normal: SIMD3<Float>(0, 1, 0), uv: SIMD2<Float>(0.9, 0.8)),
+            EndureKitVertex(pos: SIMD3<Float>(-4.0,  2.5, 7.5), normal: SIMD3<Float>(0, 1, 0), uv: SIMD2<Float>(0.1, 0.8)),
+        ]
+        let stdIdx: [UInt32] = [0, 1, 2, 0, 2, 3]
+        let nightIdx: [UInt32] = [0, 3, 1]
+
+        let archive = try writeImmKitV2(modules: [
+            ImmKitModuleInput(id: "villa_01", vertices: verts, stdIndices: stdIdx, nightIndices: nightIdx),
+            ImmKitModuleInput(id: "tower_02", vertices: verts, stdIndices: [0, 1, 2], nightIndices: []),
+        ], dirCodec: .deflateRaw, moduleCodec: .deflateRaw)
+
+        let dir = try ImmKitV2Directory.read(archive)
+        let e1 = try XCTUnwrap(dir.entry(for: "villa_01"))
+        let e2 = try XCTUnwrap(dir.entry(for: "tower_02"))
+        let chunk1 = Data(archive[Int(e1.payloadOffset) ..< Int(e1.payloadEndOffset)])
+        let chunk2 = Data(archive[Int(e2.payloadOffset) ..< Int(e2.payloadEndOffset)])
+
+        // 1. Controller path: register compressed chunk -> sync -> verify exact MTLBuffer & kitCpuPackBytes == 0.
+        let ok1 = try controller.registerKitModuleImmKitV2Chunk(
+            moduleKey: "europe/villa_01",
+            paletteId: "europe",
+            vertexCount: e1.vertexCount,
+            stdIndexCount: e1.stdIndexCount,
+            nightIndexCount: e1.nightIndexCount,
+            codec: e1.moduleCodec,
+            chunkData: chunk1
+        )
+        XCTAssertTrue(ok1)
+        XCTAssertTrue(controller.hasKitModule(key: "europe/villa_01"))
+
+        let statsAfterCtrl = subsystem.syncSnapshotForTesting(controller.snapshot())
+        XCTAssertEqual(statsAfterCtrl.kitModuleCount, 1)
+        XCTAssertEqual(statsAfterCtrl.kitCpuPackBytes, 0, "IMKT v2 chunk registration must retain 0 CPU pack bytes")
+        XCTAssertEqual(controller.gpuStats.kitCpuPackBytes, 0)
+
+        // Confirm controller dropped the staging CPU Data immediately after GPU upload.
+        if case .gpuResident = controller.snapshot().kitModules["europe/villa_01"]?.geometry {
+            // Expected zero-retained-CPU state.
+        } else {
+            XCTFail("Controller must release IMKT v2 CPU staging Data immediately upon GPU upload")
+        }
+
+        let gpuMod1 = try XCTUnwrap(subsystem.kitModules["europe/villa_01"])
+        XCTAssertEqual(gpuMod1.paletteId, "europe")
+        XCTAssertEqual(gpuMod1.vertexOffset, 0)
+        XCTAssertEqual(gpuMod1.stdIndexOffset % 256, 0)
+        XCTAssertEqual(gpuMod1.nightIndexOffset % 256, 0)
+        XCTAssertEqual(gpuMod1.stdIndexCount, stdIdx.count)
+        XCTAssertEqual(gpuMod1.nightIndexCount, nightIdx.count)
+
+        let ptr1 = gpuMod1.buffer.contents()
+        XCTAssertEqual(
+            Array(UnsafeBufferPointer(start: ptr1.advanced(by: gpuMod1.vertexOffset).assumingMemoryBound(to: EndureKitVertex.self), count: verts.count)),
+            verts
+        )
+        XCTAssertEqual(
+            Array(UnsafeBufferPointer(start: ptr1.advanced(by: gpuMod1.stdIndexOffset).assumingMemoryBound(to: UInt32.self), count: stdIdx.count)),
+            stdIdx
+        )
+        XCTAssertEqual(
+            Array(UnsafeBufferPointer(start: ptr1.advanced(by: gpuMod1.nightIndexOffset).assumingMemoryBound(to: UInt32.self), count: nightIdx.count)),
+            nightIdx
+        )
+
+        // 2. Direct EndureWorldRenderSubsystem path: inflates -> copies straight to MTLBuffer -> drops CPU Data immediately.
+        let ok2 = try subsystem.registerKitModuleImmKitV2Chunk(
+            moduleKey: "direct/tower_02",
+            paletteId: "europe",
+            vertexCount: e2.vertexCount,
+            stdIndexCount: e2.stdIndexCount,
+            nightIndexCount: e2.nightIndexCount,
+            codec: e2.moduleCodec,
+            chunkData: chunk2
+        )
+        XCTAssertTrue(ok2)
+        let gpuMod2 = try XCTUnwrap(subsystem.kitModules["direct/tower_02"])
+        XCTAssertEqual(gpuMod2.vertexOffset, 0)
+        XCTAssertEqual(gpuMod2.stdIndexOffset % 256, 0)
+        XCTAssertEqual(gpuMod2.stdIndexCount, 3)
+        XCTAssertEqual(gpuMod2.nightIndexCount, 0)
+        let ptr2 = gpuMod2.buffer.contents()
+        XCTAssertEqual(
+            Array(UnsafeBufferPointer(start: ptr2.advanced(by: gpuMod2.vertexOffset).assumingMemoryBound(to: EndureKitVertex.self), count: verts.count)),
+            verts
+        )
+        XCTAssertEqual(
+            Array(UnsafeBufferPointer(start: ptr2.advanced(by: gpuMod2.stdIndexOffset).assumingMemoryBound(to: UInt32.self), count: 3)),
+            [0, 1, 2]
+        )
+
+        let statsAfterDirect = subsystem.syncSnapshotForTesting(controller.snapshot())
+        XCTAssertEqual(statsAfterDirect.kitModuleCount, 2)
+        XCTAssertEqual(statsAfterDirect.kitCpuPackBytes, 0)
+
+        // 3. Contrast with legacy v1 retained pack: kitCpuPackBytes reports pack size while loaded, 0 after unload.
+        let v1Pack = writeImmKit(modules: [ImmKitModuleInput(id: "legacy", vertices: verts, stdIndices: stdIdx)])
+        _ = try controller.loadKitPackImmKit(packName: "legacy", data: v1Pack)
+        let statsWithV1 = subsystem.syncSnapshotForTesting(controller.snapshot())
+        XCTAssertEqual(statsWithV1.kitCpuPackBytes, UInt64(v1Pack.count))
+        controller.unloadKitPackImmKit(packName: "legacy")
+        let statsAfterUnload = subsystem.syncSnapshotForTesting(controller.snapshot())
+        XCTAssertEqual(statsAfterUnload.kitCpuPackBytes, 0)
+    }
+
+    @MainActor
+    func testKitRefcountedAndDrawnThisFrameLruEviction() throws {
+        let device = try MetalTestEnvironment.requireDevice(needsReadback: false)
+        let bundle = try ImmersiveMapResourceBundle.bundle()
+        let library = try RendererSetup.makeLibrary(metalDevice: device, bundle: bundle)
+        let build = SharedGPUResourceBuild(device: device,
+                                           library: library,
+                                           resourceBundle: bundle,
+                                           pixelFormat: .bgra8Unorm,
+                                           sampleCount: 1)
+        let resources = EndureSharedResources.make(build)
+        let shadowFallback = FallbackDepthTexture.make(device: device,
+                                                       pixelFormat: ShadowCascadeAtlas.depthPixelFormat,
+                                                       arrayLength: ShadowCascadeAtlas.sliceCount,
+                                                       label: "TestLruShadowFallback")
+        let depthDisabled = try XCTUnwrap(device.makeDepthStencilState(descriptor: MTLDepthStencilDescriptor()))
+
+        final class DirectControllerSource: EndureRenderSource, @unchecked Sendable {
+            let controller: ImmersiveMapEndureController
+            init(_ controller: ImmersiveMapEndureController) { self.controller = controller }
+            func currentEndureSnapshot() -> EndureWorldSnapshot? { controller.snapshot() }
+            func reportGpuMemoryBytes(_ bytes: Int) { controller.updateGpuMemoryBytes(bytes) }
+            func reportGpuStats(_ stats: EndureGpuStats) { controller.updateGpuStats(stats) }
+            func reportEvictedKitModuleKeys(_ evicted: [(key: String, revision: UInt64)]) { controller.evictKitModules(evicted) }
+            func reportUploadedKitModuleKeys(_ uploaded: [(key: String, revision: UInt64)]) { controller.markKitModulesGpuResident(uploaded) }
+            func reportModelArchiveReplacedOsmIds(_ ids: Set<UInt64>) {}
+            func recordPickFrameState(_ state: EndurePickFrameState) {}
+            func requestOverlayFrame() {}
+        }
+
+        let controller = ImmersiveMapEndureController()
+        let source = DirectControllerSource(controller)
+        let subsystem = EndureWorldRenderSubsystem(
+            device: device,
+            source: source,
+            resources: resources,
+            depthDisabledState: depthDisabled,
+            shadowMapTextureProvider: { nil },
+            shadowFallbackTexture: shadowFallback
+        )
+
+        let verts = [EndureKitVertex](repeating: EndureKitVertex(
+            pos: SIMD3<Float>(1, 2, 3),
+            normal: SIMD3<Float>(0, 0, 1),
+            uv: SIMD2<Float>(0.5, 0.5)
+        ), count: 32)
+        let stdIdx: [UInt32] = [0, 1, 2, 0, 2, 3]
+        let archive = try writeImmKitV2(modules: [
+            ImmKitModuleInput(id: "m", vertices: verts, stdIndices: stdIdx),
+        ])
+        let dir = try ImmKitV2Directory.read(archive)
+        let entry = try XCTUnwrap(dir.entry(for: "m"))
+        let chunk = Data(archive[Int(entry.payloadOffset) ..< Int(entry.payloadEndOffset)])
+
+        func registerChunk(_ key: String) throws {
+            _ = try controller.registerKitModuleImmKitV2Chunk(
+                moduleKey: key,
+                paletteId: "default",
+                vertexCount: entry.vertexCount,
+                stdIndexCount: entry.stdIndexCount,
+                nightIndexCount: entry.nightIndexCount,
+                codec: entry.moduleCodec,
+                chunkData: chunk
+            )
+            _ = subsystem.syncSnapshotForTesting(controller.snapshot())
+        }
+
+        // Register 4 modules across 4 distinct frames so lastUsedFrame strictly increases:
+        // mod_0 (oldest) < mod_1 < mod_2 < mod_3 (newest).
+        try registerChunk("mod_0")
+        try registerChunk("mod_1")
+        try registerChunk("mod_2")
+        try registerChunk("mod_3")
+
+        let singleModBytes = try XCTUnwrap(subsystem.kitModules["mod_0"]?.byteSize)
+        XCTAssertEqual(subsystem.kitModules.count, 4)
+        XCTAssertEqual(subsystem.kitModuleEvictionsTotal, 0)
+        XCTAssertTrue(subsystem.kitModuleRefcounts.isEmpty)
+
+        // Attach Tile A referencing mod_0 & mod_1, and Tile B referencing mod_1.
+        let tileLat = 37.4005
+        let tileLng = -122.1102
+        let inst = EndureKitTileInstance(zUpMatrix: matrix_identity_float4x4, flags: 0, seed: 1)
+        controller.upsertKitTileInstances(
+            tileKey: "tileA",
+            tileLat: tileLat,
+            tileLng: tileLng,
+            instances: [inst, inst],
+            ranges: [
+                EndureKitTileRange(moduleKey: "mod_0", firstInstance: 0, instanceCount: 1),
+                EndureKitTileRange(moduleKey: "mod_1", firstInstance: 1, instanceCount: 1),
+            ]
+        )
+        controller.upsertKitTileInstances(
+            tileKey: "tileB",
+            tileLat: tileLat,
+            tileLng: tileLng,
+            instances: [inst],
+            ranges: [
+                EndureKitTileRange(moduleKey: "mod_1", firstInstance: 0, instanceCount: 1),
+            ]
+        )
+        _ = subsystem.syncSnapshotForTesting(controller.snapshot())
+        XCTAssertEqual(subsystem.kitModuleRefcounts["mod_0"], 1)
+        XCTAssertEqual(subsystem.kitModuleRefcounts["mod_1"], 2)
+        XCTAssertNil(subsystem.kitModuleRefcounts["mod_2"])
+        XCTAssertNil(subsystem.kitModuleRefcounts["mod_3"])
+
+        // 1. Tighten budget to 3 modules: only oldest unreferenced module (mod_2) evicts; mod_3 stays.
+        subsystem.kitMeshBudgetBytes = singleModBytes * 3
+        let afterFirstEvict = subsystem.syncSnapshotForTesting(controller.snapshot())
+        XCTAssertEqual(afterFirstEvict.kitModuleCount, 3)
+        XCTAssertEqual(afterFirstEvict.kitModuleEvictionsTotal, 1)
+        XCTAssertNil(subsystem.kitModules["mod_2"], "Oldest unreferenced module must evict first")
+        XCTAssertFalse(controller.hasKitModule(key: "mod_2"))
+        XCTAssertNotNil(subsystem.kitModules["mod_3"], "Newer unreferenced module must survive while within budget")
+        XCTAssertNotNil(subsystem.kitModules["mod_0"])
+        XCTAssertNotNil(subsystem.kitModules["mod_1"])
+
+        // 2. Tighten budget below the 2 refcounted modules (budget = 1 module):
+        // mod_3 (refcount 0) evicts, while mod_0 (refcount 1) & mod_1 (refcount 2) are NEVER evicted.
+        subsystem.kitMeshBudgetBytes = singleModBytes
+        let afterTightBudget = subsystem.syncSnapshotForTesting(controller.snapshot())
+        XCTAssertEqual(afterTightBudget.kitModuleCount, 2)
+        XCTAssertEqual(afterTightBudget.kitModuleEvictionsTotal, 2)
+        XCTAssertNil(subsystem.kitModules["mod_3"])
+        XCTAssertNotNil(subsystem.kitModules["mod_0"])
+        XCTAssertNotNil(subsystem.kitModules["mod_1"])
+
+        // 3. Remove tileB: mod_1 refcount drops from 2 -> 1 (still protected!).
+        controller.removeKitTileInstances(tileKey: "tileB")
+        let afterRemoveB = subsystem.syncSnapshotForTesting(controller.snapshot())
+        XCTAssertEqual(subsystem.kitModuleRefcounts["mod_1"], 1)
+        XCTAssertEqual(afterRemoveB.kitModuleCount, 2)
+        XCTAssertEqual(afterRemoveB.kitModuleEvictionsTotal, 2)
+
+        // 4. Draw tileA this frame (populates kitModulesDrawnThisFrame & bumps lastUsedFrame).
+        let renderMapSize: Double = 65536.0
+        let merc = ImmersiveMapProjection.worldMercator(latitude: tileLat * .pi / 180.0, longitude: tileLng * .pi / 180.0)
+        let flatPan = SIMD2<Double>(1.0 - 2.0 * merc.x, 1.0 - 2.0 * merc.y)
+        let upm = Float(ImmersiveMapProjection.worldUnitsPerMeter(latitudeRadians: tileLat * .pi / 180.0, renderMapSize: renderMapSize))
+        let eyePos = SIMD3<Float>(0, 0, 120.0 * upm)
+
+        subsystem.prepareKitTileDraws(planningZoom: 17.0, cameraEye: eyePos, flatRenderPan: flatPan, renderMapSize: renderMapSize)
+        XCTAssertTrue(subsystem.kitModulesDrawnThisFrame.contains("mod_0"))
+        XCTAssertTrue(subsystem.kitModulesDrawnThisFrame.contains("mod_1"))
+
+        // Remove tileA -> refcounts drop to 0, BUT both modules are in kitModulesDrawnThisFrame -> protected!
+        controller.clearKitTileInstances()
+        let afterClearSameFrame = subsystem.syncSnapshotForTesting(controller.snapshot())
+        XCTAssertTrue(subsystem.kitModuleRefcounts.isEmpty)
+        XCTAssertEqual(afterClearSameFrame.kitModuleCount, 2, "Modules drawn this frame must NEVER be evicted")
+        XCTAssertEqual(afterClearSameFrame.kitModuleEvictionsTotal, 2)
+
+        // 5. Next frame: prepareKitTileDraws runs with no tiles -> kitModulesDrawnThisFrame empties.
+        // Now over budget (2 > 1), oldest-first (tie-broken deterministically: mod_0 before mod_1) evicts!
+        subsystem.prepareKitTileDraws(planningZoom: 17.0, cameraEye: eyePos, flatRenderPan: flatPan, renderMapSize: renderMapSize)
+        XCTAssertTrue(subsystem.kitModulesDrawnThisFrame.isEmpty)
+        let afterNextFrame = subsystem.syncSnapshotForTesting(controller.snapshot())
+        XCTAssertEqual(afterNextFrame.kitModuleCount, 1)
+        XCTAssertEqual(afterNextFrame.kitModuleEvictionsTotal, 3)
+        XCTAssertNil(subsystem.kitModules["mod_0"])
+        XCTAssertNotNil(subsystem.kitModules["mod_1"])
+        XCTAssertFalse(controller.hasKitModule(key: "mod_0"))
+        XCTAssertTrue(controller.hasKitModule(key: "mod_1"))
+        XCTAssertEqual(afterNextFrame.kitCpuPackBytes, 0)
+    }
 }

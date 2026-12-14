@@ -66,6 +66,12 @@ struct EndureKitModulePayload: Sendable {
     enum Geometry: Sendable {
         case typed(vertices: [EndureKitVertex], stdIndices: [UInt32], nightIndices: [UInt32])
         case immKitPacked(data: Data, layout: EndureKitModuleBufferLayout)
+        /// Validated uncompressed IMKT v2 module payload awaiting immediate GPU upload.
+        /// Transitions to `.gpuResident` (0 retained CPU bytes) as soon as the render subsystem
+        /// copies it into its 256-byte-aligned `MTLBuffer`.
+        case immKitV2Raw(data: Data, vertexCount: Int, stdIndexCount: Int, nightIndexCount: Int)
+        /// Module geometry is resident on the GPU `MTLBuffer`; zero CPU bytes retained here.
+        case gpuResident
     }
 
     let key: String
@@ -114,6 +120,7 @@ struct EndureWorldSnapshot: Sendable {
     let kitPalettes: [String: EndureKitPalettePayload]
     let kitModules: [String: EndureKitModulePayload]
     let kitTiles: [String: EndureKitTilePayload]
+    let kitCpuPackBytes: UInt64
     let drapedRoutes: [EndureDrapedRoute]
     let drapedRoutesRevision: UInt64
     let overlayVolumes: [EndureOverlayVolume]
@@ -152,6 +159,7 @@ protocol EndureRenderSource: AnyObject, Sendable {
     func reportGpuMemoryBytes(_ bytes: Int)
     func reportGpuStats(_ stats: EndureGpuStats)
     func reportEvictedKitModuleKeys(_ evicted: [(key: String, revision: UInt64)])
+    func reportUploadedKitModuleKeys(_ uploaded: [(key: String, revision: UInt64)])
     func reportModelArchiveReplacedOsmIds(_ ids: Set<UInt64>)
     func recordPickFrameState(_ state: EndurePickFrameState)
     func requestOverlayFrame()
@@ -167,6 +175,7 @@ extension EndureRenderSource {
     }
 
     func reportEvictedKitModuleKeys(_ evicted: [(key: String, revision: UInt64)]) {}
+    func reportUploadedKitModuleKeys(_ uploaded: [(key: String, revision: UInt64)]) {}
 }
 
 /// Empty fallback source used when no `ImmersiveMapEndureController` is attached.
@@ -487,6 +496,54 @@ private final class EndureControllerStateBox: @unchecked Sendable {
         }
     }
 
+    func registerKitModuleImmKitV2Chunk(moduleKey: String,
+                                        paletteId: String,
+                                        vertexCount: Int,
+                                        stdIndexCount: Int,
+                                        nightIndexCount: Int,
+                                        codec: ImmKitV2Codec,
+                                        chunkData: Data) throws -> Bool {
+        let rawPayload = try decodeImmKitV2Chunk(
+            vertexCount: vertexCount,
+            stdIndexCount: stdIndexCount,
+            nightIndexCount: nightIndexCount,
+            codec: codec,
+            chunkData: chunkData
+        )
+        lock.withLock {
+            revisionCounter &+= 1
+            kitModules[moduleKey] = EndureKitModulePayload(
+                key: moduleKey,
+                paletteId: paletteId,
+                geometry: .immKitV2Raw(
+                    data: rawPayload,
+                    vertexCount: vertexCount,
+                    stdIndexCount: stdIndexCount,
+                    nightIndexCount: nightIndexCount
+                ),
+                revision: revisionCounter
+            )
+            snapshotVersion &+= 1
+        }
+        return true
+    }
+
+    func markKitModulesGpuResident(_ uploaded: [(key: String, revision: UInt64)]) {
+        guard uploaded.isEmpty == false else { return }
+        lock.withLock {
+            for item in uploaded {
+                if let current = kitModules[item.key], current.revision == item.revision {
+                    kitModules[item.key] = EndureKitModulePayload(
+                        key: current.key,
+                        paletteId: current.paletteId,
+                        geometry: .gpuResident,
+                        revision: current.revision
+                    )
+                }
+            }
+        }
+    }
+
     func hasKitModule(key: String) -> Bool {
         lock.withLock { kitModules[key] != nil }
     }
@@ -671,7 +728,8 @@ private final class EndureControllerStateBox: @unchecked Sendable {
 
     func makeSnapshot() -> EndureWorldSnapshot {
         lock.withLock {
-            EndureWorldSnapshot(
+            let cpuPackBytes = immKitPacks.values.reduce(UInt64(0)) { $0 &+ UInt64($1.data.count) }
+            return EndureWorldSnapshot(
                 environment: environment,
                 weather: weather,
                 textures: textures,
@@ -684,6 +742,7 @@ private final class EndureControllerStateBox: @unchecked Sendable {
                 kitPalettes: kitPalettes,
                 kitModules: kitModules,
                 kitTiles: kitTiles,
+                kitCpuPackBytes: cpuPackBytes,
                 drapedRoutes: drapedRoutes,
                 drapedRoutesRevision: drapedRoutesRevision,
                 overlayVolumes: overlayVolumes,
@@ -997,6 +1056,32 @@ public final class ImmersiveMapEndureController {
         stateBox.unloadKitPackImmKit(packName: packName)
     }
 
+    /// Inflates (if `codec == .deflateRaw`), validates exact byte length and indices `< vertexCount`,
+    /// packs into ONE 256-byte-aligned `MTLBuffer` on the GPU, and drops CPU geometry `Data`
+    /// immediately after upload (zero retained `.immkit` pack bytes).
+    @discardableResult
+    public func registerKitModuleImmKitV2Chunk(moduleKey: String,
+                                               paletteId: String,
+                                               vertexCount: Int,
+                                               stdIndexCount: Int,
+                                               nightIndexCount: Int,
+                                               codec: ImmKitV2Codec,
+                                               chunkData: Data) throws -> Bool {
+        let registered = try stateBox.registerKitModuleImmKitV2Chunk(
+            moduleKey: moduleKey,
+            paletteId: paletteId,
+            vertexCount: vertexCount,
+            stdIndexCount: stdIndexCount,
+            nightIndexCount: nightIndexCount,
+            codec: codec,
+            chunkData: chunkData
+        )
+        if registered {
+            notifyStateChanged()
+        }
+        return registered
+    }
+
     /// Uploads ONE immutable per-tile GPU buffer of 64-byte `EndureKitTileInstance`
     /// transforms and their `(moduleKey, firstInstance, instanceCount)` draw ranges.
     public func upsertKitTileInstances(tileKey: String,
@@ -1201,6 +1286,10 @@ public final class ImmersiveMapEndureController {
 
     nonisolated func evictKitModules(_ evicted: [(key: String, revision: UInt64)]) {
         stateBox.evictKitModules(evicted)
+    }
+
+    nonisolated func markKitModulesGpuResident(_ uploaded: [(key: String, revision: UInt64)]) {
+        stateBox.markKitModulesGpuResident(uploaded)
     }
 
     nonisolated func updatePickFrameState(_ state: EndurePickFrameState) {

@@ -493,6 +493,11 @@ public struct EndureGpuStats: Equatable, Sendable {
     /// (after zoom thinning and 600 m tile AABB distance culling).
     public var kitDrawnInstancesLastFrame: Int
     public var kitTileInstanceBytes: Int
+    /// Monotonic count of GPU kit module buffers evicted by the refcounted LRU budget.
+    public var kitModuleEvictionsTotal: UInt64
+    /// CPU memory (bytes) currently retained by full `.immkit` pack binaries or pending
+    /// kit chunk staging buffers (`0` under IMKT v2 zero-retained-CPU chunk streaming).
+    public var kitCpuPackBytes: UInt64
     public var totalGpuBytes: Int
 
     public init(buildingAndWaterGpuBytes: Int = 0,
@@ -503,7 +508,9 @@ public struct EndureGpuStats: Equatable, Sendable {
                 kitTileCount: Int = 0,
                 kitInstanceCount: Int = 0,
                 kitDrawnInstancesLastFrame: Int = 0,
-                kitTileInstanceBytes: Int = 0) {
+                kitTileInstanceBytes: Int = 0,
+                kitModuleEvictionsTotal: UInt64 = 0,
+                kitCpuPackBytes: UInt64 = 0) {
         self.buildingAndWaterGpuBytes = buildingAndWaterGpuBytes
         self.kitPaletteCount = kitPaletteCount
         self.kitPaletteBytes = kitPaletteBytes
@@ -513,6 +520,8 @@ public struct EndureGpuStats: Equatable, Sendable {
         self.kitInstanceCount = kitInstanceCount
         self.kitDrawnInstancesLastFrame = kitDrawnInstancesLastFrame
         self.kitTileInstanceBytes = kitTileInstanceBytes
+        self.kitModuleEvictionsTotal = kitModuleEvictionsTotal
+        self.kitCpuPackBytes = kitCpuPackBytes
         self.totalGpuBytes = buildingAndWaterGpuBytes + kitPaletteBytes + kitModuleBytes + kitTileInstanceBytes
     }
 

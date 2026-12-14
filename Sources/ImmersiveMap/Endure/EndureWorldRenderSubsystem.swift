@@ -170,6 +170,10 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     private(set) var kitPalettes: [String: SharedKitPalette] = [:]
     private(set) var kitModules: [String: KitModuleMesh] = [:]
     private(set) var kitTiles: [String: KitTileInstances] = [:]
+    private(set) var kitModuleRefcounts: [String: Int] = [:]
+    private(set) var kitModulesDrawnThisFrame: Set<String> = []
+    private(set) var kitModuleEvictionsTotal: UInt64 = 0
+    private var lastSnapshotCpuPackBytes: UInt64 = 0
     private var loadedImmKitPacks: [String: LoadedImmKitPack] = [:]
     private var frameCounter: UInt64 = 0
 
@@ -303,6 +307,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
 
         // Endure 3D world geometry renders in flat presentation mode.
         guard frameContext.renderSurfaceMode == .flat, snapshot.hasRenderableContent else {
+            kitModulesDrawnThisFrame.removeAll(keepingCapacity: true)
             source.reportGpuStats(computeGpuStats())
             return
         }
@@ -1258,25 +1263,68 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         loadedImmKitPacks.removeValue(forKey: packName)
     }
 
-    // MARK: - Tree-Pattern Kit GPU Sync & Separate 48 MiB LRU Budget
+    /// Decodes a single `.immkit` v2 module payload chunk (inflating RFC 1951 raw deflate if
+    /// `codec == .deflateRaw`), validates exact byte length and indices `< vertexCount`,
+    /// packs straight into ONE 256-byte-aligned `MTLBuffer` via `copyMemory`, and drops the
+    /// temporary CPU `Data` immediately on return (zero retained CPU pack bytes).
+    @discardableResult
+    func registerKitModuleImmKitV2Chunk(moduleKey: String,
+                                        paletteId: String,
+                                        vertexCount: Int,
+                                        stdIndexCount: Int,
+                                        nightIndexCount: Int,
+                                        codec: ImmKitV2Codec,
+                                        chunkData: Data) throws -> Bool {
+        let rawPayload = try decodeImmKitV2Chunk(
+            vertexCount: vertexCount,
+            stdIndexCount: stdIndexCount,
+            nightIndexCount: nightIndexCount,
+            codec: codec,
+            chunkData: chunkData
+        )
+        guard let packed = EndureKitModuleBufferLayout.makeBuffer(
+            device: device,
+            label: "EndureKitModule \(moduleKey)",
+            immKitV2RawPayload: rawPayload,
+            vertexCount: vertexCount,
+            stdIndexCount: stdIndexCount,
+            nightIndexCount: nightIndexCount
+        ) else {
+            return false
+        }
+        kitModules[moduleKey] = KitModuleMesh(
+            key: moduleKey,
+            paletteId: paletteId,
+            buffer: packed.buffer,
+            vertexOffset: packed.layout.vertexOffset,
+            stdIndexOffset: packed.layout.stdIndexOffset,
+            stdIndexCount: packed.layout.stdIndexCount,
+            nightIndexOffset: packed.layout.nightIndexOffset,
+            nightIndexCount: packed.layout.nightIndexCount,
+            byteSize: packed.buffer.length,
+            lastUsedFrame: frameCounter,
+            revision: 0
+        )
+        return true
+    }
+
+    // MARK: - Tree-Pattern Kit GPU Sync & Separate 48 MiB Refcounted LRU Budget
 
     /// Synchronizes shared kit palettes, single-buffer kit modules, and immutable per-tile
     /// instance buffers, then enforces `kitMeshBudgetBytes` (48 MiB default) by evicting only
-    /// unreferenced kit modules (never touching procedural buildings or water tiles).
+    /// unreferenced, not-drawn-this-frame kit modules oldest-first (never touching procedural
+    /// buildings or water tiles).
     func syncKitResources(snapshot: EndureWorldSnapshot) {
+        lastSnapshotCpuPackBytes = snapshot.kitCpuPackBytes
         syncKitPalettes(snapshot.kitPalettes)
         syncKitModules(snapshot.kitModules)
         syncKitTiles(snapshot.kitTiles)
 
-        var referencedModules: Set<String> = []
-        for tile in kitTiles.values {
-            for range in tile.ranges where range.instanceCount > 0 {
-                referencedModules.insert(range.moduleKey)
-                kitModules[range.moduleKey]?.lastUsedFrame = frameCounter
-            }
+        for (moduleKey, refcount) in kitModuleRefcounts where refcount > 0 {
+            kitModules[moduleKey]?.lastUsedFrame = frameCounter
         }
 
-        let evicted = evictKitModulesIfOverBudget(referencedKeys: referencedModules)
+        let evicted = evictKitModulesIfOverBudget()
         if evicted.isEmpty == false {
             source.reportEvictedKitModuleKeys(evicted)
         }
@@ -1313,11 +1361,13 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         for (key, existing) in kitModules where existing.revision != 0 && payloads[key] == nil {
             kitModules.removeValue(forKey: key)
         }
+        var uploadedV2Modules: [(key: String, revision: UInt64)] = []
         for (key, payload) in payloads {
             if let existing = kitModules[key], existing.revision == payload.revision {
                 continue
             }
             let packed: (buffer: MTLBuffer, layout: EndureKitModuleBufferLayout)?
+            var isV2Raw = false
             switch payload.geometry {
             case let .typed(vertices, stdIndices, nightIndices):
                 packed = EndureKitModuleBufferLayout.makeBuffer(
@@ -1334,6 +1384,19 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                     packedData: data,
                     layout: layout
                 )
+            case let .immKitV2Raw(rawPayload, vertexCount, stdIndexCount, nightIndexCount):
+                isV2Raw = true
+                packed = EndureKitModuleBufferLayout.makeBuffer(
+                    device: device,
+                    label: "EndureKitModule \(key)",
+                    immKitV2RawPayload: rawPayload,
+                    vertexCount: vertexCount,
+                    stdIndexCount: stdIndexCount,
+                    nightIndexCount: nightIndexCount
+                )
+            case .gpuResident:
+                // Already uploaded to GPU (CPU bytes were released); nothing to re-upload.
+                continue
             }
             guard let packed else {
                 kitModules.removeValue(forKey: key)
@@ -1352,12 +1415,44 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 lastUsedFrame: frameCounter,
                 revision: payload.revision
             )
+            if isV2Raw {
+                uploadedV2Modules.append((key: key, revision: payload.revision))
+            }
+        }
+        if uploadedV2Modules.isEmpty == false {
+            source.reportUploadedKitModuleKeys(uploadedV2Modules)
+        }
+    }
+
+    private func incrementKitTileRefcounts(for tile: KitTileInstances) {
+        var seen: Set<String> = []
+        for range in tile.ranges where range.instanceCount > 0 {
+            if seen.insert(range.moduleKey).inserted {
+                kitModuleRefcounts[range.moduleKey, default: 0] += 1
+            }
+        }
+    }
+
+    private func decrementKitTileRefcounts(for tile: KitTileInstances) {
+        var seen: Set<String> = []
+        for range in tile.ranges where range.instanceCount > 0 {
+            if seen.insert(range.moduleKey).inserted {
+                if let current = kitModuleRefcounts[range.moduleKey] {
+                    if current <= 1 {
+                        kitModuleRefcounts.removeValue(forKey: range.moduleKey)
+                    } else {
+                        kitModuleRefcounts[range.moduleKey] = current - 1
+                    }
+                }
+            }
         }
     }
 
     private func syncKitTiles(_ payloads: [String: EndureKitTilePayload]) {
         for key in Array(kitTiles.keys) where payloads[key] == nil {
-            kitTiles.removeValue(forKey: key)
+            if let removed = kitTiles.removeValue(forKey: key) {
+                decrementKitTileRefcounts(for: removed)
+            }
         }
         for (key, payload) in payloads {
             if let existing = kitTiles[key], existing.revision == payload.revision {
@@ -1365,7 +1460,9 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             }
             guard payload.instances.isEmpty == false,
                   payload.ranges.isEmpty == false else {
-                kitTiles.removeValue(forKey: key)
+                if let removed = kitTiles.removeValue(forKey: key) {
+                    decrementKitTileRefcounts(for: removed)
+                }
                 continue
             }
             let byteCount = payload.instances.count * MemoryLayout<EndureKitTileInstance>.stride
@@ -1375,7 +1472,9 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 buf?.label = "EndureKitTileInst \(key)"
                 return buf
             }) else {
-                kitTiles.removeValue(forKey: key)
+                if let removed = kitTiles.removeValue(forKey: key) {
+                    decrementKitTileRefcounts(for: removed)
+                }
                 continue
             }
             var aabbMin = SIMD3<Float>(repeating: .infinity)
@@ -1398,7 +1497,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 aabbMin -= pad
                 aabbMax += pad
             }
-            kitTiles[key] = KitTileInstances(
+            let newTile = KitTileInstances(
                 tileKey: key,
                 tileLat: payload.tileLat,
                 tileLng: payload.tileLng,
@@ -1410,15 +1509,23 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 byteSize: instBuf.length,
                 revision: payload.revision
             )
+            if let oldTile = kitTiles[key] {
+                decrementKitTileRefcounts(for: oldTile)
+            }
+            kitTiles[key] = newTile
+            incrementKitTileRefcounts(for: newTile)
         }
     }
 
-    private func evictKitModulesIfOverBudget(referencedKeys: Set<String>) -> [(key: String, revision: UInt64)] {
+    private func evictKitModulesIfOverBudget() -> [(key: String, revision: UInt64)] {
         var totalModuleBytes = kitModules.values.reduce(0) { $0 + $1.byteSize }
         guard totalModuleBytes > kitMeshBudgetBytes else { return [] }
 
         let candidates = kitModules.values
-            .filter { referencedKeys.contains($0.key) == false }
+            .filter { mod in
+                kitModuleRefcounts[mod.key, default: 0] == 0
+                    && kitModulesDrawnThisFrame.contains(mod.key) == false
+            }
             .sorted {
                 if $0.lastUsedFrame != $1.lastUsedFrame {
                     return $0.lastUsedFrame < $1.lastUsedFrame
@@ -1431,6 +1538,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             guard totalModuleBytes > kitMeshBudgetBytes else { break }
             if let removed = kitModules.removeValue(forKey: mod.key) {
                 totalModuleBytes -= removed.byteSize
+                kitModuleEvictionsTotal &+= 1
                 evicted.append((key: removed.key, revision: removed.revision))
             }
         }
@@ -1446,6 +1554,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                              reliefStrength: Float = 0,
                              reliefUnitsPerMetre: Float = 0) {
         preparedKitTileDraws.removeAll(keepingCapacity: true)
+        kitModulesDrawnThisFrame.removeAll(keepingCapacity: true)
         kitDrawnInstancesLastFrame = 0
         let kitShare = Self.kitDensityShare(zoom: planningZoom)
         guard kitShare > 0.0 else { return }
@@ -1494,6 +1603,8 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 if drawn > 0 {
                     thinnedRanges.append((rangeIndex: rangeIdx, drawnCount: drawn))
                     tileDrawn += drawn
+                    kitModulesDrawnThisFrame.insert(range.moduleKey)
+                    kitModules[range.moduleKey]?.lastUsedFrame = frameCounter
                 }
             }
             if thinnedRanges.isEmpty == false {
@@ -1616,6 +1727,9 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             kitTileInstanceBytes += t.byteSize
         }
 
+        let subsystemPackBytes = loadedImmKitPacks.values.reduce(UInt64(0)) { $0 &+ UInt64($1.data.count) }
+        let kitCpuPackBytes = lastSnapshotCpuPackBytes &+ subsystemPackBytes
+
         return EndureGpuStats(
             buildingAndWaterGpuBytes: buildingAndWater,
             kitPaletteCount: kitPalettes.count,
@@ -1625,7 +1739,9 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             kitTileCount: kitTiles.count,
             kitInstanceCount: kitInstanceCount,
             kitDrawnInstancesLastFrame: kitDrawnInstancesLastFrame,
-            kitTileInstanceBytes: kitTileInstanceBytes
+            kitTileInstanceBytes: kitTileInstanceBytes,
+            kitModuleEvictionsTotal: kitModuleEvictionsTotal,
+            kitCpuPackBytes: kitCpuPackBytes
         )
     }
 
@@ -1638,16 +1754,14 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         volumeMeshGPU = nil
         volumeMeshRevision = 0
 
-        // Evict any unreferenced kit modules to reclaim memory without touching active tiles.
-        var referenced: Set<String> = []
-        for tile in kitTiles.values {
-            for range in tile.ranges where range.instanceCount > 0 {
-                referenced.insert(range.moduleKey)
-            }
-        }
+        // Evict any unreferenced, not-drawn-this-frame kit modules to reclaim memory without
+        // touching active tiles.
         var evicted: [(key: String, revision: UInt64)] = []
-        for key in Array(kitModules.keys) where referenced.contains(key) == false {
+        for key in Array(kitModules.keys)
+        where kitModuleRefcounts[key, default: 0] == 0
+            && kitModulesDrawnThisFrame.contains(key) == false {
             if let removed = kitModules.removeValue(forKey: key) {
+                kitModuleEvictionsTotal &+= 1
                 evicted.append((key: removed.key, revision: removed.revision))
             }
         }

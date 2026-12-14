@@ -513,6 +513,56 @@ struct EndureKitModuleBufferLayout: Equatable, Sendable {
         }
         return (buffer, layout)
     }
+
+    /// Creates ONE immutable 256-byte-aligned `MTLBuffer` directly from an inflated, validated
+    /// `.immkit` v2 module payload (`vertices || stdIndices || nightIndices`) via `copyMemory`
+    /// with zero per-vertex or per-index CPU loops.
+    static func makeBuffer(device: MTLDevice,
+                           label: String,
+                           immKitV2RawPayload rawPayload: Data,
+                           vertexCount: Int,
+                           stdIndexCount: Int,
+                           nightIndexCount: Int) -> (buffer: MTLBuffer, layout: EndureKitModuleBufferLayout)? {
+        guard vertexCount > 0,
+              stdIndexCount >= 0,
+              nightIndexCount >= 0,
+              (stdIndexCount > 0 || nightIndexCount > 0) else {
+            return nil
+        }
+        let vertexBytes = vertexCount * MemoryLayout<EndureKitVertex>.stride
+        let stdBytes = stdIndexCount * MemoryLayout<UInt32>.stride
+        let nightBytes = nightIndexCount * MemoryLayout<UInt32>.stride
+        guard rawPayload.count == vertexBytes + stdBytes + nightBytes else {
+            return nil
+        }
+        let layout = EndureKitModuleBufferLayout(
+            vertexCount: vertexCount,
+            stdIndexCount: stdIndexCount,
+            nightIndexCount: nightIndexCount
+        )
+        guard let buffer = device.makeBuffer(length: layout.totalBytes, options: .storageModeShared) else {
+            return nil
+        }
+        buffer.label = label
+        let dst = buffer.contents()
+        memset(dst, 0, layout.totalBytes)
+        rawPayload.withUnsafeBytes { srcRaw in
+            guard let src = srcRaw.baseAddress else { return }
+            if vertexBytes > 0 {
+                dst.advanced(by: layout.vertexOffset)
+                    .copyMemory(from: src, byteCount: vertexBytes)
+            }
+            if stdBytes > 0 {
+                dst.advanced(by: layout.stdIndexOffset)
+                    .copyMemory(from: src.advanced(by: vertexBytes), byteCount: stdBytes)
+            }
+            if nightBytes > 0 {
+                dst.advanced(by: layout.nightIndexOffset)
+                    .copyMemory(from: src.advanced(by: vertexBytes + stdBytes), byteCount: nightBytes)
+            }
+        }
+        return (buffer, layout)
+    }
 }
 
 // MARK: - Vertex Descriptors
