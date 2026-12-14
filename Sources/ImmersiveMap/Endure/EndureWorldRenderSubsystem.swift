@@ -170,6 +170,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     private(set) var kitPalettes: [String: SharedKitPalette] = [:]
     private(set) var kitModules: [String: KitModuleMesh] = [:]
     private(set) var kitTiles: [String: KitTileInstances] = [:]
+    private var loadedImmKitPacks: [String: LoadedImmKitPack] = [:]
     private var frameCounter: UInt64 = 0
 
     private var routeMeshesGPU: [RouteGPU] = []
@@ -1202,6 +1203,61 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         }
     }
 
+    // MARK: - Binary `.immkit` Pack Loader & Direct Metal Module Registration
+
+    /// Parses and retains a validated `.immkit` pack directly on the render subsystem,
+    /// returning the number of modules in the pack.
+    @discardableResult
+    func loadKitPackImmKit(packName: String, data: Data) throws -> Int {
+        let contents = try ImmKitContents.read(data)
+        loadedImmKitPacks[packName] = LoadedImmKitPack(contents: contents, data: data)
+        return contents.modules.count
+    }
+
+    /// Returns whether a `.immkit` pack is currently loaded under `packName`.
+    func hasKitPackImmKit(packName: String) -> Bool {
+        loadedImmKitPacks[packName] != nil
+    }
+
+    /// Creates one `MTLBuffer` directly from the raw `.immkit` byte ranges for `moduleId`
+    /// with zero per-vertex CPU loop and registers it under `moduleKey`.
+    @discardableResult
+    func registerKitModuleFromImmKit(packName: String,
+                                     moduleId: String,
+                                     moduleKey: String,
+                                     paletteId: String) -> Bool {
+        guard let pack = loadedImmKitPacks[packName],
+              let entry = pack.contents.module(id: moduleId),
+              let packed = EndureKitModuleBufferLayout.makeBuffer(
+                  device: device,
+                  label: "EndureKitModule \(moduleKey)",
+                  immKitData: pack.data,
+                  entry: entry
+              ) else {
+            return false
+        }
+        kitModules[moduleKey] = KitModuleMesh(
+            key: moduleKey,
+            paletteId: paletteId,
+            buffer: packed.buffer,
+            vertexOffset: packed.layout.vertexOffset,
+            stdIndexOffset: packed.layout.stdIndexOffset,
+            stdIndexCount: packed.layout.stdIndexCount,
+            nightIndexOffset: packed.layout.nightIndexOffset,
+            nightIndexCount: packed.layout.nightIndexCount,
+            byteSize: packed.buffer.length,
+            lastUsedFrame: frameCounter,
+            revision: 0
+        )
+        return true
+    }
+
+    /// Drops the retained `.immkit` binary for `packName` while leaving already-uploaded
+    /// GPU `MTLBuffer` modules intact.
+    func unloadKitPackImmKit(packName: String) {
+        loadedImmKitPacks.removeValue(forKey: packName)
+    }
+
     // MARK: - Tree-Pattern Kit GPU Sync & Separate 48 MiB LRU Budget
 
     /// Synchronizes shared kit palettes, single-buffer kit modules, and immutable per-tile
@@ -1254,20 +1310,32 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     }
 
     private func syncKitModules(_ payloads: [String: EndureKitModulePayload]) {
-        for key in Array(kitModules.keys) where payloads[key] == nil {
+        for (key, existing) in kitModules where existing.revision != 0 && payloads[key] == nil {
             kitModules.removeValue(forKey: key)
         }
         for (key, payload) in payloads {
             if let existing = kitModules[key], existing.revision == payload.revision {
                 continue
             }
-            guard let packed = EndureKitModuleBufferLayout.makeBuffer(
-                device: device,
-                label: "EndureKitModule \(key)",
-                vertices: payload.vertices,
-                stdIndices: payload.stdIndices,
-                nightIndices: payload.nightIndices
-            ) else {
+            let packed: (buffer: MTLBuffer, layout: EndureKitModuleBufferLayout)?
+            switch payload.geometry {
+            case let .typed(vertices, stdIndices, nightIndices):
+                packed = EndureKitModuleBufferLayout.makeBuffer(
+                    device: device,
+                    label: "EndureKitModule \(key)",
+                    vertices: vertices,
+                    stdIndices: stdIndices,
+                    nightIndices: nightIndices
+                )
+            case let .immKitPacked(data, layout):
+                packed = EndureKitModuleBufferLayout.makeBuffer(
+                    device: device,
+                    label: "EndureKitModule \(key)",
+                    packedData: data,
+                    layout: layout
+                )
+            }
+            guard let packed else {
                 kitModules.removeValue(forKey: key)
                 continue
             }

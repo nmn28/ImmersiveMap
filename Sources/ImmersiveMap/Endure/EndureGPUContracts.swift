@@ -406,6 +406,113 @@ struct EndureKitModuleBufferLayout: Equatable, Sendable {
         }
         return (buffer, layout)
     }
+
+    /// Packs raw `.immkit` vertex + standard index + night index byte ranges into a single
+    /// 256-byte-aligned `Data` buffer via direct `memcpy` (zero per-vertex CPU loop).
+    static func packRawBytes(immKitData: Data,
+                             entry: ImmKitModuleEntry) -> (data: Data, layout: EndureKitModuleBufferLayout)? {
+        guard entry.vertexCount > 0, (entry.stdIndexCount > 0 || entry.nightIndexCount > 0) else {
+            return nil
+        }
+        let vertexBytes = entry.vertexByteCount
+        let stdBytes = entry.stdIndexByteCount
+        let nightBytes = entry.nightIndexByteCount
+        guard entry.vertexOffset + vertexBytes <= immKitData.count,
+              (stdBytes == 0 || entry.stdIndexOffset + stdBytes <= immKitData.count),
+              (nightBytes == 0 || entry.nightIndexOffset + nightBytes <= immKitData.count) else {
+            return nil
+        }
+        let layout = EndureKitModuleBufferLayout(
+            vertexCount: entry.vertexCount,
+            stdIndexCount: entry.stdIndexCount,
+            nightIndexCount: entry.nightIndexCount
+        )
+        var packed = Data(count: layout.totalBytes)
+        packed.withUnsafeMutableBytes { dstRaw in
+            guard let dst = dstRaw.baseAddress else { return }
+            immKitData.withUnsafeBytes { srcRaw in
+                guard let src = srcRaw.baseAddress else { return }
+                if vertexBytes > 0 {
+                    dst.advanced(by: layout.vertexOffset)
+                        .copyMemory(from: src.advanced(by: entry.vertexOffset), byteCount: vertexBytes)
+                }
+                if stdBytes > 0 {
+                    dst.advanced(by: layout.stdIndexOffset)
+                        .copyMemory(from: src.advanced(by: entry.stdIndexOffset), byteCount: stdBytes)
+                }
+                if nightBytes > 0 {
+                    dst.advanced(by: layout.nightIndexOffset)
+                        .copyMemory(from: src.advanced(by: entry.nightIndexOffset), byteCount: nightBytes)
+                }
+            }
+        }
+        return (packed, layout)
+    }
+
+    /// Creates ONE immutable `MTLBuffer` directly from a pre-packed raw `.immkit` module buffer
+    /// (single `memcpy`, zero per-vertex CPU loop).
+    static func makeBuffer(device: MTLDevice,
+                           label: String,
+                           packedData: Data,
+                           layout: EndureKitModuleBufferLayout) -> (buffer: MTLBuffer, layout: EndureKitModuleBufferLayout)? {
+        guard packedData.count >= layout.totalBytes, layout.totalBytes > 0 else {
+            return nil
+        }
+        let buffer: MTLBuffer? = packedData.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return nil }
+            let buf = device.makeBuffer(bytes: base, length: layout.totalBytes, options: .storageModeShared)
+            buf?.label = label
+            return buf
+        }
+        guard let buffer else { return nil }
+        return (buffer, layout)
+    }
+
+    /// Creates ONE immutable `MTLBuffer` directly from raw byte ranges of an `.immkit` pack `Data`
+    /// with zero per-vertex or per-index CPU loops.
+    static func makeBuffer(device: MTLDevice,
+                           label: String,
+                           immKitData: Data,
+                           entry: ImmKitModuleEntry) -> (buffer: MTLBuffer, layout: EndureKitModuleBufferLayout)? {
+        guard entry.vertexCount > 0, (entry.stdIndexCount > 0 || entry.nightIndexCount > 0) else {
+            return nil
+        }
+        let vertexBytes = entry.vertexByteCount
+        let stdBytes = entry.stdIndexByteCount
+        let nightBytes = entry.nightIndexByteCount
+        guard entry.vertexOffset + vertexBytes <= immKitData.count,
+              (stdBytes == 0 || entry.stdIndexOffset + stdBytes <= immKitData.count),
+              (nightBytes == 0 || entry.nightIndexOffset + nightBytes <= immKitData.count) else {
+            return nil
+        }
+        let layout = EndureKitModuleBufferLayout(
+            vertexCount: entry.vertexCount,
+            stdIndexCount: entry.stdIndexCount,
+            nightIndexCount: entry.nightIndexCount
+        )
+        guard let buffer = device.makeBuffer(length: layout.totalBytes, options: .storageModeShared) else {
+            return nil
+        }
+        buffer.label = label
+        let dst = buffer.contents()
+        memset(dst, 0, layout.totalBytes)
+        immKitData.withUnsafeBytes { srcRaw in
+            guard let src = srcRaw.baseAddress else { return }
+            if vertexBytes > 0 {
+                dst.advanced(by: layout.vertexOffset)
+                    .copyMemory(from: src.advanced(by: entry.vertexOffset), byteCount: vertexBytes)
+            }
+            if stdBytes > 0 {
+                dst.advanced(by: layout.stdIndexOffset)
+                    .copyMemory(from: src.advanced(by: entry.stdIndexOffset), byteCount: stdBytes)
+            }
+            if nightBytes > 0 {
+                dst.advanced(by: layout.nightIndexOffset)
+                    .copyMemory(from: src.advanced(by: entry.nightIndexOffset), byteCount: nightBytes)
+            }
+        }
+        return (buffer, layout)
+    }
 }
 
 // MARK: - Vertex Descriptors

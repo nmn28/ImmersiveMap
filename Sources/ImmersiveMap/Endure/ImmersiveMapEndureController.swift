@@ -63,12 +63,20 @@ struct EndureKitPalettePayload: Sendable {
 }
 
 struct EndureKitModulePayload: Sendable {
+    enum Geometry: Sendable {
+        case typed(vertices: [EndureKitVertex], stdIndices: [UInt32], nightIndices: [UInt32])
+        case immKitPacked(data: Data, layout: EndureKitModuleBufferLayout)
+    }
+
     let key: String
     let paletteId: String
-    let vertices: [EndureKitVertex]
-    let stdIndices: [UInt32]
-    let nightIndices: [UInt32]
+    let geometry: Geometry
     let revision: UInt64
+}
+
+struct LoadedImmKitPack: Sendable {
+    let contents: ImmKitContents
+    let data: Data
 }
 
 struct EndureKitTilePayload: Sendable {
@@ -204,6 +212,7 @@ private final class EndureControllerStateBox: @unchecked Sendable {
     private var kitPalettes: [String: EndureKitPalettePayload] = [:]
     private var kitModules: [String: EndureKitModulePayload] = [:]
     private var kitTiles: [String: EndureKitTilePayload] = [:]
+    private var immKitPacks: [String: LoadedImmKitPack] = [:]
     private var drapedRoutes: [EndureDrapedRoute] = []
     private var drapedRoutesRevision: UInt64 = 0
     private var overlayVolumes: [EndureOverlayVolume] = []
@@ -424,12 +433,57 @@ private final class EndureControllerStateBox: @unchecked Sendable {
             kitModules[key] = EndureKitModulePayload(
                 key: key,
                 paletteId: paletteId,
-                vertices: vertices,
-                stdIndices: stdIndices,
-                nightIndices: nightIndices,
+                geometry: .typed(vertices: vertices, stdIndices: stdIndices, nightIndices: nightIndices),
                 revision: revisionCounter
             )
             snapshotVersion &+= 1
+        }
+    }
+
+    func loadKitPackImmKit(packName: String, data: Data) throws -> Int {
+        let contents = try ImmKitContents.read(data)
+        let count = contents.modules.count
+        lock.withLock {
+            immKitPacks[packName] = LoadedImmKitPack(contents: contents, data: data)
+        }
+        return count
+    }
+
+    func hasKitPackImmKit(packName: String) -> Bool {
+        lock.withLock { immKitPacks[packName] != nil }
+    }
+
+    func registerKitModuleFromImmKit(packName: String,
+                                     moduleId: String,
+                                     moduleKey: String,
+                                     paletteId: String) -> Bool {
+        let lookup: (Data, ImmKitModuleEntry)? = lock.withLock {
+            guard let pack = immKitPacks[packName],
+                  let entry = pack.contents.module(id: moduleId) else {
+                return nil
+            }
+            return (pack.data, entry)
+        }
+        guard let (packData, entry) = lookup,
+              let packed = EndureKitModuleBufferLayout.packRawBytes(immKitData: packData, entry: entry) else {
+            return false
+        }
+        lock.withLock {
+            revisionCounter &+= 1
+            kitModules[moduleKey] = EndureKitModulePayload(
+                key: moduleKey,
+                paletteId: paletteId,
+                geometry: .immKitPacked(data: packed.data, layout: packed.layout),
+                revision: revisionCounter
+            )
+            snapshotVersion &+= 1
+        }
+        return true
+    }
+
+    func unloadKitPackImmKit(packName: String) {
+        lock.withLock {
+            _ = immKitPacks.removeValue(forKey: packName)
         }
     }
 
@@ -906,6 +960,41 @@ public final class ImmersiveMapEndureController {
     /// under the 48 MiB kit module budget so callers can lazily re-register on demand).
     public func hasKitModule(key: String) -> Bool {
         stateBox.hasKitModule(key: key)
+    }
+
+    /// Parses and retains a validated binary `.immkit` kit pack in memory under `packName`,
+    /// returning the number of modules in the pack.
+    @discardableResult
+    public func loadKitPackImmKit(packName: String, data: Data) throws -> Int {
+        try stateBox.loadKitPackImmKit(packName: packName, data: data)
+    }
+
+    /// Returns whether a binary `.immkit` pack is currently loaded under `packName`.
+    public func hasKitPackImmKit(packName: String) -> Bool {
+        stateBox.hasKitPackImmKit(packName: packName)
+    }
+
+    /// Registers one module from a previously loaded `.immkit` pack into the GPU kit registry
+    /// directly from raw `.immkit` byte ranges (zero per-vertex CPU loop).
+    @discardableResult
+    public func registerKitModuleFromImmKit(packName: String,
+                                            moduleId: String,
+                                            moduleKey: String,
+                                            paletteId: String) -> Bool {
+        guard stateBox.registerKitModuleFromImmKit(packName: packName,
+                                                   moduleId: moduleId,
+                                                   moduleKey: moduleKey,
+                                                   paletteId: paletteId) else {
+            return false
+        }
+        notifyStateChanged()
+        return true
+    }
+
+    /// Releases the retained CPU `.immkit` binary for `packName`. Already-registered GPU modules
+    /// remain intact until evicted or removed.
+    public func unloadKitPackImmKit(packName: String) {
+        stateBox.unloadKitPackImmKit(packName: packName)
     }
 
     /// Uploads ONE immutable per-tile GPU buffer of 64-byte `EndureKitTileInstance`

@@ -1141,4 +1141,315 @@ final class EndureWorldTests: XCTestCase {
         }
         XCTAssertEqual(farSum, 0, "Instance at 700 m (> 600 m) must be collapsed outside frustum by endureKitTileVertex")
     }
+
+    func testImmKitContentsReadRoundtripAndValidation() throws {
+        // 1. FNV-1a 64-bit reference vectors.
+        XCTAssertEqual(fnv1a64(""), 0xcbf29ce484222325)
+        XCTAssertEqual(fnv1a64("a"), 0xaf63dc4c8601ec8c)
+        XCTAssertEqual(fnv1a64("foobar"), 0x85944171f73967e8)
+
+        // 2. Valid multi-module roundtrip (both std+night, std-only, night-only).
+        let vertsA: [EndureKitVertex] = [
+            EndureKitVertex(pos: SIMD3<Float>(-2, -1, 0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.1, 0.2)),
+            EndureKitVertex(pos: SIMD3<Float>( 2, -1, 0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.9, 0.2)),
+            EndureKitVertex(pos: SIMD3<Float>( 2,  3, 4), normal: SIMD3<Float>(0, 1, 0), uv: SIMD2<Float>(0.9, 0.8)),
+            EndureKitVertex(pos: SIMD3<Float>(-2,  3, 4), normal: SIMD3<Float>(0, 1, 0), uv: SIMD2<Float>(0.1, 0.8)),
+        ]
+        let vertsB: [EndureKitVertex] = [
+            EndureKitVertex(pos: SIMD3<Float>(0, 0, 0), normal: SIMD3<Float>(1, 0, 0), uv: SIMD2<Float>(0.25, 0.25)),
+            EndureKitVertex(pos: SIMD3<Float>(1, 0, 0), normal: SIMD3<Float>(1, 0, 0), uv: SIMD2<Float>(0.75, 0.25)),
+            EndureKitVertex(pos: SIMD3<Float>(0, 1, 2), normal: SIMD3<Float>(1, 0, 0), uv: SIMD2<Float>(0.25, 0.75)),
+        ]
+        let validData = writeImmKit(modules: [
+            ImmKitModuleInput(id: "house_both", vertices: vertsA, stdIndices: [0, 1, 2, 0, 2, 3], nightIndices: [1, 2, 3]),
+            ImmKitModuleInput(id: "shed_std_only", vertices: vertsB, stdIndices: [0, 1, 2], nightIndices: []),
+            ImmKitModuleInput(id: "lantern_night_only", vertices: vertsB, stdIndices: [], nightIndices: [0, 2, 1]),
+        ])
+
+        let contents = try ImmKitContents.read(validData)
+        XCTAssertEqual(contents.modules.count, 3)
+        XCTAssertEqual(contents.byteCount, validData.count)
+
+        let m0 = try XCTUnwrap(contents.module(id: "house_both"))
+        XCTAssertEqual(m0.idHash, fnv1a64("house_both"))
+        XCTAssertEqual(m0.vertexCount, 4)
+        XCTAssertEqual(m0.stdIndexCount, 6)
+        XCTAssertEqual(m0.nightIndexCount, 3)
+        XCTAssertEqual(m0.vertexOffset % 256, 0)
+        XCTAssertEqual(m0.stdIndexOffset % 256, 0)
+        XCTAssertEqual(m0.nightIndexOffset % 256, 0)
+        XCTAssertEqual(m0.aabbMin, SIMD3<Float>(-2, -1, 0))
+        XCTAssertEqual(m0.aabbMax, SIMD3<Float>(2, 3, 4))
+
+        let m1 = try XCTUnwrap(contents.module(id: "shed_std_only"))
+        XCTAssertEqual(m1.stdIndexCount, 3)
+        XCTAssertEqual(m1.nightIndexCount, 0)
+        XCTAssertEqual(m1.nightIndexOffset, 0)
+
+        let m2 = try XCTUnwrap(contents.module(id: "lantern_night_only"))
+        XCTAssertEqual(m2.stdIndexCount, 0)
+        XCTAssertEqual(m2.stdIndexOffset, 0)
+        XCTAssertEqual(m2.nightIndexCount, 3)
+
+        // 3. Malformed inputs helper.
+        func assertMalformed(_ data: Data, _ label: String, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertThrowsError(try ImmKitContents.read(data), label, file: file, line: line) { error in
+                guard case ImmKitError.malformed = error else {
+                    XCTFail("\(label): expected ImmKitError.malformed, got \(error)", file: file, line: line)
+                    return
+                }
+            }
+        }
+        func writeU32(_ data: inout Data, at offset: Int, _ value: UInt32) {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { bytes in
+                data.replaceSubrange(offset ..< (offset + 4), with: bytes)
+            }
+        }
+
+        // Truncated header.
+        assertMalformed(Data(repeating: 0, count: 16), "truncated header")
+
+        // Bad magic.
+        var badMagic = validData
+        badMagic[0] = 0x58
+        assertMalformed(badMagic, "bad magic")
+
+        // Bad version.
+        var badVersion = validData
+        writeU32(&badVersion, at: 4, 2)
+        assertMalformed(badVersion, "bad version")
+
+        // Zero moduleCount.
+        assertMalformed(writeImmKit(modules: []), "zero moduleCount")
+
+        // Non-zero reserved word.
+        var badReserved = validData
+        writeU32(&badReserved, at: 20, 1)
+        assertMalformed(badReserved, "non-zero reserved")
+
+        // Wrong stringTableOffset.
+        var badStringOffset = validData
+        writeU32(&badStringOffset, at: 12, 24)
+        assertMalformed(badStringOffset, "wrong stringTableOffset")
+
+        // String table out of bounds.
+        var badStringLen = validData
+        writeU32(&badStringLen, at: 16, UInt32(validData.count + 16))
+        assertMalformed(badStringLen, "string table OOB")
+
+        // Invalid UTF-8 in module name.
+        var badUtf8 = validData
+        let strOff = 24 + 3 * 64
+        badUtf8[strOff] = 0xFF
+        badUtf8[strOff + 1] = 0xFE
+        assertMalformed(badUtf8, "invalid UTF-8 name")
+
+        // Hash mismatch.
+        var badHash = validData
+        badHash[24] ^= 0x01
+        assertMalformed(badHash, "hash mismatch")
+
+        // Duplicate module ID.
+        let dupData = writeImmKit(modules: [
+            ImmKitModuleInput(id: "dup", vertices: vertsB, stdIndices: [0, 1, 2]),
+            ImmKitModuleInput(id: "dup", vertices: vertsB, stdIndices: [0, 1, 2]),
+        ])
+        assertMalformed(dupData, "duplicate module id")
+
+        // Unaligned vertexOffset (not multiple of 256).
+        var unalignedVert = validData
+        writeU32(&unalignedVert, at: 24 + 16, UInt32(m0.vertexOffset + 4))
+        assertMalformed(unalignedVert, "unaligned vertexOffset")
+
+        // Unaligned stdIndexOffset.
+        var unalignedStd = validData
+        writeU32(&unalignedStd, at: 24 + 24, UInt32(m0.stdIndexOffset + 4))
+        assertMalformed(unalignedStd, "unaligned stdIndexOffset")
+
+        // Non-zero nightIndexOffset when nightIndexCount == 0 (module 1).
+        var nonZeroEmptyNight = validData
+        writeU32(&nonZeroEmptyNight, at: 24 + 64 + 32, 256)
+        assertMalformed(nonZeroEmptyNight, "non-zero nightIndexOffset with zero count")
+
+        // Index count not multiple of 3.
+        var badTriCount = validData
+        writeU32(&badTriCount, at: 24 + 28, 5)
+        assertMalformed(badTriCount, "stdIndexCount not multiple of 3")
+
+        // Out-of-range vertex index (index >= vertexCount).
+        let badIndexData = writeImmKit(modules: [
+            ImmKitModuleInput(id: "oob_idx", vertices: vertsB, stdIndices: [0, 1, 99]),
+        ])
+        assertMalformed(badIndexData, "index >= vertexCount")
+
+        // Out-of-range night index.
+        let badNightIndexData = writeImmKit(modules: [
+            ImmKitModuleInput(id: "oob_night", vertices: vertsB, stdIndices: [], nightIndices: [0, 3, 1]),
+        ])
+        assertMalformed(badNightIndexData, "night index >= vertexCount")
+
+        // Non-finite AABB.
+        let nanAabb = writeImmKit(modules: [
+            ImmKitModuleInput(
+                id: "nan_aabb",
+                vertices: vertsB,
+                stdIndices: [0, 1, 2],
+                aabbMin: SIMD3<Float>(.nan, 0, 0),
+                aabbMax: SIMD3<Float>(1, 1, 1)
+            ),
+        ])
+        assertMalformed(nanAabb, "NaN AABB")
+
+        // Inverted AABB (min > max).
+        let invAabb = writeImmKit(modules: [
+            ImmKitModuleInput(
+                id: "inv_aabb",
+                vertices: vertsB,
+                stdIndices: [0, 1, 2],
+                aabbMin: SIMD3<Float>(5, 0, 0),
+                aabbMax: SIMD3<Float>(1, 1, 1)
+            ),
+        ])
+        assertMalformed(invAabb, "inverted AABB")
+
+        // Truncated geometry block.
+        let truncatedGeom = validData.prefix(validData.count - 4)
+        assertMalformed(Data(truncatedGeom), "truncated geometry block")
+    }
+
+    @MainActor
+    func testImmKitPackLoadAndDirectMetalModuleRegistration() throws {
+        let device = try MetalTestEnvironment.requireDevice(needsReadback: false)
+        let bundle = try ImmersiveMapResourceBundle.bundle()
+        let library = try RendererSetup.makeLibrary(metalDevice: device, bundle: bundle)
+        let build = SharedGPUResourceBuild(device: device,
+                                           library: library,
+                                           resourceBundle: bundle,
+                                           pixelFormat: .bgra8Unorm,
+                                           sampleCount: 1)
+        let resources = EndureSharedResources.make(build)
+        let shadowFallback = FallbackDepthTexture.make(device: device,
+                                                       pixelFormat: ShadowCascadeAtlas.depthPixelFormat,
+                                                       arrayLength: ShadowCascadeAtlas.sliceCount,
+                                                       label: "TestImmKitShadowFallback")
+        let depthDisabled = try XCTUnwrap(device.makeDepthStencilState(descriptor: MTLDepthStencilDescriptor()))
+
+        final class DirectControllerSource: EndureRenderSource, @unchecked Sendable {
+            let controller: ImmersiveMapEndureController
+            init(_ controller: ImmersiveMapEndureController) { self.controller = controller }
+            func currentEndureSnapshot() -> EndureWorldSnapshot? { controller.snapshot() }
+            func reportGpuMemoryBytes(_ bytes: Int) { controller.updateGpuMemoryBytes(bytes) }
+            func reportGpuStats(_ stats: EndureGpuStats) { controller.updateGpuStats(stats) }
+            func reportEvictedKitModuleKeys(_ evicted: [(key: String, revision: UInt64)]) { controller.evictKitModules(evicted) }
+            func reportModelArchiveReplacedOsmIds(_ ids: Set<UInt64>) {}
+            func recordPickFrameState(_ state: EndurePickFrameState) {}
+            func requestOverlayFrame() {}
+        }
+
+        let controller = ImmersiveMapEndureController()
+        let source = DirectControllerSource(controller)
+        let subsystem = EndureWorldRenderSubsystem(
+            device: device,
+            source: source,
+            resources: resources,
+            depthDisabledState: depthDisabled,
+            shadowMapTextureProvider: { nil },
+            shadowFallbackTexture: shadowFallback
+        )
+
+        let verts: [EndureKitVertex] = [
+            EndureKitVertex(pos: SIMD3<Float>(-3.5, -2.0, 0.0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.125, 0.25)),
+            EndureKitVertex(pos: SIMD3<Float>( 3.5, -2.0, 0.0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.875, 0.25)),
+            EndureKitVertex(pos: SIMD3<Float>( 3.5,  2.0, 6.0), normal: SIMD3<Float>(0, 1, 0), uv: SIMD2<Float>(0.875, 0.75)),
+            EndureKitVertex(pos: SIMD3<Float>(-3.5,  2.0, 6.0), normal: SIMD3<Float>(0, 1, 0), uv: SIMD2<Float>(0.125, 0.75)),
+        ]
+        let stdIdx: [UInt32] = [0, 1, 2, 0, 2, 3]
+        let nightIdx: [UInt32] = [0, 3, 1]
+        let packData = writeImmKit(modules: [
+            ImmKitModuleInput(id: "townhouse_01", vertices: verts, stdIndices: stdIdx, nightIndices: nightIdx),
+            ImmKitModuleInput(id: "roof_02", vertices: verts, stdIndices: [0, 1, 2], nightIndices: []),
+        ])
+
+        // 1. Controller path: load -> query -> register -> sync to Metal -> verify exact GPU bytes -> unload.
+        XCTAssertFalse(controller.hasKitPackImmKit(packName: "europe"))
+        XCTAssertFalse(controller.registerKitModuleFromImmKit(
+            packName: "europe", moduleId: "townhouse_01", moduleKey: "europe/townhouse_01", paletteId: "europe"
+        ))
+
+        let count = try controller.loadKitPackImmKit(packName: "europe", data: packData)
+        XCTAssertEqual(count, 2)
+        XCTAssertTrue(controller.hasKitPackImmKit(packName: "europe"))
+        XCTAssertFalse(controller.registerKitModuleFromImmKit(
+            packName: "europe", moduleId: "missing_id", moduleKey: "europe/missing_id", paletteId: "europe"
+        ))
+        XCTAssertTrue(controller.registerKitModuleFromImmKit(
+            packName: "europe", moduleId: "townhouse_01", moduleKey: "europe/townhouse_01", paletteId: "europe"
+        ))
+        XCTAssertTrue(controller.hasKitModule(key: "europe/townhouse_01"))
+
+        let stats = subsystem.syncSnapshotForTesting(controller.snapshot())
+        XCTAssertEqual(stats.kitModuleCount, 1)
+        let gpuMod = try XCTUnwrap(subsystem.kitModules["europe/townhouse_01"])
+        XCTAssertEqual(gpuMod.paletteId, "europe")
+        XCTAssertEqual(gpuMod.vertexOffset, 0)
+        XCTAssertEqual(gpuMod.stdIndexOffset % 256, 0)
+        XCTAssertEqual(gpuMod.nightIndexOffset % 256, 0)
+        XCTAssertEqual(gpuMod.stdIndexCount, stdIdx.count)
+        XCTAssertEqual(gpuMod.nightIndexCount, nightIdx.count)
+
+        // Verify raw GPU MTLBuffer contents match original vertices & indices byte-for-byte.
+        let bufPtr = gpuMod.buffer.contents()
+        let gpuVerts = Array(UnsafeBufferPointer(
+            start: bufPtr.advanced(by: gpuMod.vertexOffset).assumingMemoryBound(to: EndureKitVertex.self),
+            count: verts.count
+        ))
+        XCTAssertEqual(gpuVerts, verts)
+
+        let gpuStd = Array(UnsafeBufferPointer(
+            start: bufPtr.advanced(by: gpuMod.stdIndexOffset).assumingMemoryBound(to: UInt32.self),
+            count: stdIdx.count
+        ))
+        XCTAssertEqual(gpuStd, stdIdx)
+
+        let gpuNight = Array(UnsafeBufferPointer(
+            start: bufPtr.advanced(by: gpuMod.nightIndexOffset).assumingMemoryBound(to: UInt32.self),
+            count: nightIdx.count
+        ))
+        XCTAssertEqual(gpuNight, nightIdx)
+
+        // Unload pack frees pack lookup while preserving already-registered GPU module.
+        controller.unloadKitPackImmKit(packName: "europe")
+        XCTAssertFalse(controller.hasKitPackImmKit(packName: "europe"))
+        XCTAssertFalse(controller.registerKitModuleFromImmKit(
+            packName: "europe", moduleId: "roof_02", moduleKey: "europe/roof_02", paletteId: "europe"
+        ))
+        let postUnloadStats = subsystem.syncSnapshotForTesting(controller.snapshot())
+        XCTAssertEqual(postUnloadStats.kitModuleCount, 1)
+        XCTAssertNotNil(subsystem.kitModules["europe/townhouse_01"])
+
+        // 2. Direct EndureWorldRenderSubsystem path (zero intermediate buffer copy into MTLBuffer).
+        XCTAssertFalse(subsystem.hasKitPackImmKit(packName: "direct_pack"))
+        let directCount = try subsystem.loadKitPackImmKit(packName: "direct_pack", data: packData)
+        XCTAssertEqual(directCount, 2)
+        XCTAssertTrue(subsystem.hasKitPackImmKit(packName: "direct_pack"))
+        XCTAssertTrue(subsystem.registerKitModuleFromImmKit(
+            packName: "direct_pack", moduleId: "roof_02", moduleKey: "direct/roof_02", paletteId: "europe"
+        ))
+        let directMod = try XCTUnwrap(subsystem.kitModules["direct/roof_02"])
+        XCTAssertEqual(directMod.stdIndexCount, 3)
+        XCTAssertEqual(directMod.nightIndexCount, 0)
+        let directVerts = Array(UnsafeBufferPointer(
+            start: directMod.buffer.contents().advanced(by: directMod.vertexOffset).assumingMemoryBound(to: EndureKitVertex.self),
+            count: verts.count
+        ))
+        XCTAssertEqual(directVerts, verts)
+
+        // Directly-registered module survives snapshot sync and unload.
+        subsystem.unloadKitPackImmKit(packName: "direct_pack")
+        XCTAssertFalse(subsystem.hasKitPackImmKit(packName: "direct_pack"))
+        let finalStats = subsystem.syncSnapshotForTesting(controller.snapshot())
+        XCTAssertEqual(finalStats.kitModuleCount, 2)
+        XCTAssertNotNil(subsystem.kitModules["direct/roof_02"])
+    }
 }
