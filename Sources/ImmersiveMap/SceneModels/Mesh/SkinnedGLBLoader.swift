@@ -16,6 +16,7 @@ enum SkinnedGLBLoadError: Error, Equatable {
     case invalidAccessor(Int)
     case invalidBufferView(Int)
     case missingBufferData(Int)
+    case meshoptDecodeFailed(String)
     case bufferAllocationFailed
 }
 
@@ -81,6 +82,7 @@ enum SkinnedGLBLoader {
         }
 
         let buffers = try resolveBuffers(document: document, binChunk: binChunk)
+        let bufferViewsData = try resolveBufferViews(document: document, buffers: buffers)
         let instances = collectMeshInstances(document: document)
         guard instances.isEmpty == false else {
             throw SkinnedGLBLoadError.emptyScene
@@ -92,10 +94,16 @@ enum SkinnedGLBLoader {
         var boundsMin = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
         var boundsMax = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
         var totalCostBytes = 0
+        var jointCount = document.skins?.first?.joints.count ?? 0
 
         for instance in instances {
             guard let meshes = document.meshes, meshes.indices.contains(instance.meshIndex) else {
                 continue
+            }
+            if let skinIndex = instance.skinIndex,
+               let skins = document.skins,
+               skins.indices.contains(skinIndex) {
+                jointCount = max(jointCount, skins[skinIndex].joints.count)
             }
             let gltfMesh = meshes[instance.meshIndex]
             for primitive in gltfMesh.primitives {
@@ -106,21 +114,21 @@ enum SkinnedGLBLoader {
 
                 let positions = try readVec3Float(accessorIndex: positionAccessorIndex,
                                                   document: document,
-                                                  buffers: buffers)
+                                                  bufferViews: bufferViewsData)
                 let vertexCount = positions.count
                 guard vertexCount > 0 else { continue }
 
                 let indexData = try readIndices(accessorIndex: primitive.indices,
                                                 vertexCount: vertexCount,
                                                 document: document,
-                                                buffers: buffers)
+                                                bufferViews: bufferViewsData)
                 guard indexData.count > 0 else { continue }
 
                 let normals: [SIMD3<Float>]
                 if let normalAccessorIndex = primitive.attributes["NORMAL"] {
                     normals = try readVec3Float(accessorIndex: normalAccessorIndex,
                                                 document: document,
-                                                buffers: buffers)
+                                                bufferViews: bufferViewsData)
                 } else {
                     normals = generateNormals(positions: positions, indices: indexData.asUInt32)
                 }
@@ -139,7 +147,7 @@ enum SkinnedGLBLoader {
                 if let uvAccessorIndex = primitive.attributes[uvAttrKey] ?? primitive.attributes["TEXCOORD_0"] {
                     rawUvs = try readVec2Float(accessorIndex: uvAccessorIndex,
                                                document: document,
-                                               buffers: buffers)
+                                               bufferViews: bufferViewsData)
                 } else {
                     rawUvs = Array(repeating: SIMD2<Float>(0, 0), count: vertexCount)
                 }
@@ -170,10 +178,10 @@ enum SkinnedGLBLoader {
                    let weightsIndex = primitive.attributes["WEIGHTS_0"] {
                     joints = try readJoints(accessorIndex: jointsIndex,
                                             document: document,
-                                            buffers: buffers)
+                                            bufferViews: bufferViewsData)
                     weights = try readWeights(accessorIndex: weightsIndex,
                                               document: document,
-                                              buffers: buffers)
+                                              bufferViews: bufferViewsData)
                 } else {
                     joints = Array(repeating: SIMD4<UInt16>(0, 0, 0, 0), count: vertexCount)
                     weights = Array(repeating: SIMD4<Float>(1, 0, 0, 0), count: vertexCount)
@@ -218,7 +226,7 @@ enum SkinnedGLBLoader {
 
                 let material = makeMaterial(materialIndex: primitive.material,
                                             document: document,
-                                            buffers: buffers,
+                                            bufferViews: bufferViewsData,
                                             textureLoader: textureLoader,
                                             textureCache: &textureCacheByImageIndex)
 
@@ -247,7 +255,8 @@ enum SkinnedGLBLoader {
                               localTransforms: [],
                               materials: [],
                               localBounds: SceneModelMesh.Bounds(minimum: boundsMin, maximum: boundsMax),
-                              costInBytes: totalCostBytes)
+                              costInBytes: totalCostBytes,
+                              jointCount: jointCount)
     }
 
     // MARK: - GLB Chunk Parsing
@@ -292,11 +301,11 @@ enum SkinnedGLBLoader {
         return (jsonData, binChunk)
     }
 
-    private static func resolveBuffers(document: GLTFDocument, binChunk: Data?) throws -> [Data] {
+    private static func resolveBuffers(document: GLTFDocument, binChunk: Data?) throws -> [Data?] {
         guard let gltfBuffers = document.buffers, gltfBuffers.isEmpty == false else {
             return binChunk.map { [$0] } ?? []
         }
-        var result: [Data] = []
+        var result: [Data?] = []
         result.reserveCapacity(gltfBuffers.count)
         for (index, buffer) in gltfBuffers.enumerated() {
             if let uri = buffer.uri {
@@ -305,10 +314,58 @@ enum SkinnedGLBLoader {
                 } else {
                     throw SkinnedGLBLoadError.missingBufferData(index)
                 }
+            } else if buffer.extensions?.extMeshoptCompression?.fallback == true {
+                // EXT_meshopt_compression fallback placeholder buffer (no URI, no BIN chunk).
+                result.append(nil)
             } else if index == 0, let binChunk {
                 result.append(binChunk)
             } else {
-                throw SkinnedGLBLoadError.missingBufferData(index)
+                // Unbacked fallback placeholder buffer (valid when referenced views use EXT_meshopt_compression).
+                result.append(nil)
+            }
+        }
+        return result
+    }
+
+    private static func resolveBufferViews(document: GLTFDocument, buffers: [Data?]) throws -> [Data?] {
+        guard let gltfViews = document.bufferViews, gltfViews.isEmpty == false else {
+            return []
+        }
+        var result: [Data?] = []
+        result.reserveCapacity(gltfViews.count)
+        for (bvIndex, view) in gltfViews.enumerated() {
+            if let ext = view.extensions?.extMeshoptCompression {
+                let srcBufferIndex = ext.buffer ?? 0
+                guard buffers.indices.contains(srcBufferIndex), let srcBuffer = buffers[srcBufferIndex] else {
+                    throw SkinnedGLBLoadError.missingBufferData(srcBufferIndex)
+                }
+                let start = ext.byteOffset ?? 0
+                let end = start + ext.byteLength
+                guard start >= 0, ext.byteLength >= 0, end <= srcBuffer.count else {
+                    throw SkinnedGLBLoadError.invalidBufferView(bvIndex)
+                }
+                let encodedSlice = srcBuffer.subdata(in: start ..< end)
+                do {
+                    let decoded = try MeshoptDecoder.decodeGLTFBuffer(
+                        count: ext.count,
+                        byteStride: ext.byteStride,
+                        encoded: encodedSlice,
+                        mode: ext.mode,
+                        filter: ext.filter
+                    )
+                    result.append(decoded)
+                } catch {
+                    throw SkinnedGLBLoadError.meshoptDecodeFailed("bufferView \(bvIndex): \(error)")
+                }
+            } else if buffers.indices.contains(view.buffer), let srcBuffer = buffers[view.buffer] {
+                let start = view.byteOffset ?? 0
+                let end = start + view.byteLength
+                guard start >= 0, view.byteLength >= 0, end <= srcBuffer.count else {
+                    throw SkinnedGLBLoadError.invalidBufferView(bvIndex)
+                }
+                result.append(srcBuffer.subdata(in: start ..< end))
+            } else {
+                result.append(nil)
             }
         }
         return result
@@ -331,16 +388,19 @@ enum SkinnedGLBLoader {
 
     private struct MeshInstance {
         let meshIndex: Int
-        let hasSkin: Bool
+        let skinIndex: Int?
         let worldTransform: matrix_float4x4
+
+        var hasSkin: Bool { skinIndex != nil }
     }
 
     private static func collectMeshInstances(document: GLTFDocument) -> [MeshInstance] {
         guard let nodes = document.nodes, nodes.isEmpty == false else {
             // Bare glTF with meshes and no node graph: emit all meshes at identity.
             let count = document.meshes?.count ?? 0
+            let defaultSkin = (document.skins?.isEmpty == false) ? 0 : nil
             return (0 ..< count).map {
-                MeshInstance(meshIndex: $0, hasSkin: false, worldTransform: matrix_identity_float4x4)
+                MeshInstance(meshIndex: $0, skinIndex: defaultSkin, worldTransform: matrix_identity_float4x4)
             }
         }
 
@@ -376,7 +436,7 @@ enum SkinnedGLBLoader {
             let worldTransform = parentTransform * nodeLocalMatrix(node)
             if let meshIndex = node.mesh {
                 instances.append(MeshInstance(meshIndex: meshIndex,
-                                              hasSkin: node.skin != nil,
+                                              skinIndex: node.skin,
                                               worldTransform: worldTransform))
             }
             if let children = node.children {
@@ -426,7 +486,7 @@ enum SkinnedGLBLoader {
 
     private static func resolveAccessor(_ index: Int,
                                         document: GLTFDocument,
-                                        buffers: [Data]) throws -> ResolvedAccessor? {
+                                        bufferViews: [Data?]) throws -> ResolvedAccessor? {
         guard let accessors = document.accessors, accessors.indices.contains(index) else {
             throw SkinnedGLBLoadError.invalidAccessor(index)
         }
@@ -434,17 +494,16 @@ enum SkinnedGLBLoader {
         guard let bufferViewIndex = accessor.bufferView else {
             return nil
         }
-        guard let bufferViews = document.bufferViews, bufferViews.indices.contains(bufferViewIndex) else {
+        guard let gltfBufferViews = document.bufferViews,
+              gltfBufferViews.indices.contains(bufferViewIndex),
+              bufferViews.indices.contains(bufferViewIndex) else {
             throw SkinnedGLBLoadError.invalidBufferView(bufferViewIndex)
         }
-        let view = bufferViews[bufferViewIndex]
-        guard buffers.indices.contains(view.buffer) else {
+        let view = gltfBufferViews[bufferViewIndex]
+        guard let data = bufferViews[bufferViewIndex] else {
             throw SkinnedGLBLoadError.missingBufferData(view.buffer)
         }
-        let data = buffers[view.buffer]
-        let viewOffset = view.byteOffset ?? 0
-        let accessorOffset = accessor.byteOffset ?? 0
-        let baseOffset = viewOffset + accessorOffset
+        let baseOffset = accessor.byteOffset ?? 0
         let elementBytes = componentByteSize(accessor.componentType) * componentCount(accessor.type)
         guard elementBytes > 0 else {
             throw SkinnedGLBLoadError.invalidAccessor(index)
@@ -459,25 +518,55 @@ enum SkinnedGLBLoader {
         return ResolvedAccessor(accessor: accessor, data: data, baseOffset: baseOffset, stride: stride)
     }
 
+    @inline(__always)
+    private static func readComponentAsFloat(_ raw: UnsafeRawBufferPointer,
+                                             offset: Int,
+                                             componentType: Int,
+                                             normalized: Bool) -> Float {
+        switch componentType {
+        case 5126: // FLOAT
+            return raw.loadUnaligned(fromByteOffset: offset, as: Float.self)
+        case 5120: // BYTE
+            let v = Float(raw.loadUnaligned(fromByteOffset: offset, as: Int8.self))
+            return normalized ? max(v / 127.0, -1.0) : v
+        case 5121: // UNSIGNED_BYTE
+            let v = Float(raw.loadUnaligned(fromByteOffset: offset, as: UInt8.self))
+            return normalized ? v / 255.0 : v
+        case 5122: // SHORT
+            let v = Float(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: Int16.self)))
+            return normalized ? max(v / 32767.0, -1.0) : v
+        case 5123: // UNSIGNED_SHORT
+            let v = Float(UInt16(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt16.self)))
+            return normalized ? v / 65535.0 : v
+        case 5125: // UNSIGNED_INT
+            return Float(UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self)))
+        default:
+            return 0
+        }
+    }
+
     private static func readVec3Float(accessorIndex: Int,
                                       document: GLTFDocument,
-                                      buffers: [Data]) throws -> [SIMD3<Float>] {
-        guard let resolved = try resolveAccessor(accessorIndex, document: document, buffers: buffers) else {
+                                      bufferViews: [Data?]) throws -> [SIMD3<Float>] {
+        guard let resolved = try resolveAccessor(accessorIndex, document: document, bufferViews: bufferViews) else {
             let count = document.accessors?[accessorIndex].count ?? 0
             return Array(repeating: .zero, count: count)
         }
-        guard resolved.accessor.type == "VEC3", resolved.accessor.componentType == 5126 else {
+        let compSize = componentByteSize(resolved.accessor.componentType)
+        guard resolved.accessor.type == "VEC3", compSize > 0 else {
             throw SkinnedGLBLoadError.invalidAccessor(accessorIndex)
         }
+        let normalized = resolved.accessor.normalized ?? false
+        let componentType = resolved.accessor.componentType
         let count = resolved.accessor.count
         var output: [SIMD3<Float>] = []
         output.reserveCapacity(count)
         resolved.data.withUnsafeBytes { raw in
             for i in 0 ..< count {
                 let offset = resolved.baseOffset + i * resolved.stride
-                let x = raw.loadUnaligned(fromByteOffset: offset, as: Float.self)
-                let y = raw.loadUnaligned(fromByteOffset: offset + 4, as: Float.self)
-                let z = raw.loadUnaligned(fromByteOffset: offset + 8, as: Float.self)
+                let x = readComponentAsFloat(raw, offset: offset, componentType: componentType, normalized: normalized)
+                let y = readComponentAsFloat(raw, offset: offset + compSize, componentType: componentType, normalized: normalized)
+                let z = readComponentAsFloat(raw, offset: offset + 2 * compSize, componentType: componentType, normalized: normalized)
                 output.append(SIMD3<Float>(x, y, z))
             }
         }
@@ -486,54 +575,35 @@ enum SkinnedGLBLoader {
 
     private static func readVec2Float(accessorIndex: Int,
                                       document: GLTFDocument,
-                                      buffers: [Data]) throws -> [SIMD2<Float>] {
-        guard let resolved = try resolveAccessor(accessorIndex, document: document, buffers: buffers) else {
+                                      bufferViews: [Data?]) throws -> [SIMD2<Float>] {
+        guard let resolved = try resolveAccessor(accessorIndex, document: document, bufferViews: bufferViews) else {
             let count = document.accessors?[accessorIndex].count ?? 0
             return Array(repeating: .zero, count: count)
         }
-        guard resolved.accessor.type == "VEC2" else {
+        let compSize = componentByteSize(resolved.accessor.componentType)
+        guard resolved.accessor.type == "VEC2", compSize > 0 else {
             throw SkinnedGLBLoadError.invalidAccessor(accessorIndex)
         }
+        let normalized = resolved.accessor.normalized ?? false
+        let componentType = resolved.accessor.componentType
         let count = resolved.accessor.count
         var output: [SIMD2<Float>] = []
         output.reserveCapacity(count)
         resolved.data.withUnsafeBytes { raw in
-            switch resolved.accessor.componentType {
-            case 5126: // FLOAT
-                for i in 0 ..< count {
-                    let offset = resolved.baseOffset + i * resolved.stride
-                    let u = raw.loadUnaligned(fromByteOffset: offset, as: Float.self)
-                    let v = raw.loadUnaligned(fromByteOffset: offset + 4, as: Float.self)
-                    output.append(SIMD2<Float>(u, v))
-                }
-            case 5121: // UNSIGNED_BYTE (normalized)
-                for i in 0 ..< count {
-                    let offset = resolved.baseOffset + i * resolved.stride
-                    let u = Float(raw.loadUnaligned(fromByteOffset: offset, as: UInt8.self)) / 255.0
-                    let v = Float(raw.loadUnaligned(fromByteOffset: offset + 1, as: UInt8.self)) / 255.0
-                    output.append(SIMD2<Float>(u, v))
-                }
-            case 5123: // UNSIGNED_SHORT (normalized)
-                for i in 0 ..< count {
-                    let offset = resolved.baseOffset + i * resolved.stride
-                    let u = Float(raw.loadUnaligned(fromByteOffset: offset, as: UInt16.self)) / 65535.0
-                    let v = Float(raw.loadUnaligned(fromByteOffset: offset + 2, as: UInt16.self)) / 65535.0
-                    output.append(SIMD2<Float>(u, v))
-                }
-            default:
-                break
+            for i in 0 ..< count {
+                let offset = resolved.baseOffset + i * resolved.stride
+                let u = readComponentAsFloat(raw, offset: offset, componentType: componentType, normalized: normalized)
+                let v = readComponentAsFloat(raw, offset: offset + compSize, componentType: componentType, normalized: normalized)
+                output.append(SIMD2<Float>(u, v))
             }
-        }
-        guard output.count == count else {
-            throw SkinnedGLBLoadError.invalidAccessor(accessorIndex)
         }
         return output
     }
 
     private static func readJoints(accessorIndex: Int,
                                    document: GLTFDocument,
-                                   buffers: [Data]) throws -> [SIMD4<UInt16>] {
-        guard let resolved = try resolveAccessor(accessorIndex, document: document, buffers: buffers) else {
+                                   bufferViews: [Data?]) throws -> [SIMD4<UInt16>] {
+        guard let resolved = try resolveAccessor(accessorIndex, document: document, bufferViews: bufferViews) else {
             let count = document.accessors?[accessorIndex].count ?? 0
             return Array(repeating: SIMD4<UInt16>(0, 0, 0, 0), count: count)
         }
@@ -557,10 +627,10 @@ enum SkinnedGLBLoader {
             case 5123: // UNSIGNED_SHORT
                 for i in 0 ..< count {
                     let offset = resolved.baseOffset + i * resolved.stride
-                    let j0 = raw.loadUnaligned(fromByteOffset: offset, as: UInt16.self)
-                    let j1 = raw.loadUnaligned(fromByteOffset: offset + 2, as: UInt16.self)
-                    let j2 = raw.loadUnaligned(fromByteOffset: offset + 4, as: UInt16.self)
-                    let j3 = raw.loadUnaligned(fromByteOffset: offset + 6, as: UInt16.self)
+                    let j0 = UInt16(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt16.self))
+                    let j1 = UInt16(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 2, as: UInt16.self))
+                    let j2 = UInt16(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 4, as: UInt16.self))
+                    let j3 = UInt16(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 6, as: UInt16.self))
                     output.append(SIMD4<UInt16>(j0, j1, j2, j3))
                 }
             default:
@@ -575,8 +645,8 @@ enum SkinnedGLBLoader {
 
     private static func readWeights(accessorIndex: Int,
                                     document: GLTFDocument,
-                                    buffers: [Data]) throws -> [SIMD4<Float>] {
-        guard let resolved = try resolveAccessor(accessorIndex, document: document, buffers: buffers) else {
+                                    bufferViews: [Data?]) throws -> [SIMD4<Float>] {
+        guard let resolved = try resolveAccessor(accessorIndex, document: document, bufferViews: bufferViews) else {
             let count = document.accessors?[accessorIndex].count ?? 0
             return Array(repeating: SIMD4<Float>(1, 0, 0, 0), count: count)
         }
@@ -689,14 +759,14 @@ enum SkinnedGLBLoader {
     private static func readIndices(accessorIndex: Int?,
                                     vertexCount: Int,
                                     document: GLTFDocument,
-                                    buffers: [Data]) throws -> IndexStorage {
+                                    bufferViews: [Data?]) throws -> IndexStorage {
         guard let accessorIndex else {
             if vertexCount <= Int(UInt16.max) {
                 return .uint16((0 ..< vertexCount).map(UInt16.init))
             }
             return .uint32((0 ..< vertexCount).map(UInt32.init))
         }
-        guard let resolved = try resolveAccessor(accessorIndex, document: document, buffers: buffers) else {
+        guard let resolved = try resolveAccessor(accessorIndex, document: document, bufferViews: bufferViews) else {
             throw SkinnedGLBLoadError.invalidAccessor(accessorIndex)
         }
         guard resolved.accessor.type == "SCALAR" else {
@@ -764,7 +834,7 @@ enum SkinnedGLBLoader {
 
     private static func makeMaterial(materialIndex: Int?,
                                      document: GLTFDocument,
-                                     buffers: [Data],
+                                     bufferViews: [Data?],
                                      textureLoader: MTKTextureLoader,
                                      textureCache: inout [Int: MTLTexture]) -> SceneModelMesh.SubmeshMaterial {
         let white = SIMD4<Float>(1, 1, 1, 1)
@@ -792,7 +862,7 @@ enum SkinnedGLBLoader {
                 baseColorTexture = cached
             } else if let loaded = loadEmbeddedTexture(imageIndex: imageIndex,
                                                        document: document,
-                                                       buffers: buffers,
+                                                       bufferViews: bufferViews,
                                                        textureLoader: textureLoader) {
                 textureCache[imageIndex] = loaded
                 baseColorTexture = loaded
@@ -806,7 +876,7 @@ enum SkinnedGLBLoader {
 
     private static func loadEmbeddedTexture(imageIndex: Int,
                                             document: GLTFDocument,
-                                            buffers: [Data],
+                                            bufferViews: [Data?],
                                             textureLoader: MTKTextureLoader) -> MTLTexture? {
         guard let images = document.images, images.indices.contains(imageIndex) else {
             return nil
@@ -814,15 +884,9 @@ enum SkinnedGLBLoader {
         let image = images[imageIndex]
         let imageData: Data
         if let viewIndex = image.bufferView,
-           let views = document.bufferViews,
-           views.indices.contains(viewIndex) {
-            let view = views[viewIndex]
-            guard buffers.indices.contains(view.buffer) else { return nil }
-            let buffer = buffers[view.buffer]
-            let start = view.byteOffset ?? 0
-            let end = start + view.byteLength
-            guard start >= 0, end <= buffer.count else { return nil }
-            imageData = buffer.subdata(in: start ..< end)
+           bufferViews.indices.contains(viewIndex),
+           let viewData = bufferViews[viewIndex] {
+            imageData = viewData
         } else if let uri = image.uri, let decoded = decodeDataURI(uri) {
             imageData = decoded
         } else {
@@ -880,12 +944,17 @@ enum SkinnedGLBLoader {
         let scenes: [GLTFScene]?
         let nodes: [GLTFNode]?
         let meshes: [GLTFMesh]?
+        let skins: [GLTFSkin]?
         let accessors: [GLTFAccessor]?
         let bufferViews: [GLTFBufferView]?
         let buffers: [GLTFBuffer]?
         let materials: [GLTFMaterial]?
         let textures: [GLTFTexture]?
         let images: [GLTFImage]?
+    }
+
+    private struct GLTFSkin: Decodable {
+        let joints: [Int]
     }
 
     private struct GLTFScene: Decodable {
@@ -917,6 +986,7 @@ enum SkinnedGLBLoader {
         let bufferView: Int?
         let byteOffset: Int?
         let componentType: Int
+        let normalized: Bool?
         let count: Int
         let type: String
     }
@@ -926,11 +996,43 @@ enum SkinnedGLBLoader {
         let byteOffset: Int?
         let byteLength: Int
         let byteStride: Int?
+        let extensions: GLTFBufferViewExtensions?
+    }
+
+    private struct GLTFBufferViewExtensions: Decodable {
+        let extMeshoptCompression: GLTFMeshoptCompression?
+
+        private enum CodingKeys: String, CodingKey {
+            case extMeshoptCompression = "EXT_meshopt_compression"
+        }
+    }
+
+    private struct GLTFMeshoptCompression: Decodable {
+        let buffer: Int?
+        let byteOffset: Int?
+        let byteLength: Int
+        let byteStride: Int
+        let count: Int
+        let mode: String
+        let filter: String?
     }
 
     private struct GLTFBuffer: Decodable {
         let byteLength: Int
         let uri: String?
+        let extensions: GLTFBufferExtensions?
+    }
+
+    private struct GLTFBufferExtensions: Decodable {
+        let extMeshoptCompression: GLTFBufferMeshoptFallback?
+
+        private enum CodingKeys: String, CodingKey {
+            case extMeshoptCompression = "EXT_meshopt_compression"
+        }
+    }
+
+    private struct GLTFBufferMeshoptFallback: Decodable {
+        let fallback: Bool?
     }
 
     private struct GLTFMaterial: Decodable {

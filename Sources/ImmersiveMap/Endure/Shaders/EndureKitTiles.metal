@@ -16,6 +16,9 @@ using namespace metal;
 /// exact same per-tile instance buffer with zero instance duplication.
 constant bool kForceNightLit [[function_constant(0)]];
 
+/// Maximum distance from the camera eye (in metres) for drawing kit instances.
+constant float kKitMaxDrawDistanceMetres = 600.0;
+
 struct EndureKitTileVertexIn {
     float3 pos    [[attribute(0)]]; // local Z-up metres
     float3 normal [[attribute(1)]]; // local Z-up unit normal
@@ -60,10 +63,16 @@ vertex float4 endureKitTileShadowVertex(EndureKitTileVertexIn in [[stage_in]],
                                         uint instanceId [[instance_id]],
                                         constant ShadowCasterMatrices& casters [[buffer(1)]],
                                         constant EndureKitTileUniform& tile [[buffer(2)]],
-                                        device const EndureKitTileInstance* instances [[buffer(3)]]) {
+                                        device const EndureKitTileInstance* instances [[buffer(3)]],
+                                        constant Camera& camera [[buffer(4)]]) {
     EndureKitTileInstance inst = instances[instanceId];
     float3 tilePos = endureKitAffinePosition(inst, in.pos);
     float4 worldPos = tile.model * float4(tilePos, 1.0);
+    float4 instOriginWorld = tile.model * float4(inst.row0.w, inst.row1.w, inst.row2.w, 1.0);
+    float safeUpm = max(tile.originAndScale.w, 1e-9);
+    if (length(instOriginWorld.xyz - camera.eye) / safeUpm > kKitMaxDrawDistanceMetres) {
+        return float4(0.0, 0.0, 2.0, 1.0);
+    }
     return casters.lightProjectionView * worldPos;
 }
 
@@ -87,9 +96,15 @@ vertex EndureKitTileVertexOut endureKitTileVertex(EndureKitTileVertexIn in [[sta
     float3 worldNormal = normLen > 1e-6 ? (scaledNormal / normLen) : float3(0.0, 0.0, 1.0);
 
     float safeUpm = max(tile.originAndScale.w, 1e-9);
+    float4 instOriginWorld = tile.model * float4(inst.row0.w, inst.row1.w, inst.row2.w, 1.0);
+    float instDistM = length(instOriginWorld.xyz - camera.eye) / safeUpm;
 
     EndureKitTileVertexOut out;
-    out.position = camera.matrix * worldPos;
+    if (instDistM > kKitMaxDrawDistanceMetres) {
+        out.position = float4(0.0, 0.0, 2.0, 1.0);
+    } else {
+        out.position = camera.matrix * worldPos;
+    }
     out.worldPos = worldPos.xyz;
     out.worldNormal = half3(worldNormal);
     out.uv = in.uv;

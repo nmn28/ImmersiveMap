@@ -489,6 +489,9 @@ public struct EndureGpuStats: Equatable, Sendable {
     public var kitModuleBytes: Int
     public var kitTileCount: Int
     public var kitInstanceCount: Int
+    /// Pack-building kit instances actually scheduled to draw in the last frame
+    /// (after zoom thinning and 600 m tile AABB distance culling).
+    public var kitDrawnInstancesLastFrame: Int
     public var kitTileInstanceBytes: Int
     public var totalGpuBytes: Int
 
@@ -499,6 +502,7 @@ public struct EndureGpuStats: Equatable, Sendable {
                 kitModuleBytes: Int = 0,
                 kitTileCount: Int = 0,
                 kitInstanceCount: Int = 0,
+                kitDrawnInstancesLastFrame: Int = 0,
                 kitTileInstanceBytes: Int = 0) {
         self.buildingAndWaterGpuBytes = buildingAndWaterGpuBytes
         self.kitPaletteCount = kitPaletteCount
@@ -507,6 +511,7 @@ public struct EndureGpuStats: Equatable, Sendable {
         self.kitModuleBytes = kitModuleBytes
         self.kitTileCount = kitTileCount
         self.kitInstanceCount = kitInstanceCount
+        self.kitDrawnInstancesLastFrame = kitDrawnInstancesLastFrame
         self.kitTileInstanceBytes = kitTileInstanceBytes
         self.totalGpuBytes = buildingAndWaterGpuBytes + kitPaletteBytes + kitModuleBytes + kitTileInstanceBytes
     }

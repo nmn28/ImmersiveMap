@@ -935,4 +935,210 @@ final class EndureWorldTests: XCTestCase {
         XCTAssertEqual(afterEvictStats.buildingAndWaterGpuBytes, baselineBuildingWaterBytes,
                        "Kit LRU eviction must never touch procedural buildings or water tiles")
     }
+
+    @MainActor
+    func testKitTilesThinByZoomAndCullBeyond600m() throws {
+        // 1. Unit check on linear density ramp [14.5..16.5] -> [0.25..1.0].
+        XCTAssertEqual(EndureWorldRenderSubsystem.kitDensityShare(zoom: 14.0), 0.0)
+        XCTAssertEqual(EndureWorldRenderSubsystem.kitDensityShare(zoom: 14.49), 0.0)
+        XCTAssertEqual(EndureWorldRenderSubsystem.kitDensityShare(zoom: 14.5), 0.25, accuracy: 1e-6)
+        XCTAssertEqual(EndureWorldRenderSubsystem.kitDensityShare(zoom: 15.0), 0.4375, accuracy: 1e-6)
+        XCTAssertEqual(EndureWorldRenderSubsystem.kitDensityShare(zoom: 15.5), 0.625, accuracy: 1e-6)
+        XCTAssertEqual(EndureWorldRenderSubsystem.kitDensityShare(zoom: 16.0), 0.8125, accuracy: 1e-6)
+        XCTAssertEqual(EndureWorldRenderSubsystem.kitDensityShare(zoom: 16.5), 1.0, accuracy: 1e-6)
+        XCTAssertEqual(EndureWorldRenderSubsystem.kitDensityShare(zoom: 17.0), 1.0, accuracy: 1e-6)
+
+        XCTAssertEqual(EndureWorldRenderSubsystem.kitThinnedCount(instanceCount: 16, share: 0.0), 0)
+        XCTAssertEqual(EndureWorldRenderSubsystem.kitThinnedCount(instanceCount: 16, share: 0.25), 4)
+        XCTAssertEqual(EndureWorldRenderSubsystem.kitThinnedCount(instanceCount: 16, share: 0.4375), 7)
+        XCTAssertEqual(EndureWorldRenderSubsystem.kitThinnedCount(instanceCount: 16, share: 0.8125), 13)
+        XCTAssertEqual(EndureWorldRenderSubsystem.kitThinnedCount(instanceCount: 16, share: 1.0), 16)
+        XCTAssertEqual(EndureWorldRenderSubsystem.kitThinnedCount(instanceCount: 1, share: 0.25), 1,
+                       "At least 1 instance must be kept per non-empty range when share > 0")
+
+        // 2. Subsystem zoom-thinning + 600 m padded-AABB culling test (near tile vs 2.2 km far tile).
+        let device = try MetalTestEnvironment.requireDevice(needsReadback: true)
+        let bundle = try ImmersiveMapResourceBundle.bundle()
+        let library = try RendererSetup.makeLibrary(metalDevice: device, bundle: bundle)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let build = SharedGPUResourceBuild(device: device,
+                                           library: library,
+                                           resourceBundle: bundle,
+                                           pixelFormat: .bgra8Unorm,
+                                           sampleCount: 1)
+        let resources = EndureSharedResources.make(build)
+        let shadowFallback = FallbackDepthTexture.make(device: device,
+                                                       pixelFormat: ShadowCascadeAtlas.depthPixelFormat,
+                                                       arrayLength: ShadowCascadeAtlas.sliceCount,
+                                                       label: "TestCullShadowFallback")
+        let depthDisabled = try XCTUnwrap(device.makeDepthStencilState(descriptor: MTLDepthStencilDescriptor()))
+
+        final class DirectControllerSource: EndureRenderSource, @unchecked Sendable {
+            let controller: ImmersiveMapEndureController
+            init(_ controller: ImmersiveMapEndureController) { self.controller = controller }
+            func currentEndureSnapshot() -> EndureWorldSnapshot? { controller.snapshot() }
+            func reportGpuMemoryBytes(_ bytes: Int) { controller.updateGpuMemoryBytes(bytes) }
+            func reportGpuStats(_ stats: EndureGpuStats) { controller.updateGpuStats(stats) }
+            func reportEvictedKitModuleKeys(_ evicted: [(key: String, revision: UInt64)]) { controller.evictKitModules(evicted) }
+            func reportModelArchiveReplacedOsmIds(_ ids: Set<UInt64>) {}
+            func recordPickFrameState(_ state: EndurePickFrameState) {}
+            func requestOverlayFrame() {}
+        }
+
+        let controller = ImmersiveMapEndureController()
+        let source = DirectControllerSource(controller)
+        let subsystem = EndureWorldRenderSubsystem(
+            device: device,
+            source: source,
+            resources: resources,
+            depthDisabledState: depthDisabled,
+            shadowMapTextureProvider: { nil },
+            shadowFallbackTexture: shadowFallback
+        )
+
+        let verts: [EndureKitVertex] = [
+            EndureKitVertex(pos: SIMD3<Float>(-2, -2, 0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.5, 0.5)),
+            EndureKitVertex(pos: SIMD3<Float>( 2, -2, 0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.5, 0.5)),
+            EndureKitVertex(pos: SIMD3<Float>( 2,  2, 0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.5, 0.5)),
+            EndureKitVertex(pos: SIMD3<Float>(-2,  2, 0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.5, 0.5))
+        ]
+        let indices: [UInt32] = [0, 1, 2, 0, 2, 3]
+        controller.registerKitModule(key: "mod-a", paletteId: "default", vertices: verts, stdIndices: indices, nightIndices: [])
+
+        var instances: [EndureKitTileInstance] = []
+        for i in 0 ..< 16 {
+            let x = Float(i % 4) * 8.0 - 12.0
+            let y = Float(i / 4) * 8.0 - 12.0
+            instances.append(EndureKitTileInstance(
+                row0: SIMD4<Float>(1, 0, 0, x),
+                row1: SIMD4<Float>(0, 1, 0, y),
+                row2: SIMD4<Float>(0, 0, 1, 0),
+                flags: 0,
+                seed: Float(i + 1) * 0.01
+            ))
+        }
+        let ranges = [EndureKitTileRange(moduleKey: "mod-a", firstInstance: 0, instanceCount: 16)]
+
+        let nearLat = 37.4005
+        let nearLng = -122.1102
+        controller.upsertKitTileInstances(tileKey: "near", tileLat: nearLat, tileLng: nearLng, instances: instances, ranges: ranges)
+        // Far tile ~2.2 km north (well beyond 600 m cull distance).
+        controller.upsertKitTileInstances(tileKey: "far", tileLat: nearLat + 0.02, tileLng: nearLng, instances: instances, ranges: ranges)
+        _ = subsystem.syncSnapshotForTesting(controller.snapshot())
+
+        let nearTile = try XCTUnwrap(subsystem.kitTiles["near"])
+        XCTAssertEqual(nearTile.aabbMinM.x, -12.0 - EndureWorldRenderSubsystem.kitTileAABBPadMetres, accuracy: 1e-4)
+        XCTAssertEqual(nearTile.aabbMaxM.x,  12.0 + EndureWorldRenderSubsystem.kitTileAABBPadMetres, accuracy: 1e-4)
+
+        let renderMapSize: Double = 65536.0
+        let merc = ImmersiveMapProjection.worldMercator(latitude: nearLat * .pi / 180.0, longitude: nearLng * .pi / 180.0)
+        let flatPan = SIMD2<Double>(1.0 - 2.0 * merc.x, 1.0 - 2.0 * merc.y)
+        let upm = Float(ImmersiveMapProjection.worldUnitsPerMeter(latitudeRadians: nearLat * .pi / 180.0, renderMapSize: renderMapSize))
+        // Place camera eye 150 m above the near tile origin (well within 600 m of near, >2 km from far).
+        let eyePos = SIMD3<Float>(0, 0, 150.0 * upm)
+
+        // z14 (< 14.5): 0 drawn instances.
+        subsystem.prepareKitTileDraws(planningZoom: 14.0, cameraEye: eyePos, flatRenderPan: flatPan, renderMapSize: renderMapSize)
+        XCTAssertEqual(subsystem.kitDrawnInstancesLastFrame, 0)
+        XCTAssertEqual(subsystem.computeGpuStats().kitDrawnInstancesLastFrame, 0)
+
+        // z16: near tile thinned to ceil(16 * 0.8125) = 13; far tile culled (> 600 m).
+        subsystem.prepareKitTileDraws(planningZoom: 16.0, cameraEye: eyePos, flatRenderPan: flatPan, renderMapSize: renderMapSize)
+        let drawnZ16 = subsystem.kitDrawnInstancesLastFrame
+        XCTAssertEqual(drawnZ16, 13, "z16 must draw ceil(16 * 0.8125) = 13 from near tile and 0 from 2.2 km far tile")
+
+        // z17 (>= 16.5): near tile draws 100% (16); far tile culled (> 600 m).
+        subsystem.prepareKitTileDraws(planningZoom: 17.0, cameraEye: eyePos, flatRenderPan: flatPan, renderMapSize: renderMapSize)
+        let drawnZ17 = subsystem.kitDrawnInstancesLastFrame
+        XCTAssertEqual(drawnZ17, 16, "z17 must draw 100% (16) from near tile and 0 from 2.2 km far tile")
+        XCTAssertLessThan(drawnZ16, drawnZ17)
+
+        // 3. GPU vertex-shader 600 m collapse test (EndureKitTiles.metal):
+        // Camera at (0, 0, 10). Left instance at (-5, 0, 0) (~11 m away -> visible),
+        // right instance at (700, 0, 0) (700 m away -> collapsed to (0, 0, 2, 1) outside frustum).
+        let packed = try XCTUnwrap(EndureKitModuleBufferLayout.makeBuffer(
+            device: device, label: "TestCullModule", vertices: verts, stdIndices: indices, nightIndices: []
+        ))
+        let gpuInstances: [EndureKitTileInstance] = [
+            EndureKitTileInstance(row0: SIMD4<Float>(1, 0, 0, -5), row1: SIMD4<Float>(0, 1, 0, 0), row2: SIMD4<Float>(0, 0, 1, 0)),
+            EndureKitTileInstance(row0: SIMD4<Float>(1, 0, 0, 700), row1: SIMD4<Float>(0, 1, 0, 0), row2: SIMD4<Float>(0, 0, 1, 0))
+        ]
+        let instBuf = try XCTUnwrap(device.makeBuffer(
+            bytes: gpuInstances,
+            length: gpuInstances.count * MemoryLayout<EndureKitTileInstance>.stride,
+            options: .storageModeShared
+        ))
+        let width = 64
+        let height = 64
+        let colorDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+        colorDesc.usage = [.renderTarget, .shaderRead]
+        colorDesc.storageMode = .shared
+        let colorTex = try XCTUnwrap(device.makeTexture(descriptor: colorDesc))
+        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .mapDepthStencil, width: width, height: height, mipmapped: false)
+        depthDesc.usage = [.renderTarget]
+        depthDesc.storageMode = .private
+        let depthTex = try XCTUnwrap(device.makeTexture(descriptor: depthDesc))
+
+        // Map x in [-1000..1000] to clip [-1..1] so a non-culled instance at x=700 would land on the right half.
+        let wideOrtho = simd_float4x4(columns: (
+            SIMD4<Float>(0.001, 0, 0, 0),
+            SIMD4<Float>(0, 0.1, 0, 0),
+            SIMD4<Float>(0, 0, -0.05, 0),
+            SIMD4<Float>(0, 0, 0.5, 1)
+        ))
+        var camera = CameraUniform(matrix: wideOrtho, eye: SIMD3<Float>(0, 0, 10), padding: 0)
+        var tileUniform = EndureKitTileUniform(model: matrix_identity_float4x4, originAndScale: SIMD4<Float>(0, 0, 0, 1))
+        var env = EndureEnvironmentSettings.default.makeUniforms(frameTimeSeconds: 0)
+        var shadowUniform = ShadowUniform.disabled
+        var groundFogUniform = GroundFogUniform.disabled
+
+        // Draw ONLY the 700 m instance (instance index 1) and verify zero pixels are written.
+        let cmdBuf = try XCTUnwrap(queue.makeCommandBuffer())
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = colorTex
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        pass.depthAttachment.texture = depthTex
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.storeAction = .dontCare
+        pass.depthAttachment.clearDepth = 1.0
+        pass.stencilAttachment.texture = depthTex
+        pass.stencilAttachment.loadAction = .clear
+        pass.stencilAttachment.storeAction = .dontCare
+        pass.stencilAttachment.clearStencil = 0
+
+        let enc = try XCTUnwrap(cmdBuf.makeRenderCommandEncoder(descriptor: pass))
+        enc.setCullMode(.none)
+        enc.setDepthStencilState(resources.surfaceMaskState)
+        enc.setStencilReferenceValue(TileSourceStencilPriority.surfaceMaskBit)
+        enc.setRenderPipelineState(resources.kitTilePipeline)
+        enc.setVertexBuffer(packed.buffer, offset: packed.layout.vertexOffset, index: 0)
+        enc.setVertexBytes(&camera, length: MemoryLayout<CameraUniform>.stride, index: 1)
+        enc.setVertexBytes(&tileUniform, length: MemoryLayout<EndureKitTileUniform>.stride, index: 2)
+        enc.setVertexBuffer(instBuf, offset: MemoryLayout<EndureKitTileInstance>.stride, index: 3)
+        enc.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
+        enc.setFragmentBytes(&shadowUniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
+        enc.setFragmentBytes(&groundFogUniform, length: MemoryLayout<GroundFogUniform>.stride, index: 12)
+        enc.setFragmentTexture(resources.fallbackKitPaletteTexture, index: 0)
+        enc.setFragmentTexture(shadowFallback, index: 1)
+        enc.drawIndexedPrimitives(type: .triangle,
+                                  indexCount: packed.layout.stdIndexCount,
+                                  indexType: .uint32,
+                                  indexBuffer: packed.buffer,
+                                  indexBufferOffset: packed.layout.stdIndexOffset,
+                                  instanceCount: 1)
+        enc.endEncoding()
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+        XCTAssertNil(cmdBuf.error)
+
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        colorTex.getBytes(&pixels, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+        var farSum = 0
+        for p in stride(from: 0, to: pixels.count, by: 4) {
+            farSum += Int(pixels[p]) + Int(pixels[p + 1]) + Int(pixels[p + 2])
+        }
+        XCTAssertEqual(farSum, 0, "Instance at 700 m (> 600 m) must be collapsed outside frustum by endureKitTileVertex")
+    }
 }

@@ -70,6 +70,7 @@ struct SceneModelMesh {
     let materials: [[SubmeshMaterial]]
     let localBounds: Bounds
     let costInBytes: Int
+    let jointCount: Int
 
     var isSkinned: Bool {
         skinnedPrimitives.isEmpty == false
@@ -80,12 +81,14 @@ struct SceneModelMesh {
          localTransforms: [matrix_float4x4],
          materials: [[SubmeshMaterial]],
          localBounds: Bounds,
-         costInBytes: Int) {
+         costInBytes: Int,
+         jointCount: Int = 0) {
         self.meshes = meshes
         self.skinnedPrimitives = skinnedPrimitives
         self.localTransforms = localTransforms
         self.materials = materials
         self.localBounds = localBounds
         self.costInBytes = costInBytes
+        self.jointCount = jointCount
     }
 }

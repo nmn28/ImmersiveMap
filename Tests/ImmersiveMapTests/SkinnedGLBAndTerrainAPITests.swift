@@ -75,6 +75,105 @@ final class SkinnedGLBAndTerrainAPITests: XCTestCase {
         XCTAssertEqual(vertices[0].w1, 0.0, accuracy: 1e-4)
     }
 
+    func testMeshoptDecoderIndicesSequenceAndQuaternionFilter() throws {
+        // Encode an INDICES sequence `[0, 1, 2, 5, 4, 100]` using meshopt sequence v1 format.
+        let expected: [UInt32] = [0, 1, 2, 5, 4, 100]
+        var encoded: [UInt8] = [0xd1] // SEQUENCE_HEADER | v1
+        var last: [UInt32] = [0, 0]
+        var current = 0
+        for idx in expected {
+            let cd = Int32(bitPattern: idx &- last[current])
+            if abs(cd) >= 30 {
+                current ^= 1
+            }
+            let d = idx &- last[current]
+            let v = (d << 1) ^ UInt32(bitPattern: Int32(bitPattern: d) >> 31)
+            var x = (v << 1) | UInt32(current)
+            repeat {
+                let b = UInt8(x & 127) | (x > 127 ? 128 : 0)
+                encoded.append(b)
+                x >>= 7
+            } while x != 0
+            last[current] = idx
+        }
+        encoded.append(contentsOf: [0, 0, 0, 0])
+
+        let decodedU16 = try MeshoptDecoder.decodeGLTFBuffer(
+            count: expected.count,
+            byteStride: 2,
+            encoded: Data(encoded),
+            mode: "INDICES",
+            filter: nil
+        )
+        let gotU16: [UInt32] = decodedU16.withUnsafeBytes { raw in
+            (0 ..< expected.count).map { i in
+                UInt32(UInt16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 2, as: UInt16.self)))
+            }
+        }
+        XCTAssertEqual(gotU16, expected)
+
+        let decodedU32 = try MeshoptDecoder.decodeGLTFBuffer(
+            count: expected.count,
+            byteStride: 4,
+            encoded: Data(encoded),
+            mode: "INDICES",
+            filter: nil
+        )
+        let gotU32: [UInt32] = decodedU32.withUnsafeBytes { raw in
+            (0 ..< expected.count).map { i in
+                UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: i * 4, as: UInt32.self))
+            }
+        }
+        XCTAssertEqual(gotU32, expected)
+
+        // Test QUATERNION filter directly on an encoded identity quaternion (0, 0, 0, 1) with qc=3, sf=32767.
+        var qBuf: [UInt8] = [0, 0, 0, 0, 0, 0, 0xff, 0x7f]
+        try MeshoptDecoder.decodeFilterQuat(buffer: &qBuf, count: 1, stride: 8)
+        let q0 = Int16(bitPattern: UInt16(qBuf[0]) | (UInt16(qBuf[1]) << 8))
+        let q1 = Int16(bitPattern: UInt16(qBuf[2]) | (UInt16(qBuf[3]) << 8))
+        let q2 = Int16(bitPattern: UInt16(qBuf[4]) | (UInt16(qBuf[5]) << 8))
+        let q3 = Int16(bitPattern: UInt16(qBuf[6]) | (UInt16(qBuf[7]) << 8))
+        XCTAssertEqual(q0, 0)
+        XCTAssertEqual(q1, 0)
+        XCTAssertEqual(q2, 0)
+        XCTAssertLessThanOrEqual(abs(Int(q3) - 32767), 1)
+    }
+
+    func testLoadsProductionMeshoptRiggedGLBMatchingUncompressed() throws {
+        let device = try makeDeviceOrSkip()
+        let scratchDir = URL(fileURLWithPath: "/Users/nicknelson/.gemini/antigravity-cli/brain/82f0e1cd-59eb-408c-affa-954668521c21/scratch")
+        let compURL = scratchDir.appendingPathComponent("prod_rigged.glb")
+        let rawURL = scratchDir.appendingPathComponent("prod_rigged_uncompressed.glb")
+        guard FileManager.default.fileExists(atPath: compURL.path),
+              FileManager.default.fileExists(atPath: rawURL.path) else {
+            throw XCTSkip("Production meshopt avatar scratch files not present on disk")
+        }
+
+        let comp = try SkinnedGLBLoader.load(url: compURL, device: device)
+        let raw = try SkinnedGLBLoader.load(url: rawURL, device: device)
+
+        XCTAssertEqual(comp.jointCount, 52, "prod_rigged.glb must report 52 joints")
+        XCTAssertEqual(comp.jointCount, raw.jointCount)
+        XCTAssertEqual(comp.skinnedPrimitives.count, raw.skinnedPrimitives.count)
+
+        let compVerts = comp.skinnedPrimitives.reduce(0) { $0 + $1.vertexCount }
+        let rawVerts = raw.skinnedPrimitives.reduce(0) { $0 + $1.vertexCount }
+        XCTAssertEqual(compVerts, 60056, "prod_rigged.glb must decode all 60056 vertices")
+        XCTAssertEqual(compVerts, rawVerts)
+
+        let compPrim = try XCTUnwrap(comp.skinnedPrimitives.first)
+        let rawPrim = try XCTUnwrap(raw.skinnedPrimitives.first)
+        XCTAssertEqual(compPrim.indexCount, rawPrim.indexCount)
+
+        let compPtr = compPrim.vertexBuffer.contents().bindMemory(to: SkinnedGLBLoader.Vertex.self, capacity: compPrim.vertexCount)
+        let rawPtr = rawPrim.vertexBuffer.contents().bindMemory(to: SkinnedGLBLoader.Vertex.self, capacity: rawPrim.vertexCount)
+        for i in 0 ..< 3 {
+            XCTAssertEqual(compPtr[i].px, rawPtr[i].px, accuracy: 1e-4, "vertex[\(i)].px mismatch")
+            XCTAssertEqual(compPtr[i].py, rawPtr[i].py, accuracy: 1e-4, "vertex[\(i)].py mismatch")
+            XCTAssertEqual(compPtr[i].pz, rawPtr[i].pz, accuracy: 1e-4, "vertex[\(i)].pz mismatch")
+        }
+    }
+
     func testSceneModelControllerJointMatricesTriggerRedrawAndCleanup() {
         final class Owner {}
         final class Counter { var count = 0 }

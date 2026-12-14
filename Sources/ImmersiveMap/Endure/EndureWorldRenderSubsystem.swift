@@ -79,6 +79,34 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         let revision: UInt64
     }
 
+    /// Coarsest camera zoom at which pack-building kit tiles draw (`trees.rs` pattern;
+    /// procedural buildings cover far zoom below this).
+    static let kitMinimumZoom: Double = 14.5
+    /// Camera zoom at which pack-building kit tiles reach 100% instance density.
+    static let kitFullDensityZoom: Double = 16.5
+    /// Maximum distance from the camera eye (in metres) for drawing pack-building kit tiles/instances.
+    static let kitMaxDrawDistanceMetres: Float = 600.0
+    /// Conservative half-extent padding (metres) added around instance origins when forming
+    /// a kit tile's local AABB for 600 m distance culling.
+    static let kitTileAABBPadMetres: Float = 40.0
+
+    /// Linearly ramps drawn kit instance share from `0.25` at `kitMinimumZoom` (14.5)
+    /// to `1.0` at `kitFullDensityZoom` (16.5), returning `0.0` below `kitMinimumZoom`.
+    static func kitDensityShare(zoom: Double) -> Float {
+        guard zoom >= kitMinimumZoom else { return 0.0 }
+        let span = max(kitFullDensityZoom - kitMinimumZoom, 1e-6)
+        let t = min(max((zoom - kitMinimumZoom) / span, 0.0), 1.0)
+        return Float(0.25 + 0.75 * t)
+    }
+
+    /// Prefix-slices one non-empty `EndureKitTileRange`:
+    /// `ceil(count * share).clamp(1, count)` when `share > 0`, or `0` below `kitMinimumZoom`.
+    static func kitThinnedCount(instanceCount: Int, share: Float) -> Int {
+        guard instanceCount > 0, share > 0.0 else { return 0 }
+        let raw = Int(ceil(Float(instanceCount) * share))
+        return min(max(raw, 1), instanceCount)
+    }
+
     struct KitTileInstances {
         let tileKey: String
         let tileLat: Double
@@ -86,8 +114,17 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         let instanceBuffer: MTLBuffer
         let instanceCount: Int
         let ranges: [EndureKitTileRange]
+        /// Tile-local Z-up AABB in metres around all instance origins (padded for building extents).
+        let aabbMinM: SIMD3<Float>
+        let aabbMaxM: SIMD3<Float>
         let byteSize: Int
         let revision: UInt64
+    }
+
+    private struct PreparedKitTileDraw {
+        let tile: KitTileInstances
+        let uniform: EndureKitTileUniform
+        let thinnedRanges: [(rangeIndex: Int, drawnCount: Int)]
     }
 
     private struct RouteGPU {
@@ -148,7 +185,8 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     private var currentEnvUniforms = EndureEnvironmentUniforms()
     private var preparedBuildingDraws: [(tile: BuildingTileGPU, transform: EndureTileTransformUniforms)] = []
     private var preparedInstancedDraws: [PreparedInstancedBatch] = []
-    private var preparedKitTileDraws: [(tile: KitTileInstances, uniform: EndureKitTileUniform)] = []
+    private var preparedKitTileDraws: [PreparedKitTileDraw] = []
+    private(set) var kitDrawnInstancesLastFrame: Int = 0
     private var preparedWaterDraws: [(water: WaterTileGPU, transform: EndureTileTransformUniforms)] = []
     private var preparedRouteDraws: [(route: RouteGPU, transform: EndureTileTransformUniforms)] = []
     private var preparedMvtRouteDraws: [(route: RouteGPU, transform: EndureTileTransformUniforms)] = []
@@ -181,6 +219,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         preparedBuildingDraws.removeAll(keepingCapacity: true)
         preparedInstancedDraws.removeAll(keepingCapacity: true)
         preparedKitTileDraws.removeAll(keepingCapacity: true)
+        kitDrawnInstancesLastFrame = 0
         preparedWaterDraws.removeAll(keepingCapacity: true)
         preparedRouteDraws.removeAll(keepingCapacity: true)
         preparedMvtRouteDraws.removeAll(keepingCapacity: true)
@@ -261,12 +300,9 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             rebuildVolumes(snapshot.overlayVolumes, revision: snapshot.overlayVolumesRevision, elevationSampler: elevSampler)
         }
 
-        // Report separate GPU memory breakdown (buildings/water vs kits) for telemetry & eviction.
-        let stats = computeGpuStats()
-        source.reportGpuStats(stats)
-
         // Endure 3D world geometry renders in flat presentation mode.
         guard frameContext.renderSurfaceMode == .flat, snapshot.hasRenderableContent else {
+            source.reportGpuStats(computeGpuStats())
             return
         }
 
@@ -356,18 +392,20 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         }
 
         // 2b. Prepare tree-pattern kit tiles (ZERO per-frame MTLBuffer allocations; only 80B uniform per tile).
-        for kitTile in kitTiles.values where kitTile.instanceCount > 0 && kitTile.ranges.isEmpty == false {
-            let uniform = EndurePickMath.makeKitTileUniform(
-                originLat: kitTile.tileLat,
-                originLng: kitTile.tileLng,
-                flatRenderPan: flatState.pan,
-                renderMapSize: flatState.renderMapSize,
-                reliefDatumMetres: reliefDatum,
-                reliefStrength: reliefStrength,
-                reliefUnitsPerMetre: reliefUnits
-            )
-            preparedKitTileDraws.append((kitTile, uniform))
-        }
+        // Mirrors `ImmersiveMapCore` / `trees.rs`: no draws below `kitMinimumZoom` (14.5),
+        // linear density ramp 0.25..1.0 over 14.5..16.5, and 600 m tile AABB cull against camera eye.
+        prepareKitTileDraws(
+            planningZoom: frameContext.planningZoom,
+            cameraEye: cameraUniform.eye,
+            flatRenderPan: flatState.pan,
+            renderMapSize: flatState.renderMapSize,
+            reliefDatumMetres: reliefDatum,
+            reliefStrength: reliefStrength,
+            reliefUnitsPerMetre: reliefUnits
+        )
+
+        // Report separate GPU memory breakdown (buildings/water vs kits + drawn instance count) for telemetry & eviction.
+        source.reportGpuStats(computeGpuStats())
 
         // Notify shadow pass gate when Endure buildings, kit tiles, or instanced props cast shadows.
         if preparedBuildingDraws.isEmpty == false || preparedInstancedDraws.isEmpty == false || preparedKitTileDraws.isEmpty == false {
@@ -614,7 +652,9 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                   let lightPV = frameContext.shadowFrameState?.lightProjectionView(for: slot) else {
                 return
             }
-            encodeShadowCasters(encoder: encoder, lightProjectionView: lightPV)
+            encodeShadowCasters(encoder: encoder,
+                                lightProjectionView: lightPV,
+                                cameraUniform: frameContext.cameraUniform)
 
         case .buildingExtrusion:
             encodeOpaqueStandingGeometry(encoder: encoder, frameContext: frameContext)
@@ -633,7 +673,8 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     // MARK: - Shadow Casters
 
     private func encodeShadowCasters(encoder: MTLRenderCommandEncoder,
-                                     lightProjectionView: matrix_float4x4) {
+                                     lightProjectionView: matrix_float4x4,
+                                     cameraUniform: CameraUniform) {
         guard preparedBuildingDraws.isEmpty == false
                 || preparedInstancedDraws.isEmpty == false
                 || preparedKitTileDraws.isEmpty == false else {
@@ -663,14 +704,18 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
 
         if preparedKitTileDraws.isEmpty == false {
             encoder.setRenderPipelineState(resources.kitTileShadowPipeline)
+            var camera = cameraUniform
+            encoder.setVertexBytes(&camera, length: MemoryLayout<CameraUniform>.stride, index: 4)
             let instanceStride = MemoryLayout<EndureKitTileInstance>.stride
             for item in preparedKitTileDraws {
                 var tileUniform = item.uniform
                 encoder.setVertexBytes(&tileUniform, length: MemoryLayout<EndureKitTileUniform>.stride, index: 2)
-                for range in item.tile.ranges {
-                    guard range.instanceCount > 0,
+                for (rangeIndex, drawnCount) in item.thinnedRanges {
+                    guard item.tile.ranges.indices.contains(rangeIndex) else { continue }
+                    let range = item.tile.ranges[rangeIndex]
+                    guard drawnCount > 0,
                           range.firstInstance >= 0,
-                          range.firstInstance + range.instanceCount <= item.tile.instanceCount,
+                          range.firstInstance + drawnCount <= item.tile.instanceCount,
                           let module = kitModules[range.moduleKey] else {
                         continue
                     }
@@ -684,7 +729,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                                                       indexType: .uint32,
                                                       indexBuffer: module.buffer,
                                                       indexBufferOffset: module.stdIndexOffset,
-                                                      instanceCount: range.instanceCount)
+                                                      instanceCount: drawnCount)
                     }
                     if module.nightIndexCount > 0 {
                         encoder.drawIndexedPrimitives(type: .triangle,
@@ -692,7 +737,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                                                       indexType: .uint32,
                                                       indexBuffer: module.buffer,
                                                       indexBufferOffset: module.nightIndexOffset,
-                                                      instanceCount: range.instanceCount)
+                                                      instanceCount: drawnCount)
                     }
                 }
             }
@@ -779,10 +824,12 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             for item in preparedKitTileDraws {
                 var tileUniform = item.uniform
                 encoder.setVertexBytes(&tileUniform, length: MemoryLayout<EndureKitTileUniform>.stride, index: 2)
-                for range in item.tile.ranges {
-                    guard range.instanceCount > 0,
+                for (rangeIndex, drawnCount) in item.thinnedRanges {
+                    guard item.tile.ranges.indices.contains(rangeIndex) else { continue }
+                    let range = item.tile.ranges[rangeIndex]
+                    guard drawnCount > 0,
                           range.firstInstance >= 0,
-                          range.firstInstance + range.instanceCount <= item.tile.instanceCount,
+                          range.firstInstance + drawnCount <= item.tile.instanceCount,
                           let module = kitModules[range.moduleKey] else {
                         continue
                     }
@@ -808,7 +855,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                                                       indexType: .uint32,
                                                       indexBuffer: module.buffer,
                                                       indexBufferOffset: module.stdIndexOffset,
-                                                      instanceCount: range.instanceCount)
+                                                      instanceCount: drawnCount)
                     }
 
                     if module.nightIndexCount > 0 {
@@ -821,7 +868,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                                                       indexType: .uint32,
                                                       indexBuffer: module.buffer,
                                                       indexBufferOffset: module.nightIndexOffset,
-                                                      instanceCount: range.instanceCount)
+                                                      instanceCount: drawnCount)
                     }
                 }
             }
@@ -1263,6 +1310,26 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 kitTiles.removeValue(forKey: key)
                 continue
             }
+            var aabbMin = SIMD3<Float>(repeating: .infinity)
+            var aabbMax = SIMD3<Float>(repeating: -.infinity)
+            for inst in payload.instances {
+                let tx = inst.row0.w
+                let ty = inst.row1.w
+                let tz = inst.row2.w
+                if tx.isFinite && ty.isFinite && tz.isFinite {
+                    let p = SIMD3<Float>(tx, ty, tz)
+                    aabbMin = simd_min(aabbMin, p)
+                    aabbMax = simd_max(aabbMax, p)
+                }
+            }
+            if !aabbMin.x.isFinite {
+                aabbMin = .zero
+                aabbMax = .zero
+            } else {
+                let pad = SIMD3<Float>(repeating: Self.kitTileAABBPadMetres)
+                aabbMin -= pad
+                aabbMax += pad
+            }
             kitTiles[key] = KitTileInstances(
                 tileKey: key,
                 tileLat: payload.tileLat,
@@ -1270,6 +1337,8 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 instanceBuffer: instBuf,
                 instanceCount: payload.instances.count,
                 ranges: payload.ranges,
+                aabbMinM: aabbMin,
+                aabbMaxM: aabbMax,
                 byteSize: instBuf.length,
                 revision: payload.revision
             )
@@ -1298,6 +1367,76 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             }
         }
         return evicted
+    }
+
+    /// Evaluates zoom-based thinning and 600 m padded-AABB culling for all loaded kit tiles.
+    func prepareKitTileDraws(planningZoom: Double,
+                             cameraEye: SIMD3<Float>,
+                             flatRenderPan: SIMD2<Double>,
+                             renderMapSize: Double,
+                             reliefDatumMetres: Float = 0,
+                             reliefStrength: Float = 0,
+                             reliefUnitsPerMetre: Float = 0) {
+        preparedKitTileDraws.removeAll(keepingCapacity: true)
+        kitDrawnInstancesLastFrame = 0
+        let kitShare = Self.kitDensityShare(zoom: planningZoom)
+        guard kitShare > 0.0 else { return }
+
+        for kitTile in kitTiles.values where kitTile.instanceCount > 0 && kitTile.ranges.isEmpty == false {
+            let uniform = EndurePickMath.makeKitTileUniform(
+                originLat: kitTile.tileLat,
+                originLng: kitTile.tileLng,
+                flatRenderPan: flatRenderPan,
+                renderMapSize: renderMapSize,
+                reliefDatumMetres: reliefDatumMetres,
+                reliefStrength: reliefStrength,
+                reliefUnitsPerMetre: reliefUnitsPerMetre
+            )
+            let origin = SIMD3<Double>(Double(uniform.originAndScale.x),
+                                       Double(uniform.originAndScale.y),
+                                       Double(uniform.originAndScale.z))
+            let tileU = Double(uniform.originAndScale.w)
+            let safeUpm = max(tileU, 1e-9)
+            let zScale = Double(uniform.model.columns.2.z)
+            let minW = SIMD3<Double>(
+                origin.x + Double(kitTile.aabbMinM.x) * tileU,
+                origin.y + Double(kitTile.aabbMinM.y) * tileU,
+                origin.z + Double(kitTile.aabbMinM.z) * zScale
+            )
+            let maxW = SIMD3<Double>(
+                origin.x + Double(kitTile.aabbMaxM.x) * tileU,
+                origin.y + Double(kitTile.aabbMaxM.y) * tileU,
+                origin.z + Double(kitTile.aabbMaxM.z) * zScale
+            )
+            let lo = simd_min(minW, maxW)
+            let hi = simd_max(minW, maxW)
+            let dx = (Double(cameraEye.x) - min(max(Double(cameraEye.x), lo.x), hi.x)) / safeUpm
+            let dy = (Double(cameraEye.y) - min(max(Double(cameraEye.y), lo.y), hi.y)) / safeUpm
+            let dz = (Double(cameraEye.z) - min(max(Double(cameraEye.z), lo.z), hi.z)) / safeUpm
+            let aabbDistM = Float((dx * dx + dy * dy + dz * dz).squareRoot())
+            if aabbDistM > Self.kitMaxDrawDistanceMetres {
+                continue
+            }
+
+            var thinnedRanges: [(rangeIndex: Int, drawnCount: Int)] = []
+            thinnedRanges.reserveCapacity(kitTile.ranges.count)
+            var tileDrawn = 0
+            for (rangeIdx, range) in kitTile.ranges.enumerated() {
+                let drawn = Self.kitThinnedCount(instanceCount: range.instanceCount, share: kitShare)
+                if drawn > 0 {
+                    thinnedRanges.append((rangeIndex: rangeIdx, drawnCount: drawn))
+                    tileDrawn += drawn
+                }
+            }
+            if thinnedRanges.isEmpty == false {
+                preparedKitTileDraws.append(PreparedKitTileDraw(
+                    tile: kitTile,
+                    uniform: uniform,
+                    thinnedRanges: thinnedRanges
+                ))
+                kitDrawnInstancesLastFrame += tileDrawn
+            }
+        }
     }
 
     /// Test-only helper exercising full snapshot sync, LRU eviction, and GPU stats reporting
@@ -1417,6 +1556,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             kitModuleBytes: kitModuleBytes,
             kitTileCount: kitTiles.count,
             kitInstanceCount: kitInstanceCount,
+            kitDrawnInstancesLastFrame: kitDrawnInstancesLastFrame,
             kitTileInstanceBytes: kitTileInstanceBytes
         )
     }
