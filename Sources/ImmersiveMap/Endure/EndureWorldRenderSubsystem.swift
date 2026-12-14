@@ -58,6 +58,38 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         let transform: EndureTileTransformUniforms
     }
 
+    struct SharedKitPalette {
+        let id: String
+        let texture: MTLTexture
+        let byteSize: Int
+        let revision: UInt64
+    }
+
+    struct KitModuleMesh {
+        let key: String
+        let paletteId: String
+        let buffer: MTLBuffer
+        let vertexOffset: Int
+        let stdIndexOffset: Int
+        let stdIndexCount: Int
+        let nightIndexOffset: Int
+        let nightIndexCount: Int
+        let byteSize: Int
+        var lastUsedFrame: UInt64
+        let revision: UInt64
+    }
+
+    struct KitTileInstances {
+        let tileKey: String
+        let tileLat: Double
+        let tileLng: Double
+        let instanceBuffer: MTLBuffer
+        let instanceCount: Int
+        let ranges: [EndureKitTileRange]
+        let byteSize: Int
+        let revision: UInt64
+    }
+
     private struct RouteGPU {
         let originLat: Double
         let originLng: Double
@@ -94,6 +126,15 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     private var buildingTilesGPU: [String: BuildingTileGPU] = [:]
     private var waterTilesGPU: [String: WaterTileGPU] = [:]
     private var instancedAssetsGPU: [String: InstancedAssetGPU] = [:]
+
+    // Tree-pattern pack-building kit GPU caches (separate 48 MiB module LRU budget).
+    static let defaultKitMeshBudgetBytes: Int = 48 * 1024 * 1024
+    var kitMeshBudgetBytes: Int = EndureWorldRenderSubsystem.defaultKitMeshBudgetBytes
+    private(set) var kitPalettes: [String: SharedKitPalette] = [:]
+    private(set) var kitModules: [String: KitModuleMesh] = [:]
+    private(set) var kitTiles: [String: KitTileInstances] = [:]
+    private var frameCounter: UInt64 = 0
+
     private var routeMeshesGPU: [RouteGPU] = []
     private var routeMeshesRevision: UInt64 = 0
     private var mvtRouteMeshesGPU: [RouteGPU] = []
@@ -107,6 +148,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     private var currentEnvUniforms = EndureEnvironmentUniforms()
     private var preparedBuildingDraws: [(tile: BuildingTileGPU, transform: EndureTileTransformUniforms)] = []
     private var preparedInstancedDraws: [PreparedInstancedBatch] = []
+    private var preparedKitTileDraws: [(tile: KitTileInstances, uniform: EndureKitTileUniform)] = []
     private var preparedWaterDraws: [(water: WaterTileGPU, transform: EndureTileTransformUniforms)] = []
     private var preparedRouteDraws: [(route: RouteGPU, transform: EndureTileTransformUniforms)] = []
     private var preparedMvtRouteDraws: [(route: RouteGPU, transform: EndureTileTransformUniforms)] = []
@@ -135,8 +177,10 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     }
 
     func update(frameContext: FrameContext) {
+        frameCounter &+= 1
         preparedBuildingDraws.removeAll(keepingCapacity: true)
         preparedInstancedDraws.removeAll(keepingCapacity: true)
+        preparedKitTileDraws.removeAll(keepingCapacity: true)
         preparedWaterDraws.removeAll(keepingCapacity: true)
         preparedRouteDraws.removeAll(keepingCapacity: true)
         preparedMvtRouteDraws.removeAll(keepingCapacity: true)
@@ -199,6 +243,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         syncBuildingTiles(snapshot.buildingTiles)
         syncWaterTiles(snapshot.waterTiles)
         syncInstancedAssets(snapshot.instancedAssets)
+        syncKitResources(snapshot: snapshot)
 
         // Rebuild draped routes & overlay volumes when input revision or terrain changes.
         let currentReliefSig = relief?.shadowSignature
@@ -216,9 +261,9 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             rebuildVolumes(snapshot.overlayVolumes, revision: snapshot.overlayVolumesRevision, elevationSampler: elevSampler)
         }
 
-        // Report total GPU memory for the 128 MB telemetry budget.
-        let totalBytes = computeTotalGpuBytes()
-        source.reportGpuMemoryBytes(totalBytes)
+        // Report separate GPU memory breakdown (buildings/water vs kits) for telemetry & eviction.
+        let stats = computeGpuStats()
+        source.reportGpuStats(stats)
 
         // Endure 3D world geometry renders in flat presentation mode.
         guard frameContext.renderSurfaceMode == .flat, snapshot.hasRenderableContent else {
@@ -310,8 +355,22 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             ))
         }
 
-        // Notify shadow pass gate when Endure buildings or instanced props/kits cast shadows.
-        if preparedBuildingDraws.isEmpty == false || preparedInstancedDraws.isEmpty == false {
+        // 2b. Prepare tree-pattern kit tiles (ZERO per-frame MTLBuffer allocations; only 80B uniform per tile).
+        for kitTile in kitTiles.values where kitTile.instanceCount > 0 && kitTile.ranges.isEmpty == false {
+            let uniform = EndurePickMath.makeKitTileUniform(
+                originLat: kitTile.tileLat,
+                originLng: kitTile.tileLng,
+                flatRenderPan: flatState.pan,
+                renderMapSize: flatState.renderMapSize,
+                reliefDatumMetres: reliefDatum,
+                reliefStrength: reliefStrength,
+                reliefUnitsPerMetre: reliefUnits
+            )
+            preparedKitTileDraws.append((kitTile, uniform))
+        }
+
+        // Notify shadow pass gate when Endure buildings, kit tiles, or instanced props cast shadows.
+        if preparedBuildingDraws.isEmpty == false || preparedInstancedDraws.isEmpty == false || preparedKitTileDraws.isEmpty == false {
             var smState = frameContext.state[SceneModelFrameState.self]
             smState.hasShadowCasters = true
             smState.hasMovingShadowCasters = smState.hasMovingShadowCasters || preparedInstancedDraws.isEmpty == false
@@ -575,7 +634,9 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
 
     private func encodeShadowCasters(encoder: MTLRenderCommandEncoder,
                                      lightProjectionView: matrix_float4x4) {
-        guard preparedBuildingDraws.isEmpty == false || preparedInstancedDraws.isEmpty == false else {
+        guard preparedBuildingDraws.isEmpty == false
+                || preparedInstancedDraws.isEmpty == false
+                || preparedKitTileDraws.isEmpty == false else {
             return
         }
         encoder.setCullMode(.none)
@@ -597,6 +658,43 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                                               indexType: .uint32,
                                               indexBuffer: idxBuf,
                                               indexBufferOffset: 0)
+            }
+        }
+
+        if preparedKitTileDraws.isEmpty == false {
+            encoder.setRenderPipelineState(resources.kitTileShadowPipeline)
+            let instanceStride = MemoryLayout<EndureKitTileInstance>.stride
+            for item in preparedKitTileDraws {
+                var tileUniform = item.uniform
+                encoder.setVertexBytes(&tileUniform, length: MemoryLayout<EndureKitTileUniform>.stride, index: 2)
+                for range in item.tile.ranges {
+                    guard range.instanceCount > 0,
+                          range.firstInstance >= 0,
+                          range.firstInstance + range.instanceCount <= item.tile.instanceCount,
+                          let module = kitModules[range.moduleKey] else {
+                        continue
+                    }
+                    encoder.setVertexBuffer(module.buffer, offset: module.vertexOffset, index: 0)
+                    encoder.setVertexBuffer(item.tile.instanceBuffer,
+                                            offset: range.firstInstance * instanceStride,
+                                            index: 3)
+                    if module.stdIndexCount > 0 {
+                        encoder.drawIndexedPrimitives(type: .triangle,
+                                                      indexCount: module.stdIndexCount,
+                                                      indexType: .uint32,
+                                                      indexBuffer: module.buffer,
+                                                      indexBufferOffset: module.stdIndexOffset,
+                                                      instanceCount: range.instanceCount)
+                    }
+                    if module.nightIndexCount > 0 {
+                        encoder.drawIndexedPrimitives(type: .triangle,
+                                                      indexCount: module.nightIndexCount,
+                                                      indexType: .uint32,
+                                                      indexBuffer: module.buffer,
+                                                      indexBufferOffset: module.nightIndexOffset,
+                                                      instanceCount: range.instanceCount)
+                    }
+                }
             }
         }
 
@@ -625,7 +723,9 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
 
     private func encodeOpaqueStandingGeometry(encoder: MTLRenderCommandEncoder,
                                               frameContext: FrameContext) {
-        guard preparedBuildingDraws.isEmpty == false || preparedInstancedDraws.isEmpty == false else {
+        guard preparedBuildingDraws.isEmpty == false
+                || preparedInstancedDraws.isEmpty == false
+                || preparedKitTileDraws.isEmpty == false else {
             return
         }
 
@@ -662,6 +762,68 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                                               indexType: .uint32,
                                               indexBuffer: idxBuf,
                                               indexBufferOffset: 0)
+            }
+        }
+
+        if preparedKitTileDraws.isEmpty == false {
+            var cameraUniform = frameContext.cameraUniform
+            encoder.setVertexBytes(&cameraUniform, length: MemoryLayout<CameraUniform>.stride, index: 1)
+            encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
+            encoder.setFragmentBytes(&shadowUniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
+            encoder.setFragmentTexture(shadowBinding.texture, index: 1)
+
+            let instanceStride = MemoryLayout<EndureKitTileInstance>.stride
+            var boundPaletteId: String?
+            var currentPipelineIsNight: Bool?
+
+            for item in preparedKitTileDraws {
+                var tileUniform = item.uniform
+                encoder.setVertexBytes(&tileUniform, length: MemoryLayout<EndureKitTileUniform>.stride, index: 2)
+                for range in item.tile.ranges {
+                    guard range.instanceCount > 0,
+                          range.firstInstance >= 0,
+                          range.firstInstance + range.instanceCount <= item.tile.instanceCount,
+                          let module = kitModules[range.moduleKey] else {
+                        continue
+                    }
+
+                    if boundPaletteId != module.paletteId {
+                        boundPaletteId = module.paletteId
+                        let tex = kitPalettes[module.paletteId]?.texture ?? resources.fallbackKitPaletteTexture
+                        encoder.setFragmentTexture(tex, index: 0)
+                    }
+
+                    encoder.setVertexBuffer(module.buffer, offset: module.vertexOffset, index: 0)
+                    encoder.setVertexBuffer(item.tile.instanceBuffer,
+                                            offset: range.firstInstance * instanceStride,
+                                            index: 3)
+
+                    if module.stdIndexCount > 0 {
+                        if currentPipelineIsNight != false {
+                            encoder.setRenderPipelineState(resources.kitTilePipeline)
+                            currentPipelineIsNight = false
+                        }
+                        encoder.drawIndexedPrimitives(type: .triangle,
+                                                      indexCount: module.stdIndexCount,
+                                                      indexType: .uint32,
+                                                      indexBuffer: module.buffer,
+                                                      indexBufferOffset: module.stdIndexOffset,
+                                                      instanceCount: range.instanceCount)
+                    }
+
+                    if module.nightIndexCount > 0 {
+                        if currentPipelineIsNight != true {
+                            encoder.setRenderPipelineState(resources.kitTileNightPipeline)
+                            currentPipelineIsNight = true
+                        }
+                        encoder.drawIndexedPrimitives(type: .triangle,
+                                                      indexCount: module.nightIndexCount,
+                                                      indexType: .uint32,
+                                                      indexBuffer: module.buffer,
+                                                      indexBufferOffset: module.nightIndexOffset,
+                                                      instanceCount: range.instanceCount)
+                    }
+                }
             }
         }
 
@@ -993,6 +1155,165 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         }
     }
 
+    // MARK: - Tree-Pattern Kit GPU Sync & Separate 48 MiB LRU Budget
+
+    /// Synchronizes shared kit palettes, single-buffer kit modules, and immutable per-tile
+    /// instance buffers, then enforces `kitMeshBudgetBytes` (48 MiB default) by evicting only
+    /// unreferenced kit modules (never touching procedural buildings or water tiles).
+    func syncKitResources(snapshot: EndureWorldSnapshot) {
+        syncKitPalettes(snapshot.kitPalettes)
+        syncKitModules(snapshot.kitModules)
+        syncKitTiles(snapshot.kitTiles)
+
+        var referencedModules: Set<String> = []
+        for tile in kitTiles.values {
+            for range in tile.ranges where range.instanceCount > 0 {
+                referencedModules.insert(range.moduleKey)
+                kitModules[range.moduleKey]?.lastUsedFrame = frameCounter
+            }
+        }
+
+        let evicted = evictKitModulesIfOverBudget(referencedKeys: referencedModules)
+        if evicted.isEmpty == false {
+            source.reportEvictedKitModuleKeys(evicted)
+        }
+    }
+
+    private func syncKitPalettes(_ payloads: [String: EndureKitPalettePayload]) {
+        for id in Array(kitPalettes.keys) where payloads[id] == nil {
+            kitPalettes.removeValue(forKey: id)
+        }
+        for (id, payload) in payloads {
+            if let existing = kitPalettes[id], existing.revision == payload.revision {
+                continue
+            }
+            guard let tex = EndureSharedResources.makeSRGBRGBA8Texture(
+                device: device,
+                data: payload.rgba,
+                width: payload.width,
+                height: payload.height,
+                label: "EndureKitPalette \(id)"
+            ) else {
+                kitPalettes.removeValue(forKey: id)
+                continue
+            }
+            kitPalettes[id] = SharedKitPalette(
+                id: id,
+                texture: tex,
+                byteSize: payload.width * payload.height * 4,
+                revision: payload.revision
+            )
+        }
+    }
+
+    private func syncKitModules(_ payloads: [String: EndureKitModulePayload]) {
+        for key in Array(kitModules.keys) where payloads[key] == nil {
+            kitModules.removeValue(forKey: key)
+        }
+        for (key, payload) in payloads {
+            if let existing = kitModules[key], existing.revision == payload.revision {
+                continue
+            }
+            guard let packed = EndureKitModuleBufferLayout.makeBuffer(
+                device: device,
+                label: "EndureKitModule \(key)",
+                vertices: payload.vertices,
+                stdIndices: payload.stdIndices,
+                nightIndices: payload.nightIndices
+            ) else {
+                kitModules.removeValue(forKey: key)
+                continue
+            }
+            kitModules[key] = KitModuleMesh(
+                key: key,
+                paletteId: payload.paletteId,
+                buffer: packed.buffer,
+                vertexOffset: packed.layout.vertexOffset,
+                stdIndexOffset: packed.layout.stdIndexOffset,
+                stdIndexCount: packed.layout.stdIndexCount,
+                nightIndexOffset: packed.layout.nightIndexOffset,
+                nightIndexCount: packed.layout.nightIndexCount,
+                byteSize: packed.buffer.length,
+                lastUsedFrame: frameCounter,
+                revision: payload.revision
+            )
+        }
+    }
+
+    private func syncKitTiles(_ payloads: [String: EndureKitTilePayload]) {
+        for key in Array(kitTiles.keys) where payloads[key] == nil {
+            kitTiles.removeValue(forKey: key)
+        }
+        for (key, payload) in payloads {
+            if let existing = kitTiles[key], existing.revision == payload.revision {
+                continue
+            }
+            guard payload.instances.isEmpty == false,
+                  payload.ranges.isEmpty == false else {
+                kitTiles.removeValue(forKey: key)
+                continue
+            }
+            let byteCount = payload.instances.count * MemoryLayout<EndureKitTileInstance>.stride
+            guard let instBuf = payload.instances.withUnsafeBytes({ raw -> MTLBuffer? in
+                guard let base = raw.baseAddress, byteCount > 0 else { return nil }
+                let buf = device.makeBuffer(bytes: base, length: byteCount, options: .storageModeShared)
+                buf?.label = "EndureKitTileInst \(key)"
+                return buf
+            }) else {
+                kitTiles.removeValue(forKey: key)
+                continue
+            }
+            kitTiles[key] = KitTileInstances(
+                tileKey: key,
+                tileLat: payload.tileLat,
+                tileLng: payload.tileLng,
+                instanceBuffer: instBuf,
+                instanceCount: payload.instances.count,
+                ranges: payload.ranges,
+                byteSize: instBuf.length,
+                revision: payload.revision
+            )
+        }
+    }
+
+    private func evictKitModulesIfOverBudget(referencedKeys: Set<String>) -> [(key: String, revision: UInt64)] {
+        var totalModuleBytes = kitModules.values.reduce(0) { $0 + $1.byteSize }
+        guard totalModuleBytes > kitMeshBudgetBytes else { return [] }
+
+        let candidates = kitModules.values
+            .filter { referencedKeys.contains($0.key) == false }
+            .sorted {
+                if $0.lastUsedFrame != $1.lastUsedFrame {
+                    return $0.lastUsedFrame < $1.lastUsedFrame
+                }
+                return $0.key < $1.key
+            }
+
+        var evicted: [(key: String, revision: UInt64)] = []
+        for mod in candidates {
+            guard totalModuleBytes > kitMeshBudgetBytes else { break }
+            if let removed = kitModules.removeValue(forKey: mod.key) {
+                totalModuleBytes -= removed.byteSize
+                evicted.append((key: removed.key, revision: removed.revision))
+            }
+        }
+        return evicted
+    }
+
+    /// Test-only helper exercising full snapshot sync, LRU eviction, and GPU stats reporting
+    /// without requiring a full `FrameContext` render graph.
+    func syncSnapshotForTesting(_ snapshot: EndureWorldSnapshot) -> EndureGpuStats {
+        frameCounter &+= 1
+        syncTextures(snapshot.textures)
+        syncBuildingTiles(snapshot.buildingTiles)
+        syncWaterTiles(snapshot.waterTiles)
+        syncInstancedAssets(snapshot.instancedAssets)
+        syncKitResources(snapshot: snapshot)
+        let stats = computeGpuStats()
+        source.reportGpuStats(stats)
+        return stats
+    }
+
     private func rebuildRoutes(_ routes: [EndureDrapedRoute],
                                revision: UInt64,
                                elevationSampler: (Double, Double) -> Double?) {
@@ -1066,15 +1387,38 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         }
     }
 
-    private func computeTotalGpuBytes() -> Int {
-        var total = texturesGpuBytes
-        for t in buildingTilesGPU.values { total += t.gpuBytes }
-        for w in waterTilesGPU.values { total += w.gpuBytes }
-        for a in instancedAssetsGPU.values { total += a.gpuBytes }
-        for r in routeMeshesGPU { total += r.gpuBytes }
-        for r in mvtRouteMeshesGPU { total += r.gpuBytes }
-        if let v = volumeMeshGPU { total += v.gpuBytes }
-        return total
+    func computeGpuStats() -> EndureGpuStats {
+        var buildingAndWater = texturesGpuBytes
+        for t in buildingTilesGPU.values { buildingAndWater += t.gpuBytes }
+        for w in waterTilesGPU.values { buildingAndWater += w.gpuBytes }
+        for a in instancedAssetsGPU.values { buildingAndWater += a.gpuBytes }
+        for r in routeMeshesGPU { buildingAndWater += r.gpuBytes }
+        for r in mvtRouteMeshesGPU { buildingAndWater += r.gpuBytes }
+        if let v = volumeMeshGPU { buildingAndWater += v.gpuBytes }
+
+        var kitPaletteBytes = 0
+        for p in kitPalettes.values { kitPaletteBytes += p.byteSize }
+
+        var kitModuleBytes = 0
+        for m in kitModules.values { kitModuleBytes += m.byteSize }
+
+        var kitInstanceCount = 0
+        var kitTileInstanceBytes = 0
+        for t in kitTiles.values {
+            kitInstanceCount += t.instanceCount
+            kitTileInstanceBytes += t.byteSize
+        }
+
+        return EndureGpuStats(
+            buildingAndWaterGpuBytes: buildingAndWater,
+            kitPaletteCount: kitPalettes.count,
+            kitPaletteBytes: kitPaletteBytes,
+            kitModuleCount: kitModules.count,
+            kitModuleBytes: kitModuleBytes,
+            kitTileCount: kitTiles.count,
+            kitInstanceCount: kitInstanceCount,
+            kitTileInstanceBytes: kitTileInstanceBytes
+        )
     }
 
     func handleMemoryWarning() {
@@ -1085,5 +1429,22 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         mvtRouteSignature = (0, 0, -1, 0)
         volumeMeshGPU = nil
         volumeMeshRevision = 0
+
+        // Evict any unreferenced kit modules to reclaim memory without touching active tiles.
+        var referenced: Set<String> = []
+        for tile in kitTiles.values {
+            for range in tile.ranges where range.instanceCount > 0 {
+                referenced.insert(range.moduleKey)
+            }
+        }
+        var evicted: [(key: String, revision: UInt64)] = []
+        for key in Array(kitModules.keys) where referenced.contains(key) == false {
+            if let removed = kitModules.removeValue(forKey: key) {
+                evicted.append((key: removed.key, revision: removed.revision))
+            }
+        }
+        if evicted.isEmpty == false {
+            source.reportEvictedKitModuleKeys(evicted)
+        }
     }
 }

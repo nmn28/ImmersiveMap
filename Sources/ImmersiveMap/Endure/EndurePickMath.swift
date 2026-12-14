@@ -74,6 +74,46 @@ enum EndurePickMath {
         )
     }
 
+    /// Builds the 80-byte `EndureKitTileUniform` mapping tile-local Z-up metres
+    /// (`+X east, +Y north, +Z up`, grounded `tz`) into ImmersiveMap's flat render world.
+    static func makeKitTileUniform(originLat: Double,
+                                   originLng: Double,
+                                   flatRenderPan: SIMD2<Double>,
+                                   renderMapSize: Double,
+                                   reliefDatumMetres: Float = 0,
+                                   reliefStrength: Float = 0,
+                                   reliefUnitsPerMetre: Float = 0) -> EndureKitTileUniform {
+        let latRad = originLat * .pi / 180.0
+        let lngRad = originLng * .pi / 180.0
+        let originXY = ImmersiveMapProjection.flatWorldPosition(
+            latitude: latRad,
+            longitude: lngRad,
+            flatRenderPan: flatRenderPan,
+            renderMapSize: renderMapSize
+        )
+        let unitsPerMeter = Float(ImmersiveMapProjection.worldUnitsPerMeter(
+            latitudeRadians: latRad,
+            renderMapSize: renderMapSize
+        ))
+        let zScale = reliefStrength > 0.001 && reliefUnitsPerMetre > 0
+            ? reliefUnitsPerMetre * reliefStrength
+            : unitsPerMeter
+        let originZ: Float = (reliefStrength > 0.001 && reliefUnitsPerMetre > 0)
+            ? (-reliefDatumMetres * reliefUnitsPerMetre * reliefStrength)
+            : 0
+
+        let model = simd_float4x4(columns: (
+            SIMD4<Float>(unitsPerMeter, 0, 0, 0),
+            SIMD4<Float>(0, unitsPerMeter, 0, 0),
+            SIMD4<Float>(0, 0, zScale, 0),
+            SIMD4<Float>(originXY.x, originXY.y, originZ, 1)
+        ))
+        return EndureKitTileUniform(
+            model: model,
+            originAndScale: SIMD4<Float>(originXY.x, originXY.y, originZ, unitsPerMeter)
+        )
+    }
+
     /// Computes a camera-relative float64 -> float32 instance transform matrix in local metres
     /// relative to `(anchorLat, anchorLng)`, plus horizontal distance from the camera in metres.
     static func makeInstanceMatrix(input: EndureInstanceInput,

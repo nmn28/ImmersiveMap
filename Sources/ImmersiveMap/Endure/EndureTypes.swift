@@ -475,3 +475,41 @@ public enum EndurePickResult: Equatable, Sendable {
                 longitude: Double,
                 elevationMeters: Double)
 }
+
+// MARK: - Separate GPU Budget Telemetry
+
+/// Separate GPU memory breakdown across procedural buildings/water/props vs
+/// tree-pattern pack-building kits (shared palettes, single-buffer modules, and
+/// per-tile immutable instance buffers).
+public struct EndureGpuStats: Equatable, Sendable {
+    public var buildingAndWaterGpuBytes: Int
+    public var kitPaletteCount: Int
+    public var kitPaletteBytes: Int
+    public var kitModuleCount: Int
+    public var kitModuleBytes: Int
+    public var kitTileCount: Int
+    public var kitInstanceCount: Int
+    public var kitTileInstanceBytes: Int
+    public var totalGpuBytes: Int
+
+    public init(buildingAndWaterGpuBytes: Int = 0,
+                kitPaletteCount: Int = 0,
+                kitPaletteBytes: Int = 0,
+                kitModuleCount: Int = 0,
+                kitModuleBytes: Int = 0,
+                kitTileCount: Int = 0,
+                kitInstanceCount: Int = 0,
+                kitTileInstanceBytes: Int = 0) {
+        self.buildingAndWaterGpuBytes = buildingAndWaterGpuBytes
+        self.kitPaletteCount = kitPaletteCount
+        self.kitPaletteBytes = kitPaletteBytes
+        self.kitModuleCount = kitModuleCount
+        self.kitModuleBytes = kitModuleBytes
+        self.kitTileCount = kitTileCount
+        self.kitInstanceCount = kitInstanceCount
+        self.kitTileInstanceBytes = kitTileInstanceBytes
+        self.totalGpuBytes = buildingAndWaterGpuBytes + kitPaletteBytes + kitModuleBytes + kitTileInstanceBytes
+    }
+
+    public static let zero = EndureGpuStats()
+}

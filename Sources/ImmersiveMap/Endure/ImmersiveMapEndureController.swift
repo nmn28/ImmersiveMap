@@ -54,6 +54,32 @@ struct EndureTextureUploadPayload: Sendable {
     let revision: UInt64
 }
 
+struct EndureKitPalettePayload: Sendable {
+    let id: String
+    let rgba: Data
+    let width: Int
+    let height: Int
+    let revision: UInt64
+}
+
+struct EndureKitModulePayload: Sendable {
+    let key: String
+    let paletteId: String
+    let vertices: [EndureKitVertex]
+    let stdIndices: [UInt32]
+    let nightIndices: [UInt32]
+    let revision: UInt64
+}
+
+struct EndureKitTilePayload: Sendable {
+    let tileKey: String
+    let tileLat: Double
+    let tileLng: Double
+    let instances: [EndureKitTileInstance]
+    let ranges: [EndureKitTileRange]
+    let revision: UInt64
+}
+
 struct EndureUserLocationState: Equatable, Sendable {
     let coordinate: GeoCoordinate?
     let accuracyMeters: Double
@@ -77,6 +103,9 @@ struct EndureWorldSnapshot: Sendable {
     let waterTiles: [String: EndureWaterTilePayload]
     let instancedAssets: [String: EndureInstancedAssetPayload]
     let instancedBatches: [String: EndureInstancedBatchPayload]
+    let kitPalettes: [String: EndureKitPalettePayload]
+    let kitModules: [String: EndureKitModulePayload]
+    let kitTiles: [String: EndureKitTilePayload]
     let drapedRoutes: [EndureDrapedRoute]
     let drapedRoutesRevision: UInt64
     let overlayVolumes: [EndureOverlayVolume]
@@ -93,6 +122,7 @@ struct EndureWorldSnapshot: Sendable {
         buildingTiles.isEmpty == false
             || waterTiles.isEmpty == false
             || instancedBatches.values.contains(where: { $0.instances.isEmpty == false })
+            || kitTiles.values.contains(where: { $0.instances.isEmpty == false && $0.ranges.isEmpty == false })
             || drapedRoutes.isEmpty == false
             || overlayVolumes.isEmpty == false
             || weather.needsContinuousRendering
@@ -112,6 +142,8 @@ protocol EndureRenderSource: AnyObject, Sendable {
     func currentEndureSnapshot() -> EndureWorldSnapshot?
     func currentNightFactor() -> Float
     func reportGpuMemoryBytes(_ bytes: Int)
+    func reportGpuStats(_ stats: EndureGpuStats)
+    func reportEvictedKitModuleKeys(_ evicted: [(key: String, revision: UInt64)])
     func reportModelArchiveReplacedOsmIds(_ ids: Set<UInt64>)
     func recordPickFrameState(_ state: EndurePickFrameState)
     func requestOverlayFrame()
@@ -121,6 +153,12 @@ extension EndureRenderSource {
     func currentNightFactor() -> Float {
         currentEndureSnapshot()?.environment.nightFactor ?? 0
     }
+
+    func reportGpuStats(_ stats: EndureGpuStats) {
+        reportGpuMemoryBytes(stats.totalGpuBytes)
+    }
+
+    func reportEvictedKitModuleKeys(_ evicted: [(key: String, revision: UInt64)]) {}
 }
 
 /// Empty fallback source used when no `ImmersiveMapEndureController` is attached.
@@ -163,6 +201,9 @@ private final class EndureControllerStateBox: @unchecked Sendable {
     private var waterTiles: [String: EndureWaterTilePayload] = [:]
     private var instancedAssets: [String: EndureInstancedAssetPayload] = [:]
     private var instancedBatches: [String: EndureInstancedBatchPayload] = [:]
+    private var kitPalettes: [String: EndureKitPalettePayload] = [:]
+    private var kitModules: [String: EndureKitModulePayload] = [:]
+    private var kitTiles: [String: EndureKitTilePayload] = [:]
     private var drapedRoutes: [EndureDrapedRoute] = []
     private var drapedRoutesRevision: UInt64 = 0
     private var overlayVolumes: [EndureOverlayVolume] = []
@@ -176,6 +217,7 @@ private final class EndureControllerStateBox: @unchecked Sendable {
     private var revisionCounter: UInt64 = 0
     private var snapshotVersion: UInt64 = 0
     private var reportedGpuBytes: Int = 0
+    private var reportedGpuStats: EndureGpuStats = .zero
     private var modelArchiveReplacedOsmIds: Set<UInt64> = []
     private var latestPickFrameState: EndurePickFrameState?
 
@@ -186,6 +228,7 @@ private final class EndureControllerStateBox: @unchecked Sendable {
     }
 
     var currentGpuBytes: Int { lock.withLock { reportedGpuBytes } }
+    var currentGpuStats: EndureGpuStats { lock.withLock { reportedGpuStats } }
     var currentReplacedOsmIds: Set<UInt64> { lock.withLock { modelArchiveReplacedOsmIds } }
     var currentNightFactor: Float { lock.withLock { environment.nightFactor } }
 
@@ -355,6 +398,96 @@ private final class EndureControllerStateBox: @unchecked Sendable {
         }
     }
 
+    // MARK: - Tree-Pattern Kit Palettes, Modules & Per-Tile Instances
+
+    func setKitPalette(id: String, rgba: Data, width: Int, height: Int) {
+        lock.withLock {
+            revisionCounter &+= 1
+            kitPalettes[id] = EndureKitPalettePayload(
+                id: id,
+                rgba: rgba,
+                width: width,
+                height: height,
+                revision: revisionCounter
+            )
+            snapshotVersion &+= 1
+        }
+    }
+
+    func registerKitModule(key: String,
+                           paletteId: String,
+                           vertices: [EndureKitVertex],
+                           stdIndices: [UInt32],
+                           nightIndices: [UInt32]) {
+        lock.withLock {
+            revisionCounter &+= 1
+            kitModules[key] = EndureKitModulePayload(
+                key: key,
+                paletteId: paletteId,
+                vertices: vertices,
+                stdIndices: stdIndices,
+                nightIndices: nightIndices,
+                revision: revisionCounter
+            )
+            snapshotVersion &+= 1
+        }
+    }
+
+    func hasKitModule(key: String) -> Bool {
+        lock.withLock { kitModules[key] != nil }
+    }
+
+    func evictKitModules(_ evicted: [(key: String, revision: UInt64)]) {
+        guard evicted.isEmpty == false else { return }
+        lock.withLock {
+            for item in evicted {
+                if let current = kitModules[item.key], current.revision == item.revision {
+                    kitModules.removeValue(forKey: item.key)
+                }
+            }
+        }
+    }
+
+    func upsertKitTileInstances(tileKey: String,
+                                tileLat: Double,
+                                tileLng: Double,
+                                instances: [EndureKitTileInstance],
+                                ranges: [EndureKitTileRange]) {
+        lock.withLock {
+            revisionCounter &+= 1
+            if instances.isEmpty || ranges.isEmpty {
+                kitTiles.removeValue(forKey: tileKey)
+            } else {
+                kitTiles[tileKey] = EndureKitTilePayload(
+                    tileKey: tileKey,
+                    tileLat: tileLat,
+                    tileLng: tileLng,
+                    instances: instances,
+                    ranges: ranges,
+                    revision: revisionCounter
+                )
+            }
+            snapshotVersion &+= 1
+        }
+    }
+
+    func removeKitTileInstances(tileKey: String) -> Bool {
+        lock.withLock {
+            let existed = kitTiles.removeValue(forKey: tileKey) != nil
+            if existed { snapshotVersion &+= 1 }
+            return existed
+        }
+    }
+
+    func clearKitTileInstances() -> Bool {
+        lock.withLock {
+            guard kitTiles.isEmpty == false else { return false }
+            kitTiles.removeAll()
+            snapshotVersion &+= 1
+            return true
+        }
+    }
+
     func setDrapedRoutes(_ routes: [EndureDrapedRoute]) {
         lock.withLock {
             revisionCounter &+= 1
@@ -494,6 +627,9 @@ private final class EndureControllerStateBox: @unchecked Sendable {
                 waterTiles: waterTiles,
                 instancedAssets: instancedAssets,
                 instancedBatches: instancedBatches,
+                kitPalettes: kitPalettes,
+                kitModules: kitModules,
+                kitTiles: kitTiles,
                 drapedRoutes: drapedRoutes,
                 drapedRoutesRevision: drapedRoutesRevision,
                 overlayVolumes: overlayVolumes,
@@ -511,6 +647,13 @@ private final class EndureControllerStateBox: @unchecked Sendable {
 
     func updateGpuBytes(_ bytes: Int) {
         lock.withLock { reportedGpuBytes = bytes }
+    }
+
+    func updateGpuStats(_ stats: EndureGpuStats) {
+        lock.withLock {
+            reportedGpuStats = stats
+            reportedGpuBytes = stats.totalGpuBytes
+        }
     }
 
     func updatePickFrameState(_ state: EndurePickFrameState) {
@@ -564,9 +707,21 @@ public final class ImmersiveMapEndureController {
     // MARK: - Telemetry & ModelArchive Queries
 
     /// Total GPU memory currently allocated across Endure building, water,
-    /// instanced, route, volume, and texture buffers (for 128 MB byte budget telemetry).
+    /// instanced, kit, route, volume, and texture buffers.
     public var totalGpuBytes: Int {
         stateBox.currentGpuBytes
+    }
+
+    /// Separate GPU memory breakdown across buildings/water vs kit palettes/modules/tiles.
+    public var gpuStats: EndureGpuStats {
+        stateBox.currentGpuStats
+    }
+
+    /// GPU bytes used by procedural buildings, water, T3 instanced props, routes,
+    /// volumes, and building textures — isolated from pack-building kit budgets so
+    /// kits never trigger building tile eviction.
+    public func buildingAndWaterGpuBytes() -> Int {
+        stateBox.currentGpuStats.buildingAndWaterGpuBytes
     }
 
     /// Returns the latest set of OSM building IDs currently replaced by loaded
@@ -720,6 +875,62 @@ public final class ImmersiveMapEndureController {
 
     public func removeInstancedBatch(batchKey: String) {
         if stateBox.removeInstancedBatch(batchKey: batchKey) {
+            notifyStateChanged()
+        }
+    }
+
+    // MARK: - Tree-Pattern Pack-Building Kit Instancing
+
+    /// Uploads ONE shared `rgba8Unorm_sRGB` pack palette texture keyed by `id`.
+    public func setKitPalette(id: String, rgba: Data, width: Int, height: Int) {
+        stateBox.setKitPalette(id: id, rgba: rgba, width: width, height: height)
+        notifyStateChanged()
+    }
+
+    /// Lazily registers a single-buffer kit module mesh (local Z-up vertices + `stdIndices`
+    /// + `nightIndices`) referencing a shared palette `paletteId`.
+    public func registerKitModule(key: String,
+                                  paletteId: String,
+                                  vertices: [EndureKitVertex],
+                                  stdIndices: [UInt32],
+                                  nightIndices: [UInt32]) {
+        stateBox.registerKitModule(key: key,
+                                   paletteId: paletteId,
+                                   vertices: vertices,
+                                   stdIndices: stdIndices,
+                                   nightIndices: nightIndices)
+        notifyStateChanged()
+    }
+
+    /// Returns whether `key` is currently registered (becomes `false` if LRU-evicted
+    /// under the 48 MiB kit module budget so callers can lazily re-register on demand).
+    public func hasKitModule(key: String) -> Bool {
+        stateBox.hasKitModule(key: key)
+    }
+
+    /// Uploads ONE immutable per-tile GPU buffer of 64-byte `EndureKitTileInstance`
+    /// transforms and their `(moduleKey, firstInstance, instanceCount)` draw ranges.
+    public func upsertKitTileInstances(tileKey: String,
+                                       tileLat: Double,
+                                       tileLng: Double,
+                                       instances: [EndureKitTileInstance],
+                                       ranges: [EndureKitTileRange]) {
+        stateBox.upsertKitTileInstances(tileKey: tileKey,
+                                        tileLat: tileLat,
+                                        tileLng: tileLng,
+                                        instances: instances,
+                                        ranges: ranges)
+        notifyStateChanged()
+    }
+
+    public func removeKitTileInstances(tileKey: String) {
+        if stateBox.removeKitTileInstances(tileKey: tileKey) {
+            notifyStateChanged()
+        }
+    }
+
+    public func clearKitTileInstances() {
+        if stateBox.clearKitTileInstances() {
             notifyStateChanged()
         }
     }
@@ -893,6 +1104,14 @@ public final class ImmersiveMapEndureController {
 
     nonisolated func updateGpuMemoryBytes(_ bytes: Int) {
         stateBox.updateGpuBytes(bytes)
+    }
+
+    nonisolated func updateGpuStats(_ stats: EndureGpuStats) {
+        stateBox.updateGpuStats(stats)
+    }
+
+    nonisolated func evictKitModules(_ evicted: [(key: String, revision: UInt64)]) {
+        stateBox.evictKitModules(evicted)
     }
 
     nonisolated func updatePickFrameState(_ state: EndurePickFrameState) {

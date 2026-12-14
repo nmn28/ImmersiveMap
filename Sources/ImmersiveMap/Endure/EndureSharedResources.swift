@@ -12,6 +12,9 @@ struct EndureSharedResources: SharedGPUResources {
     let contactPipeline: MTLRenderPipelineState
     let instancedPipeline: MTLRenderPipelineState
     let instancedShadowPipeline: MTLRenderPipelineState
+    let kitTilePipeline: MTLRenderPipelineState
+    let kitTileNightPipeline: MTLRenderPipelineState
+    let kitTileShadowPipeline: MTLRenderPipelineState
     let waterPipeline: MTLRenderPipelineState
     let precipPipeline: MTLRenderPipelineState
     let cloudsPipeline: MTLRenderPipelineState
@@ -36,6 +39,8 @@ struct EndureSharedResources: SharedGPUResources {
     let fallbackWhiteTexture: MTLTexture
     /// 1x1 neutral facade atlas fallback (opaque warm gray wall, alpha = 0 = non-glass).
     let fallbackFacadeTexture: MTLTexture
+    /// 1x1 white sRGB fallback texture bound when a kit palette has not been uploaded yet.
+    let fallbackKitPaletteTexture: MTLTexture
 
     static func make(_ build: SharedGPUResourceBuild) -> EndureSharedResources {
         let device = build.device
@@ -94,10 +99,26 @@ struct EndureSharedResources: SharedGPUResources {
 
         let buildingVD = EndureVertexDescriptors.building()
         let instancedVD = EndureVertexDescriptors.instanced()
+        let kitTileVD = EndureVertexDescriptors.kitTile()
         let waterVD = EndureVertexDescriptors.water()
         let routeVD = EndureVertexDescriptors.route()
         let volumeVD = EndureVertexDescriptors.volume()
         let lightningVD = EndureVertexDescriptors.lightning()
+
+        func makeKitTileWorldDescriptor(forceNightLit: Bool) -> MTLRenderPipelineDescriptor {
+            let desc = MTLRenderPipelineDescriptor()
+            let constants = MTLFunctionConstantValues()
+            var flag = forceNightLit
+            constants.setConstantValue(&flag, type: .bool, index: 0)
+            desc.vertexFunction = library.makeFunction(name: "endureKitTileVertex")
+            desc.fragmentFunction = try! library.makeFunction(name: "endureKitTileFragment", constantValues: constants)
+            desc.vertexDescriptor = kitTileVD
+            desc.rasterSampleCount = sampleCount
+            desc.colorAttachments[0].pixelFormat = pixelFormat
+            desc.depthAttachmentPixelFormat = .mapDepthStencil
+            desc.stencilAttachmentPixelFormat = .mapDepthStencil
+            return desc
+        }
 
         let buildingPipeline = try! device.makeRenderPipelineState(
             descriptor: makeWorldDescriptor(vertex: "endureBuildingVertex",
@@ -120,6 +141,13 @@ struct EndureSharedResources: SharedGPUResources {
         let instancedShadowPipeline = try! device.makeRenderPipelineState(
             descriptor: makeShadowDescriptor(vertex: "endureInstancedShadowVertex",
                                              vertexDescriptor: instancedVD))
+        let kitTilePipeline = try! device.makeRenderPipelineState(
+            descriptor: makeKitTileWorldDescriptor(forceNightLit: false))
+        let kitTileNightPipeline = try! device.makeRenderPipelineState(
+            descriptor: makeKitTileWorldDescriptor(forceNightLit: true))
+        let kitTileShadowPipeline = try! device.makeRenderPipelineState(
+            descriptor: makeShadowDescriptor(vertex: "endureKitTileShadowVertex",
+                                             vertexDescriptor: kitTileVD))
         let waterPipeline = try! device.makeRenderPipelineState(
             descriptor: makeWorldDescriptor(vertex: "endureWaterVertex",
                                             fragment: "endureWaterFragment",
@@ -176,6 +204,11 @@ struct EndureSharedResources: SharedGPUResources {
 
         let fallbackWhiteTexture = makeSolidRGBA8Texture(device: device, rgba: [255, 255, 255, 255], label: "EndureFallbackWhite")
         let fallbackFacadeTexture = makeSolidRGBA8Texture(device: device, rgba: [200, 196, 188, 0], label: "EndureFallbackFacade")
+        let fallbackKitPaletteTexture = makeSRGBRGBA8Texture(device: device,
+                                                             data: Data([255, 255, 255, 255]),
+                                                             width: 1,
+                                                             height: 1,
+                                                             label: "EndureFallbackKitPalette")!
 
         return EndureSharedResources(
             buildingPipeline: buildingPipeline,
@@ -183,6 +216,9 @@ struct EndureSharedResources: SharedGPUResources {
             contactPipeline: contactPipeline,
             instancedPipeline: instancedPipeline,
             instancedShadowPipeline: instancedShadowPipeline,
+            kitTilePipeline: kitTilePipeline,
+            kitTileNightPipeline: kitTileNightPipeline,
+            kitTileShadowPipeline: kitTileShadowPipeline,
             waterPipeline: waterPipeline,
             precipPipeline: precipPipeline,
             cloudsPipeline: cloudsPipeline,
@@ -197,7 +233,8 @@ struct EndureSharedResources: SharedGPUResources {
             depthReadOnlyState: depthReadOnlyState,
             shadowDepthState: shadowDepthState,
             fallbackWhiteTexture: fallbackWhiteTexture,
-            fallbackFacadeTexture: fallbackFacadeTexture
+            fallbackFacadeTexture: fallbackFacadeTexture,
+            fallbackKitPaletteTexture: fallbackKitPaletteTexture
         )
     }
 
@@ -226,6 +263,30 @@ struct EndureSharedResources: SharedGPUResources {
                                  label: String) -> MTLTexture? {
         guard width > 0, height > 0, data.count >= width * height * 4 else { return nil }
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm,
+                                                            width: width,
+                                                            height: height,
+                                                            mipmapped: false)
+        desc.usage = [.shaderRead]
+        desc.storageMode = .shared
+        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+        tex.label = label
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            tex.replace(region: MTLRegionMake2D(0, 0, width, height),
+                        mipmapLevel: 0,
+                        withBytes: base,
+                        bytesPerRow: width * 4)
+        }
+        return tex
+    }
+
+    static func makeSRGBRGBA8Texture(device: MTLDevice,
+                                     data: Data,
+                                     width: Int,
+                                     height: Int,
+                                     label: String) -> MTLTexture? {
+        guard width > 0, height > 0, data.count >= width * height * 4 else { return nil }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm_srgb,
                                                             width: width,
                                                             height: height,
                                                             mipmapped: false)

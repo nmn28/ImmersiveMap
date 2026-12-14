@@ -30,6 +30,13 @@ final class EndureWorldTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<EndureRouteVertex>.stride, 36)
         XCTAssertEqual(MemoryLayout<EndureVolumeVertex>.stride, 40)
         XCTAssertEqual(MemoryLayout<EndureLightningVertex>.stride, 16)
+
+        // Tree-pattern kit tile structs (matched in EndureUniforms.h)
+        XCTAssertEqual(MemoryLayout<EndureKitVertex>.stride, 32)
+        XCTAssertEqual(MemoryLayout<EndureKitTileInstance>.stride, 64)
+        XCTAssertEqual(MemoryLayout<EndureKitTileInstance>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<EndureKitTileUniform>.stride, 80)
+        XCTAssertEqual(MemoryLayout<EndureKitTileUniform>.alignment, 16)
     }
 
     // MARK: - 2. ReplacedBuildings Suppression & No-Double-Buildings Tests
@@ -584,5 +591,348 @@ final class EndureWorldTests: XCTestCase {
         // Wildfire hotspot with frp=4.0 must reach 50 + 4*50 = 250m height (or smoke plume 50+250=300m)
         let maxY = builtVol?.vertices.map(\.py).max() ?? 0
         XCTAssertGreaterThanOrEqual(maxY, 250.0)
+    }
+
+    // MARK: - 7. Tree-Pattern Kit Tiles: Shader Compilation, Single-Buffer Packing, Palette Deduplication & Separate Budgets
+
+    func testKitTilesShaderPipelinesAndOffscreenNightGlowRender() throws {
+        let device = try MetalTestEnvironment.requireDevice(needsReadback: true)
+        let bundle = try ImmersiveMapResourceBundle.bundle()
+        let library = try RendererSetup.makeLibrary(metalDevice: device, bundle: bundle)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+
+        // Verify all EndureKitTiles.metal entry points compiled into default.metallib
+        let functionNames = Set(library.functionNames)
+        XCTAssertTrue(functionNames.contains("endureKitTileShadowVertex"))
+        XCTAssertTrue(functionNames.contains("endureKitTileVertex"))
+        XCTAssertTrue(functionNames.contains("endureKitTileFragment"))
+
+        let build = SharedGPUResourceBuild(device: device,
+                                           library: library,
+                                           resourceBundle: bundle,
+                                           pixelFormat: .bgra8Unorm,
+                                           sampleCount: 1)
+        let resources = EndureSharedResources.make(build)
+        XCTAssertEqual(resources.fallbackKitPaletteTexture.pixelFormat, .rgba8Unorm_srgb)
+
+        // Single-buffer packing: left quad = std masonry, right quad = night-lit windows
+        let verts: [EndureKitVertex] = [
+            // Standard masonry quad (x in [-8, -1], y in [-4, 4], z = 0)
+            EndureKitVertex(pos: SIMD3<Float>(-8, -4, 0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.5, 0.5)),
+            EndureKitVertex(pos: SIMD3<Float>(-1, -4, 0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.5, 0.5)),
+            EndureKitVertex(pos: SIMD3<Float>(-1,  4, 0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.5, 0.5)),
+            EndureKitVertex(pos: SIMD3<Float>(-8,  4, 0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.5, 0.5)),
+            // Night-lit window quad (x in [1, 8], y in [-4, 4], z = 0)
+            EndureKitVertex(pos: SIMD3<Float>( 1, -4, 0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.5, 0.5)),
+            EndureKitVertex(pos: SIMD3<Float>( 8, -4, 0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.5, 0.5)),
+            EndureKitVertex(pos: SIMD3<Float>( 8,  4, 0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.5, 0.5)),
+            EndureKitVertex(pos: SIMD3<Float>( 1,  4, 0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.5, 0.5))
+        ]
+        let stdIndices: [UInt32] = [0, 1, 2, 0, 2, 3]
+        let nightIndices: [UInt32] = [4, 5, 6, 4, 6, 7]
+
+        let packed = try XCTUnwrap(EndureKitModuleBufferLayout.makeBuffer(
+            device: device,
+            label: "TestSingleKitModule",
+            vertices: verts,
+            stdIndices: stdIndices,
+            nightIndices: nightIndices
+        ))
+        XCTAssertEqual(packed.layout.vertexOffset, 0)
+        XCTAssertEqual(packed.layout.stdIndexOffset % 256, 0)
+        XCTAssertEqual(packed.layout.nightIndexOffset % 256, 0)
+        XCTAssertEqual(packed.layout.stdIndexCount, 6)
+        XCTAssertEqual(packed.layout.nightIndexCount, 6)
+        XCTAssertGreaterThanOrEqual(packed.buffer.length, packed.layout.totalBytes)
+
+        // Mirrored instance (det < 0 on X) to verify cofactor * detSign normal handling + double-sided rendering
+        var mirrored = matrix_identity_float4x4
+        mirrored.columns.0.x = -1.0
+        let instances = [EndureKitTileInstance(zUpMatrix: mirrored, flags: 0, seed: 0.25)]
+        let instBuf = try XCTUnwrap(device.makeBuffer(
+            bytes: instances,
+            length: MemoryLayout<EndureKitTileInstance>.stride,
+            options: .storageModeShared
+        ))
+
+        let srgbPalette = try XCTUnwrap(EndureSharedResources.makeSRGBRGBA8Texture(
+            device: device,
+            data: Data([140, 130, 120, 255]),
+            width: 1,
+            height: 1,
+            label: "TestKitPalette"
+        ))
+        XCTAssertEqual(srgbPalette.pixelFormat, .rgba8Unorm_srgb)
+
+        let shadowFallback = FallbackDepthTexture.make(device: device,
+                                                       pixelFormat: ShadowCascadeAtlas.depthPixelFormat,
+                                                       arrayLength: ShadowCascadeAtlas.sliceCount,
+                                                       label: "TestKitShadowFallback")
+        let width = 128
+        let height = 128
+        let colorDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+        colorDesc.usage = [.renderTarget, .shaderRead]
+        colorDesc.storageMode = .shared
+        let colorTex = try XCTUnwrap(device.makeTexture(descriptor: colorDesc))
+
+        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .mapDepthStencil, width: width, height: height, mipmapped: false)
+        depthDesc.usage = [.renderTarget]
+        depthDesc.storageMode = .private
+        let depthTex = try XCTUnwrap(device.makeTexture(descriptor: depthDesc))
+
+        let ortho = simd_float4x4(columns: (
+            SIMD4<Float>(0.1, 0, 0, 0),
+            SIMD4<Float>(0, 0.1, 0, 0),
+            SIMD4<Float>(0, 0, -0.05, 0),
+            SIMD4<Float>(0, 0, 0.5, 1)
+        ))
+        var camera = CameraUniform(matrix: ortho, eye: SIMD3<Float>(0, 0, 10), padding: 0)
+        var tileUniform = EndureKitTileUniform(model: matrix_identity_float4x4, originAndScale: SIMD4<Float>(0, 0, 0, 1))
+        var env = EndureEnvironmentSettings(
+            sunDirection: SIMD3<Float>(0.3, 0.6, 0.5),
+            nightFactor: 1.0,
+            sunColor: SIMD3<Float>(0.1, 0.1, 0.15),
+            ambientColor: SIMD3<Float>(0.12, 0.16, 0.24)
+        ).makeUniforms(frameTimeSeconds: 0)
+        var shadowUniform = ShadowUniform.disabled
+        var groundFogUniform = GroundFogUniform.disabled
+
+        let cmdBuf = try XCTUnwrap(queue.makeCommandBuffer())
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = colorTex
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        pass.depthAttachment.texture = depthTex
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.storeAction = .dontCare
+        pass.depthAttachment.clearDepth = 1.0
+        pass.stencilAttachment.texture = depthTex
+        pass.stencilAttachment.loadAction = .clear
+        pass.stencilAttachment.storeAction = .dontCare
+        pass.stencilAttachment.clearStencil = 0
+
+        let enc = try XCTUnwrap(cmdBuf.makeRenderCommandEncoder(descriptor: pass))
+        enc.setCullMode(.none)
+        enc.setDepthStencilState(resources.surfaceMaskState)
+        enc.setStencilReferenceValue(TileSourceStencilPriority.surfaceMaskBit)
+        enc.setVertexBuffer(packed.buffer, offset: packed.layout.vertexOffset, index: 0)
+        enc.setVertexBytes(&camera, length: MemoryLayout<CameraUniform>.stride, index: 1)
+        enc.setVertexBytes(&tileUniform, length: MemoryLayout<EndureKitTileUniform>.stride, index: 2)
+        enc.setVertexBuffer(instBuf, offset: 0, index: 3)
+        enc.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
+        enc.setFragmentBytes(&shadowUniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
+        enc.setFragmentBytes(&groundFogUniform, length: MemoryLayout<GroundFogUniform>.stride, index: 12)
+        enc.setFragmentTexture(srgbPalette, index: 0)
+        enc.setFragmentTexture(shadowFallback, index: 1)
+
+        // Draw std indices with kForceNightLit = false, then night indices with kForceNightLit = true
+        // from the SAME per-tile instance buffer (zero instance duplication).
+        enc.setRenderPipelineState(resources.kitTilePipeline)
+        enc.drawIndexedPrimitives(type: .triangle,
+                                  indexCount: packed.layout.stdIndexCount,
+                                  indexType: .uint32,
+                                  indexBuffer: packed.buffer,
+                                  indexBufferOffset: packed.layout.stdIndexOffset,
+                                  instanceCount: 1)
+
+        enc.setRenderPipelineState(resources.kitTileNightPipeline)
+        enc.drawIndexedPrimitives(type: .triangle,
+                                  indexCount: packed.layout.nightIndexCount,
+                                  indexType: .uint32,
+                                  indexBuffer: packed.buffer,
+                                  indexBufferOffset: packed.layout.nightIndexOffset,
+                                  instanceCount: 1)
+        enc.endEncoding()
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+        XCTAssertNil(cmdBuf.error)
+
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        colorTex.getBytes(&pixels, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+
+        func regionRGBSum(xRange: Range<Int>, yRange: Range<Int>) -> Int {
+            var sum = 0
+            for y in yRange {
+                for x in xRange {
+                    let o = (y * width + x) * 4
+                    sum += Int(pixels[o]) + Int(pixels[o + 1]) + Int(pixels[o + 2])
+                }
+            }
+            return sum
+        }
+
+        // Because mirrored flips X: std quad (-8..-1) lands on right (x in 72..112),
+        // night quad (1..8) lands on left (x in 16..56).
+        let nightLitSum = regionRGBSum(xRange: 18..<54, yRange: 44..<84)
+        let stdWallSum = regionRGBSum(xRange: 74..<110, yRange: 44..<84)
+
+        XCTAssertGreaterThan(stdWallSum, 0, "Moonlit night wall floor must keep standard kit masonry visible")
+        XCTAssertGreaterThan(nightLitSum, stdWallSum * 2, "kForceNightLit=true must emit warm STATUS.md night glow at uNight=1.0")
+    }
+
+    @MainActor
+    func testKitSharedPaletteDeduplicationSingleBufferAndSeparateBudgets() throws {
+        let device = try MetalTestEnvironment.requireDevice()
+        let bundle = try ImmersiveMapResourceBundle.bundle()
+        let library = try RendererSetup.makeLibrary(metalDevice: device, bundle: bundle)
+        let build = SharedGPUResourceBuild(device: device,
+                                           library: library,
+                                           resourceBundle: bundle,
+                                           pixelFormat: .bgra8Unorm,
+                                           sampleCount: 1)
+        let resources = EndureSharedResources.make(build)
+        let shadowFallback = FallbackDepthTexture.make(device: device,
+                                                       pixelFormat: ShadowCascadeAtlas.depthPixelFormat,
+                                                       arrayLength: ShadowCascadeAtlas.sliceCount,
+                                                       label: "TestBudgetShadowFallback")
+        let depthDisabled = try XCTUnwrap(device.makeDepthStencilState(descriptor: MTLDepthStencilDescriptor()))
+
+        final class DirectControllerSource: EndureRenderSource, @unchecked Sendable {
+            let controller: ImmersiveMapEndureController
+            init(_ controller: ImmersiveMapEndureController) { self.controller = controller }
+            func currentEndureSnapshot() -> EndureWorldSnapshot? { controller.snapshot() }
+            func reportGpuMemoryBytes(_ bytes: Int) { controller.updateGpuMemoryBytes(bytes) }
+            func reportGpuStats(_ stats: EndureGpuStats) { controller.updateGpuStats(stats) }
+            func reportEvictedKitModuleKeys(_ evicted: [(key: String, revision: UInt64)]) { controller.evictKitModules(evicted) }
+            func reportModelArchiveReplacedOsmIds(_ ids: Set<UInt64>) {}
+            func recordPickFrameState(_ state: EndurePickFrameState) {}
+            func requestOverlayFrame() {}
+        }
+
+        let controller = ImmersiveMapEndureController()
+        let source = DirectControllerSource(controller)
+        let subsystem = EndureWorldRenderSubsystem(
+            device: device,
+            source: source,
+            resources: resources,
+            depthDisabledState: depthDisabled,
+            shadowMapTextureProvider: { nil },
+            shadowFallbackTexture: shadowFallback
+        )
+
+        // 1. Upload one procedural building tile + one water tile.
+        let bldgVerts = [EndureBuildingVertex](repeating: EndureBuildingVertex(
+            pos: SIMD3<Float>(0, 0, 0),
+            normal: SIMD3<Float>(0, 1, 0),
+            uv: .zero,
+            wallUv: .zero,
+            seedFacade: .zero
+        ), count: 32)
+        let bldgIdx: [UInt32] = [0, 1, 2]
+        controller.upsertProceduralBuildingTile(
+            key: "15/100/200",
+            tileZ: 15,
+            tileX: 100,
+            tileY: 200,
+            tileLat: 37.42,
+            tileLng: -122.08,
+            vertices: bldgVerts.withUnsafeBufferPointer { Data(buffer: $0) },
+            opaqueIndices: bldgIdx.withUnsafeBufferPointer { Data(buffer: $0) },
+            contactIndices: Data(),
+            buildingPickSpans: []
+        )
+        let waterVerts = [EndureWaterVertex](repeating: EndureWaterVertex(pos: .zero), count: 16)
+        controller.upsertGroundWaterTile(
+            key: "15/100/200",
+            tileLat: 37.42,
+            tileLng: -122.08,
+            vertices: waterVerts.withUnsafeBufferPointer { Data(buffer: $0) },
+            indices: bldgIdx.withUnsafeBufferPointer { Data(buffer: $0) },
+            bodyTypes: ["lake"]
+        )
+
+        let baselineStats = subsystem.syncSnapshotForTesting(controller.snapshot())
+        let baselineBuildingWaterBytes = baselineStats.buildingAndWaterGpuBytes
+        XCTAssertGreaterThan(baselineBuildingWaterBytes, 0)
+        XCTAssertEqual(baselineStats.kitPaletteCount, 0)
+        XCTAssertEqual(baselineStats.kitModuleCount, 0)
+
+        // 2. Upload ONE shared 64x64 pack palette and register 5 kit modules referencing it.
+        let paletteBytes = Data(repeating: 200, count: 64 * 64 * 4)
+        controller.setKitPalette(id: "default", rgba: paletteBytes, width: 64, height: 64)
+
+        let sampleVerts = [EndureKitVertex](repeating: EndureKitVertex(
+            pos: SIMD3<Float>(1, 2, 3),
+            normal: SIMD3<Float>(0, 0, 1),
+            uv: SIMD2<Float>(0.5, 0.5)
+        ), count: 40) // 40 * 32 = 1280B -> stdIndexOffset = 1280 (multiple of 256)
+        let sampleStd: [UInt32] = [0, 1, 2, 0, 2, 3]
+        let sampleNight: [UInt32] = [4, 5, 6]
+
+        for i in 0..<5 {
+            let key = "packA/mod_\(i)"
+            XCTAssertFalse(controller.hasKitModule(key: key))
+            controller.registerKitModule(
+                key: key,
+                paletteId: "default",
+                vertices: sampleVerts,
+                stdIndices: sampleStd,
+                nightIndices: sampleNight
+            )
+            XCTAssertTrue(controller.hasKitModule(key: key))
+        }
+
+        // Upload ONE tile referencing only mod_0 and mod_1 (mod_2..mod_4 are unreferenced).
+        let inst = EndureKitTileInstance(zUpMatrix: matrix_identity_float4x4, flags: 0, seed: 1)
+        controller.upsertKitTileInstances(
+            tileKey: "15/100/200",
+            tileLat: 37.42,
+            tileLng: -122.08,
+            instances: [inst, inst, inst],
+            ranges: [
+                EndureKitTileRange(moduleKey: "packA/mod_0", firstInstance: 0, instanceCount: 2),
+                EndureKitTileRange(moduleKey: "packA/mod_1", firstInstance: 2, instanceCount: 1)
+            ]
+        )
+
+        let afterKitsStats = subsystem.syncSnapshotForTesting(controller.snapshot())
+
+        // Shared palette deduplication: 1 GPU texture for all 5 modules!
+        XCTAssertEqual(afterKitsStats.kitPaletteCount, 1)
+        XCTAssertEqual(afterKitsStats.kitPaletteBytes, 64 * 64 * 4)
+        XCTAssertEqual(subsystem.kitPalettes["default"]?.texture.pixelFormat, .rgba8Unorm_srgb)
+
+        // Single-buffer module packing with 256B aligned index offsets.
+        XCTAssertEqual(afterKitsStats.kitModuleCount, 5)
+        for i in 0..<5 {
+            let mod = try XCTUnwrap(subsystem.kitModules["packA/mod_\(i)"])
+            XCTAssertEqual(mod.paletteId, "default")
+            XCTAssertEqual(mod.vertexOffset, 0)
+            XCTAssertEqual(mod.stdIndexOffset % 256, 0)
+            XCTAssertEqual(mod.nightIndexOffset % 256, 0)
+            XCTAssertEqual(mod.stdIndexCount, 6)
+            XCTAssertEqual(mod.nightIndexCount, 3)
+        }
+
+        // Per-tile instance buffer & separate budget accounting.
+        XCTAssertEqual(afterKitsStats.kitTileCount, 1)
+        XCTAssertEqual(afterKitsStats.kitInstanceCount, 3)
+        XCTAssertEqual(afterKitsStats.kitTileInstanceBytes, 3 * 64)
+        XCTAssertEqual(afterKitsStats.buildingAndWaterGpuBytes, baselineBuildingWaterBytes,
+                       "Kit palettes, modules, and tile instances must NEVER inflate buildingAndWaterGpuBytes")
+        XCTAssertEqual(controller.buildingAndWaterGpuBytes(), baselineBuildingWaterBytes)
+        XCTAssertEqual(afterKitsStats.totalGpuBytes,
+                       afterKitsStats.buildingAndWaterGpuBytes
+                           + afterKitsStats.kitPaletteBytes
+                           + afterKitsStats.kitModuleBytes
+                           + afterKitsStats.kitTileInstanceBytes)
+
+        // 3. Enforce kit LRU cap: evict unreferenced modules ONLY; keep referenced modules and buildings/water untouched!
+        let twoModuleBytes = (subsystem.kitModules["packA/mod_0"]?.byteSize ?? 0)
+            + (subsystem.kitModules["packA/mod_1"]?.byteSize ?? 0)
+        subsystem.kitMeshBudgetBytes = twoModuleBytes
+
+        let afterEvictStats = subsystem.syncSnapshotForTesting(controller.snapshot())
+        XCTAssertEqual(afterEvictStats.kitModuleCount, 2, "Only the 2 tile-referenced modules should remain")
+        XCTAssertNotNil(subsystem.kitModules["packA/mod_0"])
+        XCTAssertNotNil(subsystem.kitModules["packA/mod_1"])
+        XCTAssertTrue(controller.hasKitModule(key: "packA/mod_0"))
+        XCTAssertTrue(controller.hasKitModule(key: "packA/mod_1"))
+        XCTAssertFalse(controller.hasKitModule(key: "packA/mod_2"), "Evicted kit module must clear controller registry for lazy reload")
+        XCTAssertFalse(controller.hasKitModule(key: "packA/mod_3"))
+        XCTAssertFalse(controller.hasKitModule(key: "packA/mod_4"))
+        XCTAssertEqual(afterEvictStats.buildingAndWaterGpuBytes, baselineBuildingWaterBytes,
+                       "Kit LRU eviction must never touch procedural buildings or water tiles")
     }
 }

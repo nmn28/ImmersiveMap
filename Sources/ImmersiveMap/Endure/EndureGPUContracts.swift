@@ -74,6 +74,13 @@ struct EndureUserLocationUniforms {
     var colorAndMode: SIMD4<Float>
 }
 
+/// Swift mirror of `EndureKitTileUniform` in `EndureUniforms.h` (80 bytes, 16-byte aligned).
+/// Bound per tile via `setVertexBytes` (matching `TreeTileUniform` in `TreeDrawer.swift`).
+struct EndureKitTileUniform {
+    var model: simd_float4x4
+    var originAndScale: SIMD4<Float>
+}
+
 // MARK: - Packed GPU Vertex & Instance Structs (matched in EndureUniforms.h)
 
 /// Swift mirror of `EndureBuildingVertex` in `EndureUniforms.h` (56 bytes, 14 floats).
@@ -252,6 +259,155 @@ struct EndureLightningVertex {
     var intensity: Float
 }
 
+// MARK: - Tree-Pattern Kit Tile Structs (matched in EndureUniforms.h)
+
+/// Swift mirror of `EndureKitVertex` in `EndureUniforms.h` (32 bytes, 8 floats, local Z-up metres).
+public struct EndureKitVertex: Equatable, Sendable {
+    public var px: Float
+    public var py: Float
+    public var pz: Float
+    public var nx: Float
+    public var ny: Float
+    public var nz: Float
+    public var u: Float
+    public var v: Float
+
+    public init(pos: SIMD3<Float>, normal: SIMD3<Float>, uv: SIMD2<Float>) {
+        self.px = pos.x
+        self.py = pos.y
+        self.pz = pos.z
+        self.nx = normal.x
+        self.ny = normal.y
+        self.nz = normal.z
+        self.u = uv.x
+        self.v = uv.y
+    }
+}
+
+/// Swift mirror of `EndureKitTileInstance` in `EndureUniforms.h` (64 bytes, 16-byte aligned).
+/// Holds a tile-local 3x4 affine transform in Z-up metres with grounded `tz` plus metadata.
+public struct EndureKitTileInstance: Equatable, Sendable {
+    public static let flagNightLit: UInt32 = 1 << 0
+
+    public var row0: SIMD4<Float>
+    public var row1: SIMD4<Float>
+    public var row2: SIMD4<Float>
+    public var meta: SIMD4<Float>
+
+    public init(row0: SIMD4<Float>,
+                row1: SIMD4<Float>,
+                row2: SIMD4<Float>,
+                flags: UInt32 = 0,
+                seed: Float = 0) {
+        self.row0 = row0
+        self.row1 = row1
+        self.row2 = row2
+        self.meta = SIMD4<Float>(Float(flags), seed, 0, 0)
+    }
+
+    /// Initializes from a column-major 4x4 affine matrix already in tile-local Z-up metres.
+    public init(zUpMatrix m: simd_float4x4, flags: UInt32 = 0, seed: Float = 0) {
+        self.row0 = SIMD4<Float>(m.columns.0.x, m.columns.1.x, m.columns.2.x, m.columns.3.x)
+        self.row1 = SIMD4<Float>(m.columns.0.y, m.columns.1.y, m.columns.2.y, m.columns.3.y)
+        self.row2 = SIMD4<Float>(m.columns.0.z, m.columns.1.z, m.columns.2.z, m.columns.3.z)
+        self.meta = SIMD4<Float>(Float(flags), seed, 0, 0)
+    }
+}
+
+/// Contiguous instance slice inside a tile's immutable `EndureKitTileInstance` buffer
+/// belonging to a single registered kit module.
+public struct EndureKitTileRange: Equatable, Sendable {
+    public var moduleKey: String
+    public var firstInstance: Int
+    public var instanceCount: Int
+
+    public init(moduleKey: String, firstInstance: Int, instanceCount: Int) {
+        self.moduleKey = moduleKey
+        self.firstInstance = firstInstance
+        self.instanceCount = instanceCount
+    }
+}
+
+/// Computes the single-buffer byte layout for a kit module (following `TreeModelContents`):
+/// vertices at offset 0, followed by 256-byte aligned `UInt32` `stdIndices` and `nightIndices`.
+struct EndureKitModuleBufferLayout: Equatable, Sendable {
+    static let blockAlignment = 256
+
+    let vertexOffset: Int
+    let vertexCount: Int
+    let stdIndexOffset: Int
+    let stdIndexCount: Int
+    let nightIndexOffset: Int
+    let nightIndexCount: Int
+    let totalBytes: Int
+
+    static func alignUp(_ value: Int, to alignment: Int) -> Int {
+        guard alignment > 0 else { return value }
+        let rem = value % alignment
+        return rem == 0 ? value : value + (alignment - rem)
+    }
+
+    init(vertexCount: Int, stdIndexCount: Int, nightIndexCount: Int) {
+        let vertexBytes = vertexCount * MemoryLayout<EndureKitVertex>.stride
+        let stdIdxOffset = Self.alignUp(vertexBytes, to: Self.blockAlignment)
+        let stdIdxBytes = stdIndexCount * MemoryLayout<UInt32>.stride
+        let nightIdxOffset = Self.alignUp(stdIdxOffset + stdIdxBytes, to: Self.blockAlignment)
+        let nightIdxBytes = nightIndexCount * MemoryLayout<UInt32>.stride
+        let rawEnd = nightIdxOffset + nightIdxBytes
+
+        self.vertexOffset = 0
+        self.vertexCount = vertexCount
+        self.stdIndexOffset = stdIdxOffset
+        self.stdIndexCount = stdIndexCount
+        self.nightIndexOffset = nightIdxOffset
+        self.nightIndexCount = nightIndexCount
+        self.totalBytes = max(Self.blockAlignment, Self.alignUp(rawEnd, to: 4))
+    }
+
+    /// Packs vertices + standard indices + night-lit indices into ONE immutable `MTLBuffer`.
+    static func makeBuffer(device: MTLDevice,
+                           label: String,
+                           vertices: [EndureKitVertex],
+                           stdIndices: [UInt32],
+                           nightIndices: [UInt32]) -> (buffer: MTLBuffer, layout: EndureKitModuleBufferLayout)? {
+        guard vertices.isEmpty == false, (stdIndices.isEmpty == false || nightIndices.isEmpty == false) else {
+            return nil
+        }
+        let layout = EndureKitModuleBufferLayout(
+            vertexCount: vertices.count,
+            stdIndexCount: stdIndices.count,
+            nightIndexCount: nightIndices.count
+        )
+        guard let buffer = device.makeBuffer(length: layout.totalBytes, options: .storageModeShared) else {
+            return nil
+        }
+        buffer.label = label
+        let dst = buffer.contents()
+        memset(dst, 0, layout.totalBytes)
+
+        vertices.withUnsafeBytes { raw in
+            if let base = raw.baseAddress, raw.count > 0 {
+                dst.advanced(by: layout.vertexOffset).copyMemory(from: base, byteCount: raw.count)
+            }
+        }
+        if stdIndices.isEmpty == false {
+            stdIndices.withUnsafeBytes { raw in
+                if let base = raw.baseAddress, raw.count > 0 {
+                    dst.advanced(by: layout.stdIndexOffset).copyMemory(from: base, byteCount: raw.count)
+                }
+            }
+        }
+        if nightIndices.isEmpty == false {
+            nightIndices.withUnsafeBytes { raw in
+                if let base = raw.baseAddress, raw.count > 0 {
+                    dst.advanced(by: layout.nightIndexOffset).copyMemory(from: base, byteCount: raw.count)
+                }
+            }
+        }
+        return (buffer, layout)
+    }
+}
+
 // MARK: - Vertex Descriptors
 
 enum EndureVertexDescriptors {
@@ -377,6 +533,25 @@ enum EndureVertexDescriptors {
         vd.attributes[1].bufferIndex = 0
 
         vd.layouts[0].stride = MemoryLayout<EndureLightningVertex>.stride
+        vd.layouts[0].stepFunction = .perVertex
+        return vd
+    }
+
+    static func kitTile() -> MTLVertexDescriptor {
+        let vd = MTLVertexDescriptor()
+        vd.attributes[0].format = .float3
+        vd.attributes[0].offset = 0
+        vd.attributes[0].bufferIndex = 0
+
+        vd.attributes[1].format = .float3
+        vd.attributes[1].offset = 12
+        vd.attributes[1].bufferIndex = 0
+
+        vd.attributes[2].format = .float2
+        vd.attributes[2].offset = 24
+        vd.attributes[2].bufferIndex = 0
+
+        vd.layouts[0].stride = MemoryLayout<EndureKitVertex>.stride
         vd.layouts[0].stepFunction = .perVertex
         return vd
     }

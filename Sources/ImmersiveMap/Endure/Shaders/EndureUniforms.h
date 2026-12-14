@@ -66,6 +66,32 @@ constant uint kEndureInstanceFlagHighlighted = 1u << 2;
 constant uint kEndureInstanceFlagWindFlex    = 1u << 3;
 constant uint kEndureInstanceFlagHasTexture  = 1u << 4;
 
+// MARK: - Tree-Pattern Kit Tile Structs (matched in EndureGPUContracts.swift)
+
+// 32 bytes (local Z-up metres)
+struct EndureKitVertex {
+    packed_float3 pos;
+    packed_float3 normal;
+    packed_float2 uv;
+};
+
+// 64 bytes (16-byte aligned)
+struct EndureKitTileInstance {
+    float4 row0; // tile-local 3x4 affine row 0 (East):  (m00, m01, m02, tx)
+    float4 row1; // tile-local 3x4 affine row 1 (North): (m10, m11, m12, ty)
+    float4 row2; // tile-local 3x4 affine row 2 (Up):    (m20, m21, m22, tz) grounded
+    float4 meta; // x = flags (bit 0 night-lit), y = seed, z = pad, w = pad
+};
+
+// Bitmask flags encoded in EndureKitTileInstance.meta.x
+constant uint kEndureKitFlagNightLit = 1u << 0;
+
+// 80 bytes (16-byte aligned) — bound via setVertexBytes per tile like TreeTileUniform
+struct EndureKitTileUniform {
+    float4x4 model;          // tile-local Z-up metres -> flat render world (+X east, +Y north, +Z up)
+    float4   originAndScale; // xyz = tile world origin, w = unitsPerMeter
+};
+
 // 40 bytes
 struct EndureWaterVertex {
     packed_float3 pos;
@@ -156,6 +182,22 @@ static inline float3 endureApplyDistanceFog(float3 color, float camDistM, consta
     float t = clamp((camDistM - fogNear) / (fogFar - fogNear), 0.0, 1.0);
     float f = t * t * (3.0 - 2.0 * t);
     return mix(color, env.fogColorAndNear.rgb, f * 0.85);
+}
+
+/// Converts a linear RGB color into sRGB for `.bgra8Unorm` render targets.
+static inline float3 endureLinearToSRGB(float3 lin) {
+    float3 c = max(lin, float3(0.0));
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(c, float3(1.0 / 2.4)) - 0.055;
+    return select(hi, lo, c <= float3(0.0031308));
+}
+
+/// Converts an sRGB color into linear RGB.
+static inline float3 endureSRGBToLinear(float3 srgb) {
+    float3 c = max(srgb, float3(0.0));
+    float3 lo = c / 12.92;
+    float3 hi = pow((c + 0.055) / 1.055, float3(2.4));
+    return select(hi, lo, c <= float3(0.04045));
 }
 
 #endif

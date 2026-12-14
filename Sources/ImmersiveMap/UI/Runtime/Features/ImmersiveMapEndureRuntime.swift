@@ -134,6 +134,16 @@ final class ImmersiveMapEndureRuntime: EndureRenderSource, @unchecked Sendable {
         controller?.updateGpuMemoryBytes(bytes)
     }
 
+    func reportGpuStats(_ stats: EndureGpuStats) {
+        let controller = lock.withLock { attachedController }
+        controller?.updateGpuStats(stats)
+    }
+
+    func reportEvictedKitModuleKeys(_ evicted: [(key: String, revision: UInt64)]) {
+        let controller = lock.withLock { attachedController }
+        controller?.evictKitModules(evicted)
+    }
+
     func reportModelArchiveReplacedOsmIds(_ ids: Set<UInt64>) {
         let controller = lock.withLock { attachedController }
         controller?.updateModelArchiveReplacedOsmIds(ids)
