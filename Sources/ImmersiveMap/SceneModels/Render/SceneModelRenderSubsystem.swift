@@ -29,6 +29,8 @@ final class SceneModelRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPr
     private let shadowFallbackTexture: MTLTexture
     private let presentationStateStore = SceneModelPresentationStateStore()
     private var jointBuffersByModelId: [UInt64: [JointBufferSlot]] = [:]
+    private var reportedBoundsByModelId: [UInt64: ImmersiveMapSceneModel.Bounds] = [:]
+    private weak var lastBoundsController: ImmersiveMapSceneModelsController?
     private var drawItems: [SceneModelDrawItem] = []
     private var shadowCasterItems: [SceneModelDrawItem] = []
 
@@ -85,6 +87,7 @@ final class SceneModelRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPr
             drawItems = []
             shadowCasterItems = []
             jointBuffersByModelId.removeAll(keepingCapacity: true)
+            reportedBoundsByModelId.removeAll(keepingCapacity: true)
             _ = meshStore.requestMeshes(for: Set<ImmersiveMapSceneModel.Source>())
             frameContext.services.diagnostics.setCounter(.pendingSceneModelMeshes, value: 0)
             return
@@ -101,9 +104,16 @@ final class SceneModelRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPr
         }
 
         let activeController = sceneModelSource.currentSceneModelsController
+        if activeController !== lastBoundsController {
+            reportedBoundsByModelId.removeAll(keepingCapacity: true)
+            lastBoundsController = activeController
+        }
         let presentedIds = Set(presented.map(\.id))
         if jointBuffersByModelId.isEmpty == false {
             jointBuffersByModelId = jointBuffersByModelId.filter { presentedIds.contains($0.key) }
+        }
+        if reportedBoundsByModelId.isEmpty == false {
+            reportedBoundsByModelId = reportedBoundsByModelId.filter { presentedIds.contains($0.key) }
         }
         let groundRelief = frameContext.services.groundRelief
         let slotIndex = frameContext.frameSlotIndex
@@ -122,6 +132,12 @@ final class SceneModelRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPr
         items.reserveCapacity(presented.count)
         for model in presented {
             guard let mesh = readyMeshes[model.source.url] else { continue }
+            let publicBounds = ImmersiveMapSceneModel.Bounds(minimum: mesh.localBounds.minimum,
+                                                             maximum: mesh.localBounds.maximum)
+            if reportedBoundsByModelId[model.id] != publicBounds {
+                reportedBoundsByModelId[model.id] = publicBounds
+                activeController?.updateLocalBounds(publicBounds, for: model.id)
+            }
             var surfaceLiftWorldUnits: Float = 0
             if constants.mode == .flat,
                let relief = groundRelief,

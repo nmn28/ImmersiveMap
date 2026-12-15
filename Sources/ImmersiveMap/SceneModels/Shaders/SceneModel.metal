@@ -67,6 +67,36 @@ struct SceneModelGroundPlane {
     float3 up;
 };
 
+static inline float3 safeNormalize(float3 v, float3 fallback) {
+    float len = length(v);
+    return (len > 1e-6) ? (v / len) : fallback;
+}
+
+// Scale-normalized inverse-transpose normal transform for linear 3x3 matrices.
+// Normalizing columns by maxScale before computing cofactors prevents float32
+// underflow when skinning matrices carry KHR_mesh_quantization scale (~1e-4)
+// or small model scales (~1e-8), while preserving non-uniform scale ratios.
+static inline float3 transformNormalSafe(float3x3 linear, float3 normal, float3 fallback) {
+    float maxScale = max(length(linear[0]), max(length(linear[1]), length(linear[2])));
+    if (maxScale <= 0.0) {
+        return fallback;
+    }
+    float invScale = 1.0 / maxScale;
+    float3 n0 = linear[0] * invScale;
+    float3 n1 = linear[1] * invScale;
+    float3 n2 = linear[2] * invScale;
+    float3x3 cof = float3x3(cross(n1, n2), cross(n2, n0), cross(n0, n1));
+    float det = dot(n0, cof[0]);
+    float3 transformed;
+    if (abs(det) > 1e-6) {
+        float signDet = (det < 0.0) ? -1.0 : 1.0;
+        transformed = signDet * (cof * normal);
+    } else {
+        transformed = float3x3(n0, n1, n2) * normal;
+    }
+    return safeNormalize(transformed, fallback);
+}
+
 vertex SceneModelVertexOut sceneModelVertexShader(SceneModelVertexIn vertexIn [[stage_in]],
                                                   constant Camera& camera [[buffer(1)]],
                                                   constant float4x4& modelMatrix [[buffer(2)]],
@@ -77,7 +107,7 @@ vertex SceneModelVertexOut sceneModelVertexShader(SceneModelVertexIn vertexIn [[
     SceneModelVertexOut out;
     out.position = camera.matrix * worldPosition;
     out.worldPosition = worldPosition.xyz;
-    out.worldNormal = normalize(normalMatrix * vertexIn.normal);
+    out.worldNormal = safeNormalize(normalMatrix * vertexIn.normal, float3(0.0, 0.0, 1.0));
     // Model I/O content (USD, OBJ) authors texture coordinates with a
     // bottom-left origin; Metal samples top-left, so V flips here.
     out.uv = float2(vertexIn.uv.x, 1.0 - vertexIn.uv.y);
@@ -143,16 +173,14 @@ vertex SceneModelVertexOut skinnedSceneModelVertexShader(SkinnedSceneModelVertex
     float4x4 skinMat = computeSkinMatrix(vertexIn.joints, vertexIn.weights, jointMatrices, jointCount);
     float4 skinnedPosition = skinMat * float4(vertexIn.position, 1.0);
     float3x3 skinLinear = float3x3(skinMat[0].xyz, skinMat[1].xyz, skinMat[2].xyz);
-    float3 skinnedNormal = skinLinear * vertexIn.normal;
-    float normalLen = length(skinnedNormal);
-    skinnedNormal = (normalLen > 1e-6) ? (skinnedNormal / normalLen) : float3(0.0, 1.0, 0.0);
+    float3 skinnedNormal = transformNormalSafe(skinLinear, vertexIn.normal, float3(0.0, 1.0, 0.0));
 
     float4 worldPosition = modelMatrix * skinnedPosition;
 
     SceneModelVertexOut out;
     out.position = camera.matrix * worldPosition;
     out.worldPosition = worldPosition.xyz;
-    out.worldNormal = normalize(normalMatrix * skinnedNormal);
+    out.worldNormal = safeNormalize(normalMatrix * skinnedNormal, float3(0.0, 0.0, 1.0));
     out.uv = vertexIn.uv;
     out.groundHeight = dot(worldPosition.xyz - ground.surfacePosition, ground.up);
     return out;

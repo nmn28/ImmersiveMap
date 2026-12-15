@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import Foundation
+import simd
 
 // The `SceneModels` folder: the engine-side model and CPU presentation of 3D
 // models anchored at coordinates, from the public descriptor to the per-frame
@@ -28,6 +29,24 @@ import Foundation
 /// convention: together with the surrounding map geometry the model inflates
 /// by 1/cos(latitude) toward the poles.
 public struct ImmersiveMapSceneModel: Identifiable, Equatable, Sendable {
+    /// Asset-space bounding box of a loaded scene model in asset units (metres,
+    /// before the Y-up to Z-up anchor rotation).
+    public struct Bounds: Equatable, Sendable {
+        public let minimum: SIMD3<Float>
+        public let maximum: SIMD3<Float>
+
+        public init(minimum: SIMD3<Float>, maximum: SIMD3<Float>) {
+            self.minimum = minimum
+            self.maximum = maximum
+        }
+
+        /// Vertical offset in asset units (metres) needed to lift a model whose
+        /// lowest point sits below `y = 0` so its feet rest on the ground surface.
+        public var footOffsetMeters: Float {
+            max(0, -minimum.y)
+        }
+    }
+
     /// Location or in-memory payload of a model asset. Supports local file URLs
     /// (USDZ, OBJ, or skinned GLB) and in-memory `.glb` `Data`. The engine
     /// performs no networking. Models sharing a source share one loaded mesh.

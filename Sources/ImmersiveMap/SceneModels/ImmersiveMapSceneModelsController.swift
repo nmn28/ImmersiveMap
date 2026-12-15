@@ -25,6 +25,7 @@ public final class ImmersiveMapSceneModelsController: @unchecked Sendable {
     private var hasChanges: Bool = false
     private var jointMatricesById: [UInt64: (version: UInt64, floats: [Float])] = [:]
     private var jointMatricesVersion: UInt64 = 0
+    private var localBoundsById: [UInt64: ImmersiveMapSceneModel.Bounds] = [:]
     private var changeHandler: (() -> Void)?
     private weak var changeHandlerOwner: AnyObject?
 
@@ -53,6 +54,7 @@ public final class ImmersiveMapSceneModelsController: @unchecked Sendable {
         cancelledPathAnimationIds.formIntersection(newIds)
         descriptorsBeforePathAnimationById = descriptorsBeforePathAnimationById.filter { newIds.contains($0.key) }
         jointMatricesById = jointMatricesById.filter { newIds.contains($0.key) }
+        localBoundsById = localBoundsById.filter { newIds.contains($0.key) }
         markChangedLocked()
         lock.unlock()
 
@@ -165,6 +167,14 @@ public final class ImmersiveMapSceneModelsController: @unchecked Sendable {
         }
     }
 
+    /// Returns the asset-space bounding box of the loaded mesh for `id`, or
+    /// `nil` until the asset finishes loading on the renderer.
+    public func localBounds(for id: ImmersiveMapSceneModel.ID) -> ImmersiveMapSceneModel.Bounds? {
+        lock.lock()
+        defer { lock.unlock() }
+        return localBoundsById[id]
+    }
+
     /// Flies the model along `path` over `duration` seconds. While the
     /// animation runs the path owns the model's coordinate, altitude and (when
     /// the flags are set) heading and pitch: `move`, `setAltitude` and
@@ -266,6 +276,7 @@ public final class ImmersiveMapSceneModelsController: @unchecked Sendable {
             cancelledPathAnimationIds.remove(id)
             descriptorsBeforePathAnimationById.removeValue(forKey: id)
             jointMatricesById.removeValue(forKey: id)
+            localBoundsById.removeValue(forKey: id)
             if let entry = pathAnimationCompletionsById.removeValue(forKey: id) {
                 droppedCompletions.append(entry.completion)
             }
@@ -292,6 +303,7 @@ public final class ImmersiveMapSceneModelsController: @unchecked Sendable {
         cancelledPathAnimationIds.removeAll(keepingCapacity: true)
         descriptorsBeforePathAnimationById.removeAll(keepingCapacity: true)
         jointMatricesById.removeAll(keepingCapacity: true)
+        localBoundsById.removeAll(keepingCapacity: true)
         let droppedCompletions = pathAnimationCompletionsById.values.map(\.completion)
         pathAnimationCompletionsById.removeAll(keepingCapacity: true)
         markChangedLocked()
@@ -313,6 +325,14 @@ public final class ImmersiveMapSceneModelsController: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return jointMatricesById[id]
+    }
+
+    func updateLocalBounds(_ bounds: ImmersiveMapSceneModel.Bounds, for id: UInt64) {
+        lock.lock()
+        if modelsById[id] != nil, localBoundsById[id] != bounds {
+            localBoundsById[id] = bounds
+        }
+        lock.unlock()
     }
 
     func consumeSnapshot() -> SceneModelsSnapshot? {

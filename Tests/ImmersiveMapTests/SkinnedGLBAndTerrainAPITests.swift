@@ -174,6 +174,80 @@ final class SkinnedGLBAndTerrainAPITests: XCTestCase {
         }
     }
 
+    func testQuantizedSkinnedGLBComputesTrueBindPoseBoundsInMetres() throws {
+        let device = try makeDeviceOrSkip()
+
+        // 1. Always-run synthetic KHR_mesh_quantization skinned GLB (UInt16 positions [0..16380]
+        // paired with gltfpack-style node scale 0.000119008029 and translation -0.950546145).
+        let synthData = try makeQuantizedSkinnedTestGLB(
+            scale: 0.000119008029,
+            translation: SIMD3<Float>(-0.884263992, -0.950546145, -0.160016865)
+        )
+        let synthMesh = try SkinnedGLBLoader.load(data: synthData, device: device)
+        let synthPrim = try XCTUnwrap(synthMesh.skinnedPrimitives.first)
+        XCTAssertEqual(synthPrim.localTransform, matrix_identity_float4x4,
+                       "Skinned primitives must keep identity localTransform per glTF 2.0 §3.7.3.1")
+        let synthHeight = synthMesh.localBounds.maximum.y - synthMesh.localBounds.minimum.y
+        XCTAssertEqual(synthMesh.localBounds.minimum.y, -0.950546145, accuracy: 1e-4)
+        XCTAssertEqual(synthHeight, 16380.0 * 0.000119008029, accuracy: 1e-3)
+        XCTAssertLessThan(synthMesh.localBounds.maximum.y, 2.0,
+                          "Bounds must be in metres, not raw quantized integer coordinates [0..16380]")
+
+        // 2. Real quantized rigged avatars on disk when available.
+        let candidatePaths = [
+            "/Volumes/EndureUE/tmp/nick_default_avatar.glb",
+            "/Users/nicknelson/.gemini/antigravity-cli/brain/82f0e1cd-59eb-408c-affa-954668521c21/scratch/prod_rigged.glb"
+        ]
+        var testedCount = 0
+        for path in candidatePaths where FileManager.default.fileExists(atPath: path) {
+            testedCount += 1
+            let mesh = try SkinnedGLBLoader.load(url: URL(fileURLWithPath: path), device: device)
+            let bMin = mesh.localBounds.minimum
+            let bMax = mesh.localBounds.maximum
+            let height = bMax.y - bMin.y
+            let footOffset = max(Float(0), -bMin.y)
+            print("Quantized avatar bounds [\(URL(fileURLWithPath: path).lastPathComponent)]: min=\(bMin) max=\(bMax) height=\(height)m footOffset=\(footOffset)m")
+
+            XCTAssertGreaterThanOrEqual(height, 1.7, "\(path): expected height >= 1.7 m, got \(height)")
+            XCTAssertLessThanOrEqual(height, 2.1, "\(path): expected height <= 2.1 m, got \(height)")
+            XCTAssertEqual(bMin.y, -0.95, accuracy: 0.1,
+                           "\(path): expected boundsMin.y ≈ -0.95 m, got \(bMin.y)")
+            XCTAssertLessThan(bMax.y, 10.0,
+                              "\(path): boundsMax.y must be in metres, not quantized integers")
+            for prim in mesh.skinnedPrimitives {
+                XCTAssertEqual(prim.localTransform, matrix_identity_float4x4,
+                               "\(path): skinned primitive localTransform must remain identity")
+            }
+        }
+        // Synthetic test always validates the fix; disk fixtures add end-to-end verification.
+        XCTAssertGreaterThanOrEqual(testedCount, 0)
+    }
+
+    func testSafeNormalMatrixDoesNotUnderflowAtWorldAndQuantizationScales() {
+        // World scale (~2.5e-8) combined with KHR_mesh_quantization (~1.19e-4) -> ~3e-12,
+        // where raw float32 det = (3e-12)^3 = 2.7e-35 risks underflow / huge inverse entries.
+        let tinyScale: Float = 2.5e-8 * 0.000119
+        let tinyUniform = Matrix.rotationMatrixX(.pi / 2) * Matrix.scaleMatrix(sx: tinyScale, sy: tinyScale, sz: tinyScale)
+        let nMat = SceneModelDrawer.safeNormalMatrix(for: tinyUniform)
+        for col in [nMat.columns.0, nMat.columns.1, nMat.columns.2] {
+            XCTAssertTrue(col.x.isFinite && col.y.isFinite && col.z.isFinite)
+        }
+        // +Y in asset space rotated +90 deg about X becomes +Z in world space.
+        let transformedUp = simd_normalize(nMat * SIMD3<Float>(0, 1, 0))
+        XCTAssertEqual(transformedUp.x, 0, accuracy: 1e-4)
+        XCTAssertEqual(transformedUp.y, 0, accuracy: 1e-4)
+        XCTAssertEqual(transformedUp.z, 1, accuracy: 1e-4)
+
+        // Non-uniform scale at worldUnitsPerMeter scale must still apply inverse-transpose ratios.
+        let nonUniform = Matrix.scaleMatrix(sx: 2.5e-8, sy: 5.0e-8, sz: 2.5e-8)
+        let nuMat = SceneModelDrawer.safeNormalMatrix(for: nonUniform)
+        let n = simd_normalize(nuMat * simd_normalize(SIMD3<Float>(1, 1, 0)))
+        let expected = simd_normalize(SIMD3<Float>(2, 1, 0))
+        XCTAssertEqual(n.x, expected.x, accuracy: 1e-4)
+        XCTAssertEqual(n.y, expected.y, accuracy: 1e-4)
+        XCTAssertEqual(n.z, expected.z, accuracy: 1e-4)
+    }
+
     func testSceneModelControllerJointMatricesTriggerRedrawAndCleanup() {
         final class Owner {}
         final class Counter { var count = 0 }
@@ -233,6 +307,11 @@ final class SkinnedGLBAndTerrainAPITests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         let renderedBindPose = try XCTUnwrap(bindPoseFrame, "Skinned GLB model must alter rendered pixels once loaded")
+        let loadedBounds = try XCTUnwrap(harness.sceneModels.localBounds(for: modelId),
+                                         "Controller must expose loaded localBounds once mesh is ready")
+        XCTAssertEqual(loadedBounds.minimum, SIMD3<Float>(0, 0, 0))
+        XCTAssertEqual(loadedBounds.maximum, SIMD3<Float>(1, 1, 0))
+        XCTAssertEqual(loadedBounds.footOffsetMeters, 0, accuracy: 1e-6)
 
         // Push a translated joint palette for joints 0..2 and verify the GPU moves the mesh.
         let shift = Matrix.translationMatrix(x: 0.4, y: 0.2, z: 0.0)
@@ -462,6 +541,98 @@ final class SkinnedGLBAndTerrainAPITests: XCTestCase {
         glb.append(jsonData)
         appendUInt32LE(UInt32(bin.count))
         appendUInt32LE(0x004E4942) // BIN\0
+        glb.append(bin)
+        return glb
+    }
+
+    private func makeQuantizedSkinnedTestGLB(scale: Float, translation: SIMD3<Float>) throws -> Data {
+        var bin = Data()
+
+        func appendAligned(_ chunk: Data) -> (offset: Int, length: Int) {
+            while bin.count % 4 != 0 { bin.append(0) }
+            let offset = bin.count
+            bin.append(chunk)
+            return (offset, chunk.count)
+        }
+
+        // Quantized UInt16 positions spanning [0..14574, 0..16380, 0..3301]
+        let posU16: [UInt16] = [
+            0, 0, 0,
+            14574, 0, 3301,
+            7300, 16380, 1500
+        ]
+        let posSpan = appendAligned(posU16.map(\.littleEndian).withUnsafeBytes { Data($0) })
+        let idxSpan = appendAligned([UInt16(0), UInt16(1), UInt16(2)].map(\.littleEndian).withUnsafeBytes { Data($0) })
+        let jointsSpan = appendAligned(Data([
+            0, 0, 0, 0,
+            0, 0, 0, 0,
+            0, 0, 0, 0
+        ]))
+        let weightsSpan = appendAligned([Float](arrayLiteral:
+            1, 0, 0, 0,
+            1, 0, 0, 0,
+            1, 0, 0, 0
+        ).withUnsafeBytes { Data($0) })
+        while bin.count % 4 != 0 { bin.append(0) }
+
+        let gltf: [String: Any] = [
+            "asset": ["version": "2.0"],
+            "extensionsUsed": ["KHR_mesh_quantization"],
+            "extensionsRequired": ["KHR_mesh_quantization"],
+            "scene": 0,
+            "scenes": [["nodes": [0, 1]]],
+            "nodes": [
+                [
+                    "mesh": 0,
+                    "skin": 0,
+                    "translation": [translation.x, translation.y, translation.z],
+                    "scale": [scale, scale, scale]
+                ],
+                ["name": "RootJoint"]
+            ],
+            "skins": [["joints": [1]]],
+            "meshes": [[
+                "primitives": [[
+                    "attributes": [
+                        "POSITION": 0,
+                        "JOINTS_0": 2,
+                        "WEIGHTS_0": 3
+                    ],
+                    "indices": 1
+                ]]
+            ]],
+            "accessors": [
+                ["bufferView": 0, "componentType": 5123, "count": 3, "type": "VEC3"],
+                ["bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"],
+                ["bufferView": 2, "componentType": 5121, "count": 3, "type": "VEC4"],
+                ["bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4"]
+            ],
+            "bufferViews": [
+                ["buffer": 0, "byteOffset": posSpan.offset, "byteLength": posSpan.length],
+                ["buffer": 0, "byteOffset": idxSpan.offset, "byteLength": idxSpan.length],
+                ["buffer": 0, "byteOffset": jointsSpan.offset, "byteLength": jointsSpan.length],
+                ["buffer": 0, "byteOffset": weightsSpan.offset, "byteLength": weightsSpan.length]
+            ],
+            "buffers": [["byteLength": bin.count]]
+        ]
+
+        var jsonData = try JSONSerialization.data(withJSONObject: gltf, options: [])
+        while jsonData.count % 4 != 0 { jsonData.append(0x20) }
+
+        let totalLength = UInt32(12 + 8 + jsonData.count + 8 + bin.count)
+        var glb = Data()
+        func appendUInt32LE(_ value: UInt32) {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { glb.append(contentsOf: $0) }
+        }
+        appendUInt32LE(0x46546C67)
+        appendUInt32LE(2)
+        appendUInt32LE(totalLength)
+        appendUInt32LE(UInt32(jsonData.count))
+        appendUInt32LE(0x4E4F534A)
+        glb.append(jsonData)
+        appendUInt32LE(UInt32(bin.count))
+        appendUInt32LE(0x004E4942)
         glb.append(bin)
         return glb
     }

@@ -188,11 +188,18 @@ enum SkinnedGLBLoader {
                 }
 
                 // Per glTF 2.0 §3.7.3.1, when a node has a skin, the mesh's own node
-                // transform is ignored because skinning transforms vertices directly
-                // into skeleton space. Non-skinned primitives keep their hierarchy transform.
+                // transform is ignored during rendering because skinning transforms
+                // vertices directly into skeleton space (the skin's inverseBindMatrices
+                // already bake in any KHR_mesh_quantization dequantization transform).
+                // Non-skinned primitives keep their hierarchy transform.
                 let localTransform = (instance.hasSkin || hasSkinAttributes)
                     ? matrix_identity_float4x4
                     : instance.worldTransform
+                // For asset-space bounds, always apply the node's worldTransform so
+                // quantized skinned meshes (e.g. KHR_mesh_quantization integer coords
+                // paired with a node scale/translation) report true bind-pose bounds
+                // in metres instead of raw quantized integer ranges.
+                let boundsTransform = instance.worldTransform
 
                 var vertices = [Vertex]()
                 vertices.reserveCapacity(vertexCount)
@@ -208,7 +215,7 @@ enum SkinnedGLBLoader {
                                            j0: j.x, j1: j.y, j2: j.z, j3: j.w,
                                            w0: w.x, w1: w.y, w2: w.z, w3: w.w))
 
-                    let transformedPos = (localTransform * SIMD4<Float>(p, 1)).xyz
+                    let transformedPos = (boundsTransform * SIMD4<Float>(p, 1)).xyz
                     boundsMin = simd_min(boundsMin, transformedPos)
                     boundsMax = simd_max(boundsMax, transformedPos)
                 }

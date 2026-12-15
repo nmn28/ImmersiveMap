@@ -175,6 +175,32 @@ enum SceneModelDrawer {
         renderEncoder.setDepthStencilState(depthDisabledState)
     }
 
+    /// Scale-normalized inverse-transpose of the upper-left 3x3 of `modelMatrix`.
+    /// Normalizing out the largest column length before computing cofactors keeps
+    /// the determinant and matrix entries near O(1) even when `worldUnitsPerMeter`
+    /// is ~2.5e-8 (or combined with a KHR_mesh_quantization scale of ~1e-4),
+    /// preventing float32 underflow in `inverse` and overflow in shader `normalize()`.
+    static func safeNormalMatrix(for modelMatrix: matrix_float4x4) -> simd_float3x3 {
+        let c0 = modelMatrix.columns.0.xyz
+        let c1 = modelMatrix.columns.1.xyz
+        let c2 = modelMatrix.columns.2.xyz
+        let maxScale = max(simd_length(c0), max(simd_length(c1), simd_length(c2)))
+        guard maxScale > 0, maxScale.isFinite else {
+            return matrix_identity_float3x3
+        }
+        let invScale = 1.0 / maxScale
+        let n0 = c0 * invScale
+        let n1 = c1 * invScale
+        let n2 = c2 * invScale
+        let cof = simd_float3x3(simd_cross(n1, n2), simd_cross(n2, n0), simd_cross(n0, n1))
+        let det = simd_dot(n0, cof.columns.0)
+        guard abs(det) > 1e-6, det.isFinite else {
+            return simd_float3x3(n0, n1, n2)
+        }
+        let invDet = 1.0 / det
+        return simd_float3x3(cof.columns.0 * invDet, cof.columns.1 * invDet, cof.columns.2 * invDet)
+    }
+
     /// Every submesh of the item under the pipeline and state already set.
     /// The materials are bound for the colour pipelines and skipped for the
     /// footprint pipeline, which has no fragment function.
@@ -185,11 +211,8 @@ enum SceneModelDrawer {
         for (meshIndex, mesh) in item.mesh.meshes.enumerated() {
             var modelMatrix = item.modelMatrix * item.mesh.localTransforms[meshIndex]
             // Asset node transforms may carry non-uniform scale, so normals
-            // use the inverse-transpose rather than the plain upper 3x3.
-            let linear = simd_float3x3(modelMatrix.columns.0.xyz,
-                                       modelMatrix.columns.1.xyz,
-                                       modelMatrix.columns.2.xyz)
-            var normalMatrix = linear.inverse.transpose
+            // use the scale-normalized inverse-transpose rather than the plain upper 3x3.
+            var normalMatrix = safeNormalMatrix(for: modelMatrix)
             renderEncoder.setVertexBytes(&modelMatrix, length: MemoryLayout<matrix_float4x4>.stride, index: 2)
             renderEncoder.setVertexBytes(&normalMatrix, length: MemoryLayout<simd_float3x3>.stride, index: 3)
 
@@ -237,10 +260,7 @@ enum SceneModelDrawer {
                                                 respectDoubleSided: Bool) {
         for primitive in item.mesh.skinnedPrimitives {
             var modelMatrix = item.modelMatrix * primitive.localTransform
-            let linear = simd_float3x3(modelMatrix.columns.0.xyz,
-                                       modelMatrix.columns.1.xyz,
-                                       modelMatrix.columns.2.xyz)
-            var normalMatrix = linear.inverse.transpose
+            var normalMatrix = safeNormalMatrix(for: modelMatrix)
             renderEncoder.setVertexBytes(&modelMatrix, length: MemoryLayout<matrix_float4x4>.stride, index: 2)
             renderEncoder.setVertexBytes(&normalMatrix, length: MemoryLayout<simd_float3x3>.stride, index: 3)
             renderEncoder.setVertexBuffer(primitive.vertexBuffer, offset: 0, index: 0)
