@@ -97,16 +97,36 @@ static inline float3 endureWaveCascade(float2 xz, float2 dir, float freq, float 
 }
 
 vertex EndureWaterVertexOut endureWaterVertex(EndureWaterVertexIn in [[stage_in]],
-                                              constant EndureTileTransformUniforms& tile [[buffer(1)]]) {
+                                              constant EndureTileTransformUniforms& tile [[buffer(1)]],
+                                              constant Camera& camera [[buffer(2)]],
+                                              constant EndureWaterReliefUniforms& relief [[buffer(3)]],
+                                              texture2d<float> reliefHeights [[texture(0)]],
+                                              sampler reliefSampler [[sampler(0)]]) {
+    float4 wp = tile.modelToWorld * float4(in.pos, 1.0);
+    float liftWorldZ = 0.0;
+    if (relief.frame.z > 0.0001 && relief.frame.x > 0.0) {
+        float tileSizeM = max(relief.subrect.w, 1.0);
+        float2 tileUV = saturate(float2(in.pos.x / tileSizeM, 1.0 - in.pos.z / tileSizeM));
+        float2 texUV = relief.subrect.xy + tileUV * relief.subrect.z;
+        float rawM = reliefHeights.sample(reliefSampler, texUV, level(0.0)).r;
+        int wMat = int(in.materialId + 0.5);
+        bool isOcean = (wMat == 40 || wMat == 41);
+        float groundM = isOcean ? max(rawM, 0.0) : rawM;
+        float clearanceM = isOcean ? 0.58 : 0.30;
+        float tileU = relief.frame.w > 0.0 ? relief.frame.w : tile.modelToWorld[0].x;
+        liftWorldZ = (groundM - relief.frame.y) * relief.frame.z * relief.frame.x + clearanceM * tileU;
+        wp.z += liftWorldZ;
+    }
+
     EndureWaterVertexOut out;
-    out.position = tile.mvp * float4(in.pos, 1.0);
-    out.localPos = in.pos;
-    out.worldPos = (tile.modelToWorld * float4(in.pos, 1.0)).xyz;
+    out.position = camera.matrix * wp;
+    out.localPos = float3(in.pos.x, in.pos.y + liftWorldZ * tile.cameraLocalPos.w, in.pos.z);
+    out.worldPos = wp.xyz;
     out.worldMeters = in.pos + tile.tileWorldOffset.xyz;
     out.baseNormal = normalize(in.normal);
     out.baseColor = in.color;
     out.materialId = in.materialId;
-    out.camDistM = length(in.pos - tile.cameraLocalPos.xyz);
+    out.camDistM = length(wp.xyz - camera.eye) * tile.cameraLocalPos.w;
     return out;
 }
 

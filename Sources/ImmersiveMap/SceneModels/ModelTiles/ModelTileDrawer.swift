@@ -11,7 +11,9 @@ struct ModelTileLightingUniform: Equatable {
     var nightFactor: Float
     var landmarkUplight: Float
     var isLandmark: Float
-    var pad: Float = 0
+    /// World-Z clip plane for rising tiles (`kModelTileClipsBelowGround`), lifted
+    /// to match the active displacement terrain surface (`0` when relief is off).
+    var groundClipZ: Float = 0
 }
 
 /// One model tile, placed for the frame and ready to encode.
@@ -28,6 +30,8 @@ struct ModelTileDrawItem {
     /// When true, only the tile's `landmarkIndexRanges` are drawn (used for
     /// long-range coarsest-LOD horizon landmarks beyond the near-field view).
     var landmarksOnly = false
+    /// World-Z terrain lift of the ground under this tile for below-ground rise clipping.
+    var groundClipZ: Float = 0
 }
 
 enum ModelTileDrawer {
@@ -108,6 +112,7 @@ enum ModelTileDrawer {
 
         bind(item, renderEncoder: renderEncoder, withTextures: true)
         if hasRegular {
+            regularLighting.groundClipZ = item.groundClipZ
             renderEncoder.setFragmentBytes(&regularLighting,
                                            length: MemoryLayout<ModelTileLightingUniform>.stride,
                                            index: ModelTileLightingUniform.bufferIndex)
@@ -120,6 +125,7 @@ enum ModelTileDrawer {
             }
         }
         if hasLandmarks {
+            landmarkLighting.groundClipZ = item.groundClipZ
             renderEncoder.setFragmentBytes(&landmarkLighting,
                                            length: MemoryLayout<ModelTileLightingUniform>.stride,
                                            index: ModelTileLightingUniform.bufferIndex)

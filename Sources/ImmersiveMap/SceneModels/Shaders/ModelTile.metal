@@ -88,7 +88,7 @@ struct ModelTileLighting {
     float nightFactor;
     float landmarkUplight;
     float isLandmark;
-    float _pad;
+    float groundClipZ;
 };
 
 // No analytic lighting, matching the building extrusion and the scene
@@ -103,7 +103,7 @@ fragment half4 modelTileFragmentShader(ModelTileVertexOut in [[stage_in]],
                                        texture2d_array<half> baseColorTextures [[texture(0)]],
                                        depth2d_array<float> shadowMap [[texture(1)]],
                                        sampler baseColorSampler [[sampler(0)]]) {
-    if (kModelTileClipsBelowGround && in.worldPosition.z < 0.0) {
+    if (kModelTileClipsBelowGround && in.worldPosition.z < lighting.groundClipZ) {
         discard_fragment();
     }
     half4 base = baseColorTextures.sample(baseColorSampler, in.uv, in.layer);

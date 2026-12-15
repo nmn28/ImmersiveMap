@@ -16,7 +16,30 @@ struct EndureProceduralBuildingTilePayload: Sendable {
     let opaqueIndices: Data
     let contactIndices: Data
     let buildingPickSpans: [EndureBuildingPickSpan]
+    let buildingAnchors: [Float]
     let revision: UInt64
+
+    init(key: String,
+         tile: Tile,
+         tileLat: Double,
+         tileLng: Double,
+         vertices: Data,
+         opaqueIndices: Data,
+         contactIndices: Data,
+         buildingPickSpans: [EndureBuildingPickSpan],
+         buildingAnchors: [Float] = [],
+         revision: UInt64) {
+        self.key = key
+        self.tile = tile
+        self.tileLat = tileLat
+        self.tileLng = tileLng
+        self.vertices = vertices
+        self.opaqueIndices = opaqueIndices
+        self.contactIndices = contactIndices
+        self.buildingPickSpans = buildingPickSpans
+        self.buildingAnchors = buildingAnchors
+        self.revision = revision
+    }
 }
 
 struct EndureWaterTilePayload: Sendable {
@@ -200,6 +223,32 @@ struct EndurePickFrameState: Sendable {
     let reliefDatumMetres: Float
     let reliefStrength: Float
     let reliefUnitsPerMetre: Float
+    let buildingUpperLiftsByTile: [String: [Float]]
+    let propGroundMetersByBatch: [String: [Float]]
+
+    init(projectionView: simd_float4x4,
+         inverseProjectionView: simd_float4x4,
+         cameraEyeWorld: SIMD3<Float>,
+         flatRenderPan: SIMD2<Double>,
+         renderMapSize: Double,
+         isFlatMode: Bool,
+         reliefDatumMetres: Float,
+         reliefStrength: Float,
+         reliefUnitsPerMetre: Float,
+         buildingUpperLiftsByTile: [String: [Float]] = [:],
+         propGroundMetersByBatch: [String: [Float]] = [:]) {
+        self.projectionView = projectionView
+        self.inverseProjectionView = inverseProjectionView
+        self.cameraEyeWorld = cameraEyeWorld
+        self.flatRenderPan = flatRenderPan
+        self.renderMapSize = renderMapSize
+        self.isFlatMode = isFlatMode
+        self.reliefDatumMetres = reliefDatumMetres
+        self.reliefStrength = reliefStrength
+        self.reliefUnitsPerMetre = reliefUnitsPerMetre
+        self.buildingUpperLiftsByTile = buildingUpperLiftsByTile
+        self.propGroundMetersByBatch = propGroundMetersByBatch
+    }
 }
 
 // MARK: - Public Controller
@@ -295,7 +344,8 @@ private final class EndureControllerStateBox: @unchecked Sendable {
                             vertices: Data,
                             opaqueIndices: Data,
                             contactIndices: Data,
-                            buildingPickSpans: [EndureBuildingPickSpan]) {
+                            buildingPickSpans: [EndureBuildingPickSpan],
+                            buildingAnchors: [Float] = []) {
         lock.withLock {
             revisionCounter &+= 1
             buildingTiles[key] = EndureProceduralBuildingTilePayload(
@@ -307,6 +357,7 @@ private final class EndureControllerStateBox: @unchecked Sendable {
                 opaqueIndices: opaqueIndices,
                 contactIndices: contactIndices,
                 buildingPickSpans: buildingPickSpans,
+                buildingAnchors: buildingAnchors,
                 revision: revisionCounter
             )
             snapshotVersion &+= 1
@@ -891,7 +942,8 @@ public final class ImmersiveMapEndureController {
                                              vertices: Data,
                                              opaqueIndices: Data,
                                              contactIndices: Data,
-                                             buildingPickSpans: [EndureBuildingPickSpan]) {
+                                             buildingPickSpans: [EndureBuildingPickSpan],
+                                             buildingAnchors: [Float] = []) {
         stateBox.upsertBuildingTile(key: key,
                                     tile: Tile(x: tileX, y: tileY, z: tileZ),
                                     tileLat: tileLat,
@@ -899,7 +951,8 @@ public final class ImmersiveMapEndureController {
                                     vertices: vertices,
                                     opaqueIndices: opaqueIndices,
                                     contactIndices: contactIndices,
-                                    buildingPickSpans: buildingPickSpans)
+                                    buildingPickSpans: buildingPickSpans,
+                                    buildingAnchors: buildingAnchors)
         notifyStateChanged()
     }
 

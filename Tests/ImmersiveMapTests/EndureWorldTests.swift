@@ -37,6 +37,8 @@ final class EndureWorldTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<EndureKitTileInstance>.alignment, 16)
         XCTAssertEqual(MemoryLayout<EndureKitTileUniform>.stride, 80)
         XCTAssertEqual(MemoryLayout<EndureKitTileUniform>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<EndureReliefLiftUniforms>.stride, 32)
+        XCTAssertEqual(MemoryLayout<EndureReliefLiftUniforms>.alignment, 16)
     }
 
     // MARK: - 2. ReplacedBuildings Suppression & No-Double-Buildings Tests
@@ -450,9 +452,16 @@ final class EndureWorldTests: XCTestCase {
         enc.setFragmentBytes(&groundFogUniform, length: MemoryLayout<GroundFogUniform>.stride, index: 12)
 
         // Draw procedural building (basement + upper facade)
+        var camera = CameraUniform(matrix: ortho, eye: SIMD3<Float>(0, -20, 2), padding: 0)
+        var disabledRelief = EndureReliefLiftUniforms.disabled
         enc.setRenderPipelineState(resources.buildingPipeline)
         enc.setVertexBuffer(bldgVB, offset: 0, index: 0)
         enc.setVertexBytes(&tileTransform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
+        enc.setVertexBytes(&camera, length: MemoryLayout<CameraUniform>.stride, index: 2)
+        enc.setVertexBytes(&disabledRelief, length: MemoryLayout<EndureReliefLiftUniforms>.stride, index: 3)
+        enc.setVertexBuffer(resources.fallbackBuildingLiftBuffer, offset: 0, index: 4)
+        enc.setVertexTexture(resources.fallbackReliefTexture, index: 0)
+        enc.setVertexSamplerState(resources.reliefSampler, index: 0)
         enc.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
         enc.setFragmentBytes(&tileTransform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
         enc.setFragmentBytes(&shadowUniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
@@ -476,6 +485,10 @@ final class EndureWorldTests: XCTestCase {
         enc.setRenderPipelineState(resources.waterPipeline)
         enc.setVertexBuffer(waterVB, offset: 0, index: 0)
         enc.setVertexBytes(&tileTransform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
+        enc.setVertexBytes(&camera, length: MemoryLayout<CameraUniform>.stride, index: 2)
+        enc.setVertexBytes(&disabledRelief, length: MemoryLayout<EndureWaterReliefUniforms>.stride, index: 3)
+        enc.setVertexTexture(resources.fallbackReliefTexture, index: 0)
+        enc.setVertexSamplerState(resources.reliefSampler, index: 0)
         enc.setFragmentTexture(shadowFallback, index: 0)
         enc.drawIndexedPrimitives(type: .triangle, indexCount: propIndices.count, indexType: .uint32, indexBuffer: waterIB, indexBufferOffset: 0)
 
@@ -716,10 +729,14 @@ final class EndureWorldTests: XCTestCase {
         enc.setCullMode(.none)
         enc.setDepthStencilState(resources.surfaceMaskState)
         enc.setStencilReferenceValue(TileSourceStencilPriority.surfaceMaskBit)
+        var disabledKitRelief = EndureKitReliefUniforms.disabled
         enc.setVertexBuffer(packed.buffer, offset: packed.layout.vertexOffset, index: 0)
         enc.setVertexBytes(&camera, length: MemoryLayout<CameraUniform>.stride, index: 1)
         enc.setVertexBytes(&tileUniform, length: MemoryLayout<EndureKitTileUniform>.stride, index: 2)
         enc.setVertexBuffer(instBuf, offset: 0, index: 3)
+        enc.setVertexBytes(&disabledKitRelief, length: MemoryLayout<EndureKitReliefUniforms>.stride, index: 4)
+        enc.setVertexTexture(resources.fallbackReliefTexture, index: 0)
+        enc.setVertexSamplerState(resources.reliefSampler, index: 0)
         enc.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
         enc.setFragmentBytes(&shadowUniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
         enc.setFragmentBytes(&groundFogUniform, length: MemoryLayout<GroundFogUniform>.stride, index: 12)
@@ -1247,10 +1264,14 @@ final class EndureWorldTests: XCTestCase {
         enc.setDepthStencilState(resources.surfaceMaskState)
         enc.setStencilReferenceValue(TileSourceStencilPriority.surfaceMaskBit)
         enc.setRenderPipelineState(resources.kitTilePipeline)
+        var disabledKitRelief = EndureKitReliefUniforms.disabled
         enc.setVertexBuffer(packed.buffer, offset: packed.layout.vertexOffset, index: 0)
         enc.setVertexBytes(&camera, length: MemoryLayout<CameraUniform>.stride, index: 1)
         enc.setVertexBytes(&tileUniform, length: MemoryLayout<EndureKitTileUniform>.stride, index: 2)
         enc.setVertexBuffer(instBuf, offset: MemoryLayout<EndureKitTileInstance>.stride, index: 3)
+        enc.setVertexBytes(&disabledKitRelief, length: MemoryLayout<EndureKitReliefUniforms>.stride, index: 4)
+        enc.setVertexTexture(resources.fallbackReliefTexture, index: 0)
+        enc.setVertexSamplerState(resources.reliefSampler, index: 0)
         enc.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
         enc.setFragmentBytes(&shadowUniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
         enc.setFragmentBytes(&groundFogUniform, length: MemoryLayout<GroundFogUniform>.stride, index: 12)

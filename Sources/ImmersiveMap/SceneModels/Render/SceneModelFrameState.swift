@@ -134,6 +134,18 @@ struct ReplacedBuildings: Equatable {
     }
 }
 
+/// Cache-invalidation signature for Endure shadow casters (procedural buildings,
+/// pack-building kits, and lifted model tiles): includes terrain version, datum,
+/// relief strength, world scale, and active caster identity hash so shadow maps
+/// re-render whenever terrain lifts change.
+struct EndureShadowSignature: Equatable {
+    let reliefVersion: UInt64
+    let datumMetres: Float
+    let strength: Float
+    let worldUnitsPerMetre: Float
+    let castersHash: Int
+}
+
 struct SceneModelFrameState {
     static let empty = SceneModelFrameState(hasActiveAnimations: false,
                                             hasShadowCasters: false,
@@ -151,6 +163,8 @@ struct SceneModelFrameState {
     /// The casters that never move, the models of the model tiles. The
     /// shadow map is rendered again when this set changes.
     var staticShadowCasters: Set<StaticModelCasterKey> = []
+    /// Endure & lifted-caster shadow reuse signature (`relief.version + datumMetres + strength`).
+    var endureShadowSignature: EndureShadowSignature? = nil
     /// The map's own buildings this frame leaves out (`TileBuildingRange`):
     /// a model drawn this frame stands in for each, and lists its
     /// building's outline and parts one by one. A building is named only

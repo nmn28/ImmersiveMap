@@ -41,6 +41,12 @@ struct EndureSharedResources: SharedGPUResources {
     let fallbackFacadeTexture: MTLTexture
     /// 1x1 white sRGB fallback texture bound when a kit palette has not been uploaded yet.
     let fallbackKitPaletteTexture: MTLTexture
+    /// 1x1 zero R16Float fallback texture bound to vertex `reliefHeights` when relief is off or pending.
+    let fallbackReliefTexture: MTLTexture
+    /// Single zero `(upperLiftM, baseLiftM)` fallback buffer bound when a tile has no per-building lifts.
+    let fallbackBuildingLiftBuffer: MTLBuffer
+    /// Linear clamp-to-edge normalized sampler for vertex `reliefHeights` sampling.
+    let reliefSampler: MTLSamplerState
 
     static func make(_ build: SharedGPUResourceBuild) -> EndureSharedResources {
         let device = build.device
@@ -209,6 +215,22 @@ struct EndureSharedResources: SharedGPUResources {
                                                              width: 1,
                                                              height: 1,
                                                              label: "EndureFallbackKitPalette")!
+        let fallbackReliefTexture = makeZeroR16FloatTexture(device: device, label: "EndureFallbackRelief")
+        var zeroLift = SIMD2<Float>(0, 0)
+        let fallbackBuildingLiftBuffer = device.makeBuffer(
+            bytes: &zeroLift,
+            length: MemoryLayout<SIMD2<Float>>.stride,
+            options: .storageModeShared
+        )!
+        fallbackBuildingLiftBuffer.label = "EndureFallbackBuildingLift"
+        let reliefSamplerDesc = MTLSamplerDescriptor()
+        reliefSamplerDesc.minFilter = .linear
+        reliefSamplerDesc.magFilter = .linear
+        reliefSamplerDesc.mipFilter = .notMipmapped
+        reliefSamplerDesc.sAddressMode = .clampToEdge
+        reliefSamplerDesc.tAddressMode = .clampToEdge
+        reliefSamplerDesc.normalizedCoordinates = true
+        let reliefSampler = device.makeSamplerState(descriptor: reliefSamplerDesc)!
 
         return EndureSharedResources(
             buildingPipeline: buildingPipeline,
@@ -234,7 +256,10 @@ struct EndureSharedResources: SharedGPUResources {
             shadowDepthState: shadowDepthState,
             fallbackWhiteTexture: fallbackWhiteTexture,
             fallbackFacadeTexture: fallbackFacadeTexture,
-            fallbackKitPaletteTexture: fallbackKitPaletteTexture
+            fallbackKitPaletteTexture: fallbackKitPaletteTexture,
+            fallbackReliefTexture: fallbackReliefTexture,
+            fallbackBuildingLiftBuffer: fallbackBuildingLiftBuffer,
+            reliefSampler: reliefSampler
         )
     }
 
@@ -300,6 +325,25 @@ struct EndureSharedResources: SharedGPUResources {
                         mipmapLevel: 0,
                         withBytes: base,
                         bytesPerRow: width * 4)
+        }
+        return tex
+    }
+
+    static func makeZeroR16FloatTexture(device: MTLDevice, label: String) -> MTLTexture {
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float,
+                                                            width: 1,
+                                                            height: 1,
+                                                            mipmapped: false)
+        desc.usage = [.shaderRead]
+        desc.storageMode = .shared
+        let tex = device.makeTexture(descriptor: desc)!
+        tex.label = label
+        var zeroHalf: UInt16 = 0
+        withUnsafeBytes(of: &zeroHalf) { raw in
+            tex.replace(region: MTLRegionMake2D(0, 0, 1, 1),
+                        mipmapLevel: 0,
+                        withBytes: raw.baseAddress!,
+                        bytesPerRow: 2)
         }
         return tex
     }

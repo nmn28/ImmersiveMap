@@ -108,10 +108,27 @@ struct GroundReliefFrame {
         store.terrainZoom(forTargetZoom: zoom)
     }
 
+    /// The terrain tile a source drawn in a ring of `targetZoom` displaces
+    /// its grid by (`GroundReliefStore.displacementSource`).
+    func displacementSource(for tile: Tile, targetZoom: Int) -> Tile {
+        store.displacementSource(for: tile, targetZoom: targetZoom)
+    }
+
     /// What the mountains' shadow is drawn from, nil while they cast
     /// nothing.
     var shadowSignature: ShadowSignature? {
         guard castsShadows else { return nil }
+        return ShadowSignature(version: store.version,
+                               strength: strength,
+                               worldUnitsPerMetre: worldUnitsPerMetre,
+                               datumMetres: datumMetres)
+    }
+
+    /// Terrain signature for lifted casters (Endure buildings/kits/props and
+    /// model tiles): non-nil whenever ground relief is active, regardless of
+    /// whether mountains themselves cast shadows (`castsShadows`).
+    var liftShadowSignature: ShadowSignature? {
+        guard isActive else { return nil }
         return ShadowSignature(version: store.version,
                                strength: strength,
                                worldUnitsPerMetre: worldUnitsPerMetre,

@@ -81,6 +81,23 @@ struct EndureKitTileUniform {
     var originAndScale: SIMD4<Float>
 }
 
+/// Swift mirror of `EndureReliefLiftUniforms` in `EndureUniforms.h` (32 bytes, 16-byte aligned).
+/// Shared across procedural buildings, contact rings, kit tiles, and water tiles.
+struct EndureReliefLiftUniforms: Equatable, Sendable {
+    /// `(worldUnitsPerMetre, datumMetres, strength, liftCountOrTileU)`.
+    var frame: SIMD4<Float>
+    /// `(originX, originY, scale, tileSizeM)` inside the bound `R16Float` displacement texture.
+    var subrect: SIMD4<Float>
+
+    static let disabled = EndureReliefLiftUniforms(
+        frame: SIMD4<Float>(0, 0, 0, 0),
+        subrect: SIMD4<Float>(0, 0, 1, 1)
+    )
+}
+
+typealias EndureKitReliefUniforms = EndureReliefLiftUniforms
+typealias EndureWaterReliefUniforms = EndureReliefLiftUniforms
+
 // MARK: - Packed GPU Vertex & Instance Structs (matched in EndureUniforms.h)
 
 /// Swift mirror of `EndureBuildingVertex` in `EndureUniforms.h` (56 bytes, 14 floats).

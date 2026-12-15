@@ -79,21 +79,76 @@ struct EndureContactVertexOut {
 
 // MARK: - Shadow Caster Entry Point (Engine 2-Cascade CSM)
 
+static inline float endureBuildingLiftWorldZ(float3 localPos,
+                                             float buildingOrdinal,
+                                             constant EndureReliefLiftUniforms& liftUniform,
+                                             device const float2* buildingLifts,
+                                             texture2d<float> reliefHeights,
+                                             sampler reliefSampler,
+                                             thread float& outBasementDelta) {
+    outBasementDelta = 0.0;
+    if (liftUniform.frame.z <= 0.0001 || liftUniform.frame.x <= 0.0) {
+        return 0.0;
+    }
+    bool isBase = localPos.y <= 0.01;
+    float liftM;
+    if (liftUniform.frame.w >= 0.5) {
+        uint count = uint(liftUniform.frame.w + 0.5);
+        uint ord = min(uint(max(buildingOrdinal, 0.0) + 0.5), count - 1u);
+        float2 lift = buildingLifts[ord];
+        liftM = isBase ? lift.y : lift.x;
+        outBasementDelta = lift.x - lift.y;
+    } else {
+        float tileSizeM = max(liftUniform.subrect.w, 1.0);
+        float2 tileUV = saturate(float2(localPos.x / tileSizeM, 1.0 - localPos.z / tileSizeM));
+        float2 texUV = liftUniform.subrect.xy + tileUV * liftUniform.subrect.z;
+        liftM = reliefHeights.sample(reliefSampler, texUV, level(0.0)).r;
+    }
+    return (liftM - liftUniform.frame.y) * liftUniform.frame.z * liftUniform.frame.x;
+}
+
 vertex float4 endureBuildingShadowVertex(EndureBuildingVertexIn in [[stage_in]],
                                          constant ShadowCasterMatrices& casters [[buffer(1)]],
-                                         constant EndureTileTransformUniforms& tile [[buffer(2)]]) {
+                                         constant EndureTileTransformUniforms& tile [[buffer(2)]],
+                                         constant EndureReliefLiftUniforms& liftUniform [[buffer(3)]],
+                                         device const float2* buildingLifts [[buffer(4)]],
+                                         texture2d<float> reliefHeights [[texture(0)]],
+                                         sampler reliefSampler [[sampler(0)]]) {
     float4 worldPos = tile.modelToWorld * float4(in.pos, 1.0);
+    float basementDelta = 0.0;
+    worldPos.z += endureBuildingLiftWorldZ(in.pos,
+                                           in.seedFacade.w,
+                                           liftUniform,
+                                           buildingLifts,
+                                           reliefHeights,
+                                           reliefSampler,
+                                           basementDelta);
     return casters.lightProjectionView * worldPos;
 }
 
 // MARK: - Main Building Vertex & Fragment
 
 vertex EndureBuildingVertexOut endureBuildingVertex(EndureBuildingVertexIn in [[stage_in]],
-                                                    constant EndureTileTransformUniforms& tile [[buffer(1)]]) {
+                                                    constant EndureTileTransformUniforms& tile [[buffer(1)]],
+                                                    constant Camera& camera [[buffer(2)]],
+                                                    constant EndureReliefLiftUniforms& liftUniform [[buffer(3)]],
+                                                    device const float2* buildingLifts [[buffer(4)]],
+                                                    texture2d<float> reliefHeights [[texture(0)]],
+                                                    sampler reliefSampler [[sampler(0)]]) {
     EndureBuildingVertexOut out;
-    out.position = tile.mvp * float4(in.pos, 1.0);
-    out.localPos = in.pos;
     float4 wp = tile.modelToWorld * float4(in.pos, 1.0);
+    float basementDelta = 0.0;
+    float liftWorldZ = endureBuildingLiftWorldZ(in.pos,
+                                                in.seedFacade.w,
+                                                liftUniform,
+                                                buildingLifts,
+                                                reliefHeights,
+                                                reliefSampler,
+                                                basementDelta);
+    wp.z += liftWorldZ;
+
+    out.position = camera.matrix * wp;
+    out.localPos = float3(in.pos.x, in.pos.y + liftWorldZ * tile.cameraLocalPos.w, in.pos.z);
     out.worldPos = wp.xyz;
     out.localNormal = normalize(in.normal);
     float3x3 rotScale = float3x3(tile.modelToWorld[0].xyz,
@@ -101,9 +156,14 @@ vertex EndureBuildingVertexOut endureBuildingVertex(EndureBuildingVertexIn in [[
                                  tile.modelToWorld[2].xyz);
     out.worldNormal = normalize(rotScale * in.normal);
     out.uv = in.uv;
-    out.wallUv = in.wallUv;
+    float2 wallUv = in.wallUv;
+    bool isBase = in.pos.y <= 0.01;
+    if (liftUniform.frame.z > 0.0001 && liftUniform.frame.w >= 0.5 && isBase && wallUv.x >= -0.5 && wallUv.y <= 0.001) {
+        wallUv.y = -basementDelta;
+    }
+    out.wallUv = wallUv;
     out.seedFacade = in.seedFacade;
-    out.camDistM = length(in.pos - tile.cameraLocalPos.xyz);
+    out.camDistM = length(wp.xyz - camera.eye) * tile.cameraLocalPos.w;
     return out;
 }
 
@@ -309,12 +369,24 @@ fragment float4 endureBuildingFragment(EndureBuildingVertexOut in [[stage_in]],
 // MARK: - Contact-Shadow AO Rings (wall_uv.x < -1.5, alpha = wall_uv.y)
 
 vertex EndureContactVertexOut endureContactVertex(EndureBuildingVertexIn in [[stage_in]],
-                                                  constant EndureTileTransformUniforms& tile [[buffer(1)]]) {
+                                                  constant EndureTileTransformUniforms& tile [[buffer(1)]],
+                                                  constant Camera& camera [[buffer(2)]],
+                                                  constant EndureReliefLiftUniforms& liftUniform [[buffer(3)]],
+                                                  texture2d<float> reliefHeights [[texture(0)]],
+                                                  sampler reliefSampler [[sampler(0)]]) {
+    float4 wp = tile.modelToWorld * float4(in.pos, 1.0);
+    if (liftUniform.frame.z > 0.0001 && liftUniform.frame.x > 0.0) {
+        float tileSizeM = max(liftUniform.subrect.w, 1.0);
+        float2 tileUV = saturate(float2(in.pos.x / tileSizeM, 1.0 - in.pos.z / tileSizeM));
+        float2 texUV = liftUniform.subrect.xy + tileUV * liftUniform.subrect.z;
+        float liftM = reliefHeights.sample(reliefSampler, texUV, level(0.0)).r;
+        wp.z += (liftM - liftUniform.frame.y) * liftUniform.frame.z * liftUniform.frame.x;
+    }
     EndureContactVertexOut out;
-    out.position = tile.mvp * float4(in.pos, 1.0);
+    out.position = camera.matrix * wp;
     out.ringAlpha = in.wallUv.y;
     out.wallU = in.wallUv.x;
-    out.camDistM = length(in.pos - tile.cameraLocalPos.xyz);
+    out.camDistM = length(wp.xyz - camera.eye) * tile.cameraLocalPos.w;
     return out;
 }
 

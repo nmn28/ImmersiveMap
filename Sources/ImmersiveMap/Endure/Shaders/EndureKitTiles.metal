@@ -62,16 +62,39 @@ static inline float3 endureKitMirroredNormal(EndureKitTileInstance inst, float3 
 
 // MARK: - Depth-Only Shadow Caster Pass (2-Cascade CSM)
 
+static inline float endureKitReliefLiftWorldZ(float2 instOriginXY,
+                                              constant EndureKitReliefUniforms& relief,
+                                              texture2d<float> reliefHeights,
+                                              sampler reliefSampler) {
+    if (relief.frame.z <= 0.0001 || relief.frame.x <= 0.0) {
+        return 0.0;
+    }
+    float tileSizeM = max(relief.subrect.w, 1.0);
+    float2 tileUV = saturate(float2(instOriginXY.x / tileSizeM, 1.0 - instOriginXY.y / tileSizeM));
+    float2 texUV = relief.subrect.xy + tileUV * relief.subrect.z;
+    float liftM = reliefHeights.sample(reliefSampler, texUV, level(0.0)).r;
+    return (liftM - relief.frame.y) * relief.frame.z * relief.frame.x;
+}
+
 vertex float4 endureKitTileShadowVertex(EndureKitTileVertexIn in [[stage_in]],
                                         uint instanceId [[instance_id]],
                                         constant ShadowCasterMatrices& casters [[buffer(1)]],
                                         constant EndureKitTileUniform& tile [[buffer(2)]],
                                         device const EndureKitTileInstance* instances [[buffer(3)]],
-                                        constant Camera& camera [[buffer(4)]]) {
+                                        constant Camera& camera [[buffer(4)]],
+                                        constant EndureKitReliefUniforms& relief [[buffer(5)]],
+                                        texture2d<float> reliefHeights [[texture(0)]],
+                                        sampler reliefSampler [[sampler(0)]]) {
     EndureKitTileInstance inst = instances[instanceId];
     float3 tilePos = endureKitAffinePosition(inst, in.pos);
     float4 worldPos = tile.model * float4(tilePos, 1.0);
     float4 instOriginWorld = tile.model * float4(inst.row0.w, inst.row1.w, inst.row2.w, 1.0);
+    float liftWorldZ = endureKitReliefLiftWorldZ(float2(inst.row0.w, inst.row1.w),
+                                                 relief,
+                                                 reliefHeights,
+                                                 reliefSampler);
+    worldPos.z += liftWorldZ;
+    instOriginWorld.z += liftWorldZ;
     float safeUpm = max(tile.originAndScale.w, 1e-9);
     if (length(instOriginWorld.xyz - camera.eye) / safeUpm > kKitMaxDrawDistanceMetres) {
         return float4(0.0, 0.0, 2.0, 1.0);
@@ -85,10 +108,20 @@ vertex EndureKitTileVertexOut endureKitTileVertex(EndureKitTileVertexIn in [[sta
                                                   uint instanceId [[instance_id]],
                                                   constant Camera& camera [[buffer(1)]],
                                                   constant EndureKitTileUniform& tile [[buffer(2)]],
-                                                  device const EndureKitTileInstance* instances [[buffer(3)]]) {
+                                                  device const EndureKitTileInstance* instances [[buffer(3)]],
+                                                  constant EndureKitReliefUniforms& relief [[buffer(4)]],
+                                                  texture2d<float> reliefHeights [[texture(0)]],
+                                                  sampler reliefSampler [[sampler(0)]]) {
     EndureKitTileInstance inst = instances[instanceId];
     float3 tilePos = endureKitAffinePosition(inst, in.pos);
     float4 worldPos = tile.model * float4(tilePos, 1.0);
+    float4 instOriginWorld = tile.model * float4(inst.row0.w, inst.row1.w, inst.row2.w, 1.0);
+    float liftWorldZ = endureKitReliefLiftWorldZ(float2(inst.row0.w, inst.row1.w),
+                                                 relief,
+                                                 reliefHeights,
+                                                 reliefSampler);
+    worldPos.z += liftWorldZ;
+    instOriginWorld.z += liftWorldZ;
 
     float3 tileNormal = endureKitMirroredNormal(inst, in.normal);
     // Preserve exact normal direction when vertical relief scale differs from horizontal scale.
@@ -99,7 +132,6 @@ vertex EndureKitTileVertexOut endureKitTileVertex(EndureKitTileVertexIn in [[sta
     float3 worldNormal = normLen > 1e-6 ? (scaledNormal / normLen) : float3(0.0, 0.0, 1.0);
 
     float safeUpm = max(tile.originAndScale.w, 1e-9);
-    float4 instOriginWorld = tile.model * float4(inst.row0.w, inst.row1.w, inst.row2.w, 1.0);
     float instDistM = length(instOriginWorld.xyz - camera.eye) / safeUpm;
 
     EndureKitTileVertexOut out;

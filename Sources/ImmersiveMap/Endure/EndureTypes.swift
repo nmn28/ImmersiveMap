@@ -267,6 +267,12 @@ public struct EndureInstanceInput: Equatable, Sendable {
     public var maxDistanceMeters: Float
     /// Bounding sphere radius in metres for frustum culling and ray picking.
     public var boundingRadiusMeters: Float
+    /// When true, `elevationMeters` is treated as altitude above the frame's
+    /// active displacement terrain surface rather than absolute elevation.
+    public var relativeToGround: Bool
+    /// When true alongside `relativeToGround`, clamps sampled terrain elevation
+    /// to `>= 0` m (sea level).
+    public var clampSeaLevel: Bool
 
     public init(id: String = "",
                 latitude: Double,
@@ -283,7 +289,9 @@ public struct EndureInstanceInput: Equatable, Sendable {
                 isHighlighted: Bool = false,
                 hasWindFlex: Bool = false,
                 maxDistanceMeters: Float = 600,
-                boundingRadiusMeters: Float = 8) {
+                boundingRadiusMeters: Float = 8,
+                relativeToGround: Bool = false,
+                clampSeaLevel: Bool = false) {
         self.id = id
         self.latitude = latitude
         self.longitude = longitude
@@ -300,6 +308,8 @@ public struct EndureInstanceInput: Equatable, Sendable {
         self.hasWindFlex = hasWindFlex
         self.maxDistanceMeters = maxDistanceMeters
         self.boundingRadiusMeters = boundingRadiusMeters
+        self.relativeToGround = relativeToGround
+        self.clampSeaLevel = clampSeaLevel
     }
 }
 

@@ -92,6 +92,15 @@ struct EndureKitTileUniform {
     float4   originAndScale; // xyz = tile world origin, w = unitsPerMeter
 };
 
+// 32 bytes (16-byte aligned) — GPU displacement terrain lift uniforms for Endure layers
+struct EndureReliefLiftUniforms {
+    float4 frame;   // x = worldUnitsPerMetre, y = datumMetres, z = strength, w = liftCount (buildings) or tile_u (water)
+    float4 subrect; // x = originX, y = originY, z = scale, w = tileSizeM
+};
+
+typedef EndureReliefLiftUniforms EndureKitReliefUniforms;
+typedef EndureReliefLiftUniforms EndureWaterReliefUniforms;
+
 // 40 bytes
 struct EndureWaterVertex {
     packed_float3 pos;

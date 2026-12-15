@@ -18,7 +18,8 @@ enum EndurePickMath {
                                   renderMapSize: Double,
                                   reliefDatumMetres: Float = 0,
                                   reliefStrength: Float = 0,
-                                  reliefUnitsPerMetre: Float = 0) -> EndureTileTransformUniforms {
+                                  reliefUnitsPerMetre: Float = 0,
+                                  applyReliefToLocalY: Bool = false) -> EndureTileTransformUniforms {
         let latRad = originLat * .pi / 180.0
         let lngRad = originLng * .pi / 180.0
         let originXY = ImmersiveMapProjection.flatWorldPosition(
@@ -31,11 +32,14 @@ enum EndurePickMath {
             latitudeRadians: latRad,
             renderMapSize: renderMapSize
         ))
-        let zScale = reliefStrength > 0.001 && reliefUnitsPerMetre > 0
-            ? reliefUnitsPerMetre * reliefStrength
-            : unitsPerMeter
+        // Ground-relative Endure layers (buildings, kits, props, water) ALWAYS scale local
+        // metric heights uniformly by `unitsPerMeter` (`tile_u`) with `originZ = 0`; terrain
+        // lift is applied in world Z so architectural heights are never stretched by `strength`.
+        // Only CPU-draped absolute-MSL meshes (routes/volumes) opt into `applyReliefToLocalY`.
+        let useReliefY = applyReliefToLocalY && reliefStrength > 0.001 && reliefUnitsPerMetre > 0
+        let zScale = useReliefY ? (reliefUnitsPerMetre * reliefStrength) : unitsPerMeter
         let originZ: Float
-        if reliefStrength > 0.001 && reliefUnitsPerMetre > 0 {
+        if useReliefY {
             originZ = (Float(originElevationMeters) - reliefDatumMetres) * reliefUnitsPerMetre * reliefStrength
         } else {
             originZ = Float(originElevationMeters) * unitsPerMeter
@@ -74,15 +78,13 @@ enum EndurePickMath {
         )
     }
 
-    /// Builds the 80-byte `EndureKitTileUniform` mapping tile-local Z-up metres
-    /// (`+X east, +Y north, +Z up`, grounded `tz`) into ImmersiveMap's flat render world.
+    /// Builds the 80-byte `EndureKitTileUniform` mapping ground-relative tile-local Z-up
+    /// metres (`+X east, +Y north, +Z up`) uniformly by `tile_u` (`unitsPerMeter`) with
+    /// `originZ = 0`; terrain lift is applied in world Z by `EndureKitTiles.metal`.
     static func makeKitTileUniform(originLat: Double,
                                    originLng: Double,
                                    flatRenderPan: SIMD2<Double>,
-                                   renderMapSize: Double,
-                                   reliefDatumMetres: Float = 0,
-                                   reliefStrength: Float = 0,
-                                   reliefUnitsPerMetre: Float = 0) -> EndureKitTileUniform {
+                                   renderMapSize: Double) -> EndureKitTileUniform {
         let latRad = originLat * .pi / 180.0
         let lngRad = originLng * .pi / 180.0
         let originXY = ImmersiveMapProjection.flatWorldPosition(
@@ -95,22 +97,16 @@ enum EndurePickMath {
             latitudeRadians: latRad,
             renderMapSize: renderMapSize
         ))
-        let zScale = reliefStrength > 0.001 && reliefUnitsPerMetre > 0
-            ? reliefUnitsPerMetre * reliefStrength
-            : unitsPerMeter
-        let originZ: Float = (reliefStrength > 0.001 && reliefUnitsPerMetre > 0)
-            ? (-reliefDatumMetres * reliefUnitsPerMetre * reliefStrength)
-            : 0
 
         let model = simd_float4x4(columns: (
             SIMD4<Float>(unitsPerMeter, 0, 0, 0),
             SIMD4<Float>(0, unitsPerMeter, 0, 0),
-            SIMD4<Float>(0, 0, zScale, 0),
-            SIMD4<Float>(originXY.x, originXY.y, originZ, 1)
+            SIMD4<Float>(0, 0, unitsPerMeter, 0),
+            SIMD4<Float>(originXY.x, originXY.y, 0, 1)
         ))
         return EndureKitTileUniform(
             model: model,
-            originAndScale: SIMD4<Float>(originXY.x, originXY.y, originZ, unitsPerMeter)
+            originAndScale: SIMD4<Float>(originXY.x, originXY.y, 0, unitsPerMeter)
         )
     }
 
@@ -121,12 +117,13 @@ enum EndurePickMath {
                                    anchorLng: Double,
                                    anchorElevationMeters: Double,
                                    cameraLat: Double,
-                                   cameraLng: Double) -> (model: simd_float4x4, distanceMeters: Float) {
+                                   cameraLng: Double,
+                                   overrideUpMeters: Double? = nil) -> (model: simd_float4x4, distanceMeters: Float) {
         let metersPerDegLat = 111_320.0
         let cosAnchor = max(cos(anchorLat * .pi / 180.0), 0.01)
         let eastM = (input.longitude - anchorLng) * metersPerDegLat * cosAnchor
         let northM = (input.latitude - anchorLat) * metersPerDegLat
-        let upM = input.elevationMeters - anchorElevationMeters
+        let upM = overrideUpMeters ?? (input.elevationMeters - anchorElevationMeters)
 
         let cosCam = max(cos(cameraLat * .pi / 180.0), 0.01)
         let camEast = (input.longitude - cameraLng) * metersPerDegLat * cosCam
@@ -282,9 +279,12 @@ enum EndurePickMath {
         }
 
         // 1. Instanced props / kits / landmarks (highest priority).
+        let reliefActive = frameState.reliefStrength > 0.001 && frameState.reliefUnitsPerMetre > 0
+        let reliefWorldPerM = frameState.reliefUnitsPerMetre * frameState.reliefStrength
         var bestProp: (t: Float, result: EndurePickResult)?
         for (batchKey, batch) in instancedBatches {
-            for instance in batch.instances {
+            let cachedGrounds = frameState.propGroundMetersByBatch[batchKey]
+            for (instanceIndex, instance) in batch.instances.enumerated() {
                 let latRad = instance.latitude * .pi / 180.0
                 let lngRad = instance.longitude * .pi / 180.0
                 let xy = ImmersiveMapProjection.flatWorldPosition(
@@ -294,12 +294,30 @@ enum EndurePickMath {
                     renderMapSize: frameState.renderMapSize
                 )
                 let upm = worldUnitsPerMeter(lat: instance.latitude)
-                let zScale = frameState.reliefStrength > 0.001 && frameState.reliefUnitsPerMetre > 0
-                    ? frameState.reliefUnitsPerMetre * frameState.reliefStrength
-                    : upm
-                let z = frameState.reliefStrength > 0.001 && frameState.reliefUnitsPerMetre > 0
-                    ? (Float(instance.elevationMeters) - frameState.reliefDatumMetres) * zScale
-                    : Float(instance.elevationMeters) * upm
+                let z: Float
+                if instance.relativeToGround {
+                    if reliefActive {
+                        var groundM: Float
+                        if let cachedGrounds, instanceIndex < cachedGrounds.count {
+                            groundM = cachedGrounds[instanceIndex]
+                        } else if let sampled = elevationSampler?(instance.longitude, instance.latitude) {
+                            groundM = Float(sampled)
+                        } else {
+                            groundM = frameState.reliefDatumMetres
+                        }
+                        if instance.clampSeaLevel {
+                            groundM = max(0, groundM)
+                        }
+                        z = (groundM - frameState.reliefDatumMetres) * reliefWorldPerM
+                            + Float(instance.elevationMeters) * upm
+                    } else {
+                        z = Float(instance.elevationMeters) * upm
+                    }
+                } else {
+                    z = reliefActive
+                        ? (Float(instance.elevationMeters) - frameState.reliefDatumMetres) * reliefWorldPerM
+                        : Float(instance.elevationMeters) * upm
+                }
                 let radiusWorld = max(instance.boundingRadiusMeters, 1.0) * upm
                 let center = SIMD3<Float>(xy.x, xy.y, z + radiusWorld * 0.5)
                 if let t = intersectRaySphere(origin: ro, direction: rd, center: center, radius: radiusWorld) {
@@ -319,7 +337,7 @@ enum EndurePickMath {
             return bestProp.result
         }
 
-        // 2. Procedural buildings (tile AABB pick spans).
+        // 2. Procedural buildings (tile AABB pick spans, lifted by cached upperLiftM).
         var bestBuilding: (t: Float, result: EndurePickResult)?
         for (tileKey, tile) in buildingTiles {
             let latRad = tile.tileLat * .pi / 180.0
@@ -331,25 +349,37 @@ enum EndurePickMath {
                 renderMapSize: frameState.renderMapSize
             )
             let upm = worldUnitsPerMeter(lat: tile.tileLat)
-            let zScale = frameState.reliefStrength > 0.001 && frameState.reliefUnitsPerMetre > 0
-                ? frameState.reliefUnitsPerMetre * frameState.reliefStrength
-                : upm
-            let zOffset = frameState.reliefStrength > 0.001 && frameState.reliefUnitsPerMetre > 0
-                ? -frameState.reliefDatumMetres * zScale
-                : 0
+            let cachedUpperLifts = frameState.buildingUpperLiftsByTile[tileKey]
             let cosLat = max(cos(latRad), 0.01)
 
-            for span in tile.buildingPickSpans {
-                // Local (+X east, +Y up, +Z north) -> World (+X east, +Y north, +Z up).
+            for (spanIndex, span) in tile.buildingPickSpans.enumerated() {
+                let liftWorldZ: Float
+                if reliefActive {
+                    if let cachedUpperLifts, spanIndex < cachedUpperLifts.count {
+                        liftWorldZ = (cachedUpperLifts[spanIndex] - frameState.reliefDatumMetres) * reliefWorldPerM
+                    } else {
+                        let bLat = tile.tileLat + Double(span.centroidMeters.y) / 111_320.0
+                        let bLng = tile.tileLng + Double(span.centroidMeters.x) / (111_320.0 * cosLat)
+                        if let sampled = elevationSampler?(bLng, bLat) {
+                            liftWorldZ = (Float(sampled) - frameState.reliefDatumMetres) * reliefWorldPerM
+                        } else {
+                            liftWorldZ = 0
+                        }
+                    }
+                } else {
+                    liftWorldZ = 0
+                }
+                // Local (+X east, +Y up, +Z north) -> World (+X east, +Y north, +Z up),
+                // local heights scaled uniformly by `upm` (`tile_u`) plus world-Z terrain lift.
                 let minW = SIMD3<Float>(
                     originXY.x + span.minMeters.x * upm,
                     originXY.y + span.minMeters.z * upm,
-                    zOffset + span.minMeters.y * zScale
+                    liftWorldZ + span.minMeters.y * upm
                 )
                 let maxW = SIMD3<Float>(
                     originXY.x + span.maxMeters.x * upm,
                     originXY.y + span.maxMeters.z * upm,
-                    zOffset + span.maxMeters.y * zScale
+                    liftWorldZ + span.maxMeters.y * upm
                 )
                 let lo = simd_min(minW, maxW)
                 let hi = simd_max(minW, maxW)

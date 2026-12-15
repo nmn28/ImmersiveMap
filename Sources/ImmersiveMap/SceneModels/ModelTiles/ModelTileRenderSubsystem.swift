@@ -135,6 +135,8 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
 
         let flatRenderState = frameContext.resolvedPresentation.flatRenderState
         let frustum = Frustum(pv: frameContext.cameraMatrices.projectionView)
+        let relief = frameContext.services.groundRelief
+        let groundPlacements = frameContext.state[TilePlacementState.self].placeTilesContext.tilePlacements
 
         let effectiveHorizonStore = horizonStore ?? store
         var visibleHorizonWanted: [WantedTile] = []
@@ -155,10 +157,15 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
             )
             let maxLandmarkHeightWorld = Float(900.0 * unitsPerMeter)
             visibleHorizonWanted = horizonCandidates.filter { candidate in
-                Self.isHorizonCandidateVisible(candidate,
-                                               flatRenderState: flatRenderState,
-                                               maxHeightWorld: maxLandmarkHeightWorld,
-                                               frustum: frustum)
+                let liftWorldZ = Self.reliefLiftWorldZ(for: candidate.tile,
+                                                       tileCenterXY: nil,
+                                                       placements: groundPlacements,
+                                                       relief: relief)
+                return Self.isHorizonCandidateVisible(candidate,
+                                                      flatRenderState: flatRenderState,
+                                                      maxHeightWorld: maxLandmarkHeightWorld,
+                                                      liftWorldZ: liftWorldZ,
+                                                      frustum: frustum)
             }
         }
 
@@ -283,6 +290,15 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
 
             let worldWrap = drawnTile.worldWrap
             let placement = Self.placement(of: mesh.tile, worldWrap: worldWrap, flatRenderState: flatRenderState)
+            let midXY = (SIMD2<Float>(mesh.boundsMinimum.x, mesh.boundsMinimum.y)
+                         + SIMD2<Float>(mesh.boundsMaximum.x, mesh.boundsMaximum.y)) * 0.5
+            let liftWorldZ = Self.reliefLiftWorldZ(for: mesh.tile,
+                                                   tileCenterXY: midXY,
+                                                   placements: groundPlacements,
+                                                   relief: relief)
+            var liftedModelMatrix = placement.modelMatrix
+            liftedModelMatrix.columns.3.z += liftWorldZ
+
             // Coming up out of the ground whole: the tile is lowered by
             // what is left of its tallest model's height, so its models
             // keep their shape and the tallest tops come out first.
@@ -290,12 +306,13 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
             riseSignature += heightScale
             let depth = (1 - heightScale) * max(Float(mesh.boundsMaximum.z), 0) * placement.scale
             let item = ModelTileDrawItem(mesh: mesh,
-                                         modelMatrix: Matrix.translationMatrix(x: 0, y: 0, z: -depth) * placement.modelMatrix
+                                         modelMatrix: Matrix.translationMatrix(x: 0, y: 0, z: -depth) * liftedModelMatrix
                                              * mesh.positionMatrix,
                                          isRising: heightScale < 1,
-                                         landmarksOnly: landmarksOnly)
+                                         landmarksOnly: landmarksOnly,
+                                         groundClipZ: liftWorldZ)
             let center = placement.origin + (mesh.boundsMinimum + mesh.boundsMaximum) * 0.5 * placement.scale
-                - SIMD3<Float>(0, 0, depth)
+                + SIMD3<Float>(0, 0, liftWorldZ - depth)
             let radius = simd_length(mesh.boundsMaximum - mesh.boundsMinimum) * 0.5 * placement.scale
             guard radius > 0 else { return }
 
@@ -320,7 +337,42 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
         frameContext.state[ModelTileFrameState.self].riseSignature = riseSignature
         state.hasShadowCasters = state.hasShadowCasters || shadowCasterItems.isEmpty == false
         state.hasDrawnModels = state.hasDrawnModels || drawItems.isEmpty == false
+        if shadowCasterItems.isEmpty == false, let relief, relief.isActive, state.endureShadowSignature == nil {
+            state.endureShadowSignature = EndureShadowSignature(
+                reliefVersion: relief.version,
+                datumMetres: relief.datumMetres,
+                strength: relief.strength,
+                worldUnitsPerMetre: relief.worldUnitsPerMetre,
+                castersHash: state.staticShadowCasters.hashValue
+            )
+        }
         frameContext.state[SceneModelFrameState.self] = state
+    }
+
+    /// Samples the covering `PlaceTile.displacement` terrain height under `tile`
+    /// and converts it into world-Z lift: `(liftM - datumMetres) * strength * worldUnitsPerMetre`.
+    static func reliefLiftWorldZ(for tile: Tile,
+                                 tileCenterXY: SIMD2<Float>?,
+                                 placements: [PlaceTile],
+                                 relief: GroundReliefFrame?) -> Float {
+        guard let relief, relief.isActive, relief.strength > 0.0001, relief.worldUnitsPerMetre > 0,
+              let disp = EndureReliefResolver.displacement(for: tile, placements: placements, relief: relief),
+              let ground = relief.relief(for: tile, terrain: disp) else {
+            return 0
+        }
+        let uv: SIMD2<Float>
+        if let midXY = tileCenterXY, midXY.x.isFinite, midXY.y.isFinite {
+            let extent = ModelTileContents.tileExtent
+            uv = simd_clamp(
+                SIMD2<Float>(midXY.x / extent, (extent - midXY.y) / extent),
+                SIMD2<Float>(repeating: 0),
+                SIMD2<Float>(repeating: 1)
+            )
+        } else {
+            uv = SIMD2<Float>(0.5, 0.5)
+        }
+        let liftM = ground.metres(atTileUV: uv)
+        return (liftM - relief.datumMetres) * relief.strength * relief.worldUnitsPerMetre
     }
 
     /// Whether two drawn tiles share ground: one of them holds the other,
@@ -498,6 +550,7 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
     private static func isHorizonCandidateVisible(_ candidate: WantedTile,
                                                   flatRenderState: FlatRenderState,
                                                   maxHeightWorld: Float,
+                                                  liftWorldZ: Float = 0,
                                                   frustum: Frustum) -> Bool {
         let originAndSize = ImmersiveMapProjection.flatTileOriginAndSize(
             x: candidate.tile.x,
@@ -511,7 +564,7 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
         let halfHeight = max(maxHeightWorld, 0) * 0.5
         let center = SIMD3<Float>(originAndSize.x + halfSize,
                                   originAndSize.y + halfSize,
-                                  halfHeight)
+                                  liftWorldZ + halfHeight)
         let radius = simd_length(SIMD3<Float>(halfSize, halfSize, halfHeight))
         return radius > 0 && frustum.isSphereVisible(center: center, radius: radius)
     }

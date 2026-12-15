@@ -57,6 +57,8 @@ final class ShadowMapReuseController {
         let heightScales: SIMD2<Float>
         /// The mountains the window holds (`GroundReliefFrame.shadowSignature`).
         let terrain: GroundReliefFrame.ShadowSignature?
+        /// Endure & lifted-caster terrain + caster signature (`SceneModelFrameState.endureShadowSignature`).
+        let endureSignature: EndureShadowSignature?
     }
 
     private var fits: [ShadowCascadeSlot: ShadowAnchoredFit] = [:]
@@ -126,6 +128,7 @@ final class ShadowMapReuseController {
                                 heightScales: SIMD2<Float>(frameContext.state[BuildingFrameState.self].riseSignature,
                                                            frameContext.state[ModelTileFrameState.self].riseSignature),
                                 terrain: frameContext.services.groundRelief?.shadowSignature,
+                                endureSignature: sceneModelState.endureShadowSignature,
                                 texture: texture,
                                 slot: slot)
     }
@@ -138,6 +141,7 @@ final class ShadowMapReuseController {
                           hiddenBuildings: ReplacedBuildings = .none,
                           heightScales: SIMD2<Float> = SIMD2<Float>(1, 1),
                           terrain: GroundReliefFrame.ShadowSignature? = nil,
+                          endureSignature: EndureShadowSignature? = nil,
                           texture: MTLTexture,
                           slot: ShadowCascadeSlot = .near) -> Bool {
         let window = RenderedWindow(fitGeneration: fitGenerations[slot] ?? 0,
@@ -146,7 +150,8 @@ final class ShadowMapReuseController {
                                     staticModelCasters: staticModelCasters,
                                     hiddenBuildings: hiddenBuildings,
                                     heightScales: heightScales,
-                                    terrain: terrain)
+                                    terrain: terrain,
+                                    endureSignature: endureSignature)
         // Scene models animate and move: with model casters in the frame
         // the window is re-rendered every frame, exactly as before.
         // Otherwise any difference from the rendered window: a fresh fit, a
