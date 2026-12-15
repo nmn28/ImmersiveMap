@@ -243,12 +243,13 @@ enum EndurePickMath {
     }
 
     /// Unified ray-pick pipeline:
-    /// props -> procedural buildings -> water tiles -> scene models -> ground.
+    /// props -> nearest 3D building {kit spans, model-archive/landmark models, procedural spans} -> water -> scene models -> ground.
     static func pick(viewPoint: CGPoint,
                      viewportSize: CGSize,
                      frameState: EndurePickFrameState,
                      instancedBatches: [String: EndureInstancedBatchPayload],
                      buildingTiles: [String: EndureProceduralBuildingTilePayload],
+                     kitTiles: [String: EndureKitTilePayload] = [:],
                      waterTiles: [String: EndureWaterTilePayload],
                      elevationSampler: ((Double, Double) -> Double?)?,
                      sceneModelHitTester: ((CGPoint, CGSize) -> (id: UInt64, coordinate: GeoCoordinate)?)?) -> EndurePickResult? {
@@ -337,8 +338,113 @@ enum EndurePickMath {
             return bestProp.result
         }
 
-        // 2. Procedural buildings (tile AABB pick spans, lifted by cached upperLiftM).
+        // 2. Nearest 3D building across {kit building spans, model-archive/landmark models, procedural building spans}.
         var bestBuilding: (t: Float, result: EndurePickResult)?
+
+        // 2a. Pack-building kit spans (lifted by EndureReliefResolver displacement terrain;
+        // skipped below KIT_MINIMUM_ZOOM = 14.5 or outside KIT_MAX_DRAW_DISTANCE_METRES = 600 m).
+        if frameState.planningZoom >= EndureWorldRenderSubsystem.kitMinimumZoom {
+            for (tileKey, kitTile) in kitTiles where kitTile.buildingPickSpans.isEmpty == false {
+                if let activeKeys = frameState.activeKitTileKeys, activeKeys.contains(tileKey) == false {
+                    continue
+                }
+                let latRad = kitTile.tileLat * .pi / 180.0
+                let lngRad = kitTile.tileLng * .pi / 180.0
+                let originXY = ImmersiveMapProjection.flatWorldPosition(
+                    latitude: latRad,
+                    longitude: lngRad,
+                    flatRenderPan: frameState.flatRenderPan,
+                    renderMapSize: frameState.renderMapSize
+                )
+                let upm = worldUnitsPerMeter(lat: kitTile.tileLat)
+                let safeUpm = max(upm, 1e-9)
+                let cachedKitLifts = frameState.kitLiftsByTile[tileKey]
+                let cosLat = max(cos(latRad), 0.01)
+
+                for (spanIndex, span) in kitTile.buildingPickSpans.enumerated() {
+                    let bLat = kitTile.tileLat + Double(span.centroidMeters.y) / 111_320.0
+                    let bLng = kitTile.tileLng + Double(span.centroidMeters.x) / (111_320.0 * cosLat)
+                    let liftWorldZ: Float
+                    if reliefActive {
+                        if let cachedKitLifts, spanIndex < cachedKitLifts.count {
+                            liftWorldZ = (cachedKitLifts[spanIndex] - frameState.reliefDatumMetres) * reliefWorldPerM
+                        } else if let sampled = elevationSampler?(bLng, bLat) {
+                            liftWorldZ = (Float(sampled) - frameState.reliefDatumMetres) * reliefWorldPerM
+                        } else {
+                            liftWorldZ = 0
+                        }
+                    } else {
+                        liftWorldZ = 0
+                    }
+
+                    let minW = SIMD3<Float>(
+                        originXY.x + span.minMeters.x * upm,
+                        originXY.y + span.minMeters.z * upm,
+                        liftWorldZ + span.minMeters.y * upm
+                    )
+                    let maxW = SIMD3<Float>(
+                        originXY.x + span.maxMeters.x * upm,
+                        originXY.y + span.maxMeters.z * upm,
+                        liftWorldZ + span.maxMeters.y * upm
+                    )
+                    let lo = simd_min(minW, maxW)
+                    let hi = simd_max(minW, maxW)
+                    let clampedEye = simd_clamp(frameState.cameraEyeWorld, lo, hi)
+                    let eyeDistM = simd_length(frameState.cameraEyeWorld - clampedEye) / safeUpm
+                    if eyeDistM > EndureWorldRenderSubsystem.kitMaxDrawDistanceMetres {
+                        continue
+                    }
+
+                    if let t = intersectRayAABB(origin: ro, direction: rd, minBounds: lo, maxBounds: hi),
+                       t.isFinite, t >= 0 {
+                        let distM = t / safeUpm
+                        if bestBuilding == nil || t < bestBuilding!.t {
+                            bestBuilding = (t, .proceduralBuilding(tileKey: tileKey,
+                                                                   osmId: span.osmId,
+                                                                   seed: span.seed,
+                                                                   latitude: bLat,
+                                                                   longitude: bLng,
+                                                                   distanceMeters: distM,
+                                                                   modelId: nil,
+                                                                   landmarkSlug: nil))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2b. Model-archive & landmark tiles drawn this frame (via SceneModelPickMath, respecting landmarksOnly).
+        if frameState.drawnArchiveModelTiles.isEmpty == false {
+            let pickRay = SceneModelPickMath.Ray(origin: ro, direction: rd)
+            for drawnTile in frameState.drawnArchiveModelTiles {
+                for model in drawnTile.pickableModels {
+                    if drawnTile.landmarksOnly && model.isLandmark == false {
+                        continue
+                    }
+                    if let t = SceneModelPickMath.intersectionDistance(
+                        ray: pickRay,
+                        boundsMin: model.boundsMin,
+                        boundsMax: model.boundsMax,
+                        inverseModelMatrix: drawnTile.inverseModelMatrix
+                    ), t.isFinite, t >= 0 {
+                        let upm = worldUnitsPerMeter(lat: model.latitude)
+                        let distM = t / max(upm, 1e-9)
+                        if bestBuilding == nil || t < bestBuilding!.t {
+                            bestBuilding = (t, .proceduralBuilding(tileKey: drawnTile.tileKey,
+                                                                   osmId: model.primaryOsmId ?? 0,
+                                                                   seed: 0,
+                                                                   latitude: model.latitude,
+                                                                   longitude: model.longitude,
+                                                                   distanceMeters: distM,
+                                                                   modelId: model.id,
+                                                                   landmarkSlug: model.isLandmark ? model.id : nil))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2c. Procedural buildings (tile AABB pick spans, lifted by cached upperLiftM).
         for (tileKey, tile) in buildingTiles {
             let latRad = tile.tileLat * .pi / 180.0
             let lngRad = tile.tileLng * .pi / 180.0
@@ -383,7 +489,8 @@ enum EndurePickMath {
                 )
                 let lo = simd_min(minW, maxW)
                 let hi = simd_max(minW, maxW)
-                if let t = intersectRayAABB(origin: ro, direction: rd, minBounds: lo, maxBounds: hi) {
+                if let t = intersectRayAABB(origin: ro, direction: rd, minBounds: lo, maxBounds: hi),
+                   t.isFinite, t >= 0 {
                     let distM = t / max(upm, 1e-9)
                     if bestBuilding == nil || t < bestBuilding!.t {
                         let bLat = tile.tileLat + Double(span.centroidMeters.y) / 111_320.0
@@ -393,7 +500,9 @@ enum EndurePickMath {
                                                                seed: span.seed,
                                                                latitude: bLat,
                                                                longitude: bLng,
-                                                               distanceMeters: distM))
+                                                               distanceMeters: distM,
+                                                               modelId: nil,
+                                                               landmarkSlug: nil))
                     }
                 }
             }

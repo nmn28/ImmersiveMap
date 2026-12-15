@@ -305,9 +305,9 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
             let heightScale = rise.heightScale(of: drawnTile, time: time)
             riseSignature += heightScale
             let depth = (1 - heightScale) * max(Float(mesh.boundsMaximum.z), 0) * placement.scale
+            let tileToWorldMatrix = Matrix.translationMatrix(x: 0, y: 0, z: -depth) * liftedModelMatrix
             let item = ModelTileDrawItem(mesh: mesh,
-                                         modelMatrix: Matrix.translationMatrix(x: 0, y: 0, z: -depth) * liftedModelMatrix
-                                             * mesh.positionMatrix,
+                                         modelMatrix: tileToWorldMatrix * mesh.positionMatrix,
                                          isRising: heightScale < 1,
                                          landmarksOnly: landmarksOnly,
                                          groundClipZ: liftWorldZ)
@@ -324,6 +324,16 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
             }
             guard frustum.isSphereVisible(center: center, radius: radius) else { return }
             drawItems.append(item)
+            if mesh.pickableModels.isEmpty == false {
+                let tileKey = "\(mesh.tile.z)/\(mesh.tile.x)/\(mesh.tile.y)"
+                state.drawnArchiveModelTiles.append(DrawnArchiveModelTile(
+                    tileKey: tileKey,
+                    modelMatrix: tileToWorldMatrix,
+                    inverseModelMatrix: simd_inverse(tileToWorldMatrix),
+                    landmarksOnly: landmarksOnly,
+                    pickableModels: mesh.pickableModels
+                ))
+            }
         }
 
         for drawnTile in nearDrawn {

@@ -46,6 +46,9 @@ final class ModelTileContentsTests: XCTestCase {
         XCTAssertEqual(bolshoi.boundsMaximum, SIMD3(10, 20, 0))
 
         let okhotny = contents.models[1]
+        XCTAssertEqual(okhotny.latitude, 55.7553, accuracy: 1e-6)
+        XCTAssertEqual(okhotny.longitude, 37.6143, accuracy: 1e-6)
+        XCTAssertEqual(okhotny.altitudeMeters, -6.5, accuracy: 1e-5)
         XCTAssertEqual(okhotny.replacedBuildings,
                        [.init(element: .way(31_560_418), mapTileZoom: 14),
                         .init(element: .relation(6_233_742), mapTileZoom: 15),

@@ -133,6 +133,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         let instanceBuffer: MTLBuffer
         let instanceCount: Int
         let ranges: [EndureKitTileRange]
+        let buildingPickSpans: [EndureBuildingPickSpan]
         /// Tile-local Z-up AABB in metres around all instance origins (padded for building extents).
         let aabbMinM: SIMD3<Float>
         let aabbMaxM: SIMD3<Float>
@@ -214,6 +215,8 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     private var preparedBuildingDraws: [PreparedBuildingDraw] = []
     private var preparedInstancedDraws: [PreparedInstancedBatch] = []
     private var preparedKitTileDraws: [PreparedKitTileDraw] = []
+    private(set) var preparedKitActiveTileKeys: Set<String> = []
+    private(set) var preparedKitLiftsByTile: [String: [Float]] = [:]
     private(set) var kitDrawnInstancesLastFrame: Int = 0
     private var preparedWaterDraws: [PreparedWaterDraw] = []
     private var preparedRouteDraws: [(route: RouteGPU, transform: EndureTileTransformUniforms)] = []
@@ -247,6 +250,8 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         preparedBuildingDraws.removeAll(keepingCapacity: true)
         preparedInstancedDraws.removeAll(keepingCapacity: true)
         preparedKitTileDraws.removeAll(keepingCapacity: true)
+        preparedKitActiveTileKeys.removeAll(keepingCapacity: true)
+        preparedKitLiftsByTile.removeAll(keepingCapacity: true)
         kitDrawnInstancesLastFrame = 0
         preparedWaterDraws.removeAll(keepingCapacity: true)
         preparedRouteDraws.removeAll(keepingCapacity: true)
@@ -324,6 +329,10 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             rebuildVolumes(snapshot.overlayVolumes, revision: snapshot.overlayVolumesRevision, elevationSampler: elevSampler)
         }
 
+        let drawnArchiveModelTiles = frameContext.renderSurfaceMode == .flat
+            ? frameContext.state[SceneModelFrameState.self].drawnArchiveModelTiles
+            : []
+
         // Endure 3D world geometry renders in flat presentation mode.
         guard frameContext.renderSurfaceMode == .flat, snapshot.hasRenderableContent else {
             let pickState = EndurePickFrameState(
@@ -333,9 +342,12 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 flatRenderPan: flatState.pan,
                 renderMapSize: flatState.renderMapSize,
                 isFlatMode: frameContext.renderSurfaceMode == .flat,
+                planningZoom: frameContext.planningZoom,
                 reliefDatumMetres: reliefDatum,
                 reliefStrength: reliefStrength,
-                reliefUnitsPerMetre: reliefUnits
+                reliefUnitsPerMetre: reliefUnits,
+                activeKitTileKeys: [],
+                drawnArchiveModelTiles: drawnArchiveModelTiles
             )
             source.recordPickFrameState(pickState)
             kitModulesDrawnThisFrame.removeAll(keepingCapacity: true)
@@ -496,21 +508,6 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         }
         propGroundCache.endFrame()
 
-        let pickState = EndurePickFrameState(
-            projectionView: cameraUniform.matrix,
-            inverseProjectionView: cameraUniform.matrix.inverse,
-            cameraEyeWorld: cameraUniform.eye,
-            flatRenderPan: flatState.pan,
-            renderMapSize: flatState.renderMapSize,
-            isFlatMode: true,
-            reliefDatumMetres: reliefDatum,
-            reliefStrength: reliefStrength,
-            reliefUnitsPerMetre: reliefUnits,
-            buildingUpperLiftsByTile: buildingUpperLiftsByTile,
-            propGroundMetersByBatch: propGroundMetersByBatch
-        )
-        source.recordPickFrameState(pickState)
-
         // 2b. Prepare tree-pattern kit tiles (ZERO per-frame MTLBuffer allocations; only 80B + 32B uniforms per tile).
         // Mirrors `ImmersiveMapCore` / `trees.rs`: no draws below `kitMinimumZoom` (14.5),
         // linear density ramp 0.25..1.0 over 14.5..16.5, and 600 m tile AABB cull against camera eye.
@@ -522,6 +519,25 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             placements: groundPlacements,
             relief: relief
         )
+
+        let pickState = EndurePickFrameState(
+            projectionView: cameraUniform.matrix,
+            inverseProjectionView: cameraUniform.matrix.inverse,
+            cameraEyeWorld: cameraUniform.eye,
+            flatRenderPan: flatState.pan,
+            renderMapSize: flatState.renderMapSize,
+            isFlatMode: true,
+            planningZoom: frameContext.planningZoom,
+            reliefDatumMetres: reliefDatum,
+            reliefStrength: reliefStrength,
+            reliefUnitsPerMetre: reliefUnits,
+            buildingUpperLiftsByTile: buildingUpperLiftsByTile,
+            kitLiftsByTile: preparedKitLiftsByTile,
+            activeKitTileKeys: preparedKitActiveTileKeys,
+            propGroundMetersByBatch: propGroundMetersByBatch,
+            drawnArchiveModelTiles: drawnArchiveModelTiles
+        )
+        source.recordPickFrameState(pickState)
 
         // Report separate GPU memory breakdown (buildings/water vs kits + drawn instance count) for telemetry & eviction.
         source.reportGpuStats(computeGpuStats())
@@ -1702,6 +1718,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 instanceBuffer: instBuf,
                 instanceCount: payload.instances.count,
                 ranges: payload.ranges,
+                buildingPickSpans: payload.buildingPickSpans,
                 aabbMinM: aabbMin,
                 aabbMaxM: aabbMax,
                 byteSize: instBuf.length,
@@ -1751,6 +1768,8 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                              placements: [PlaceTile] = [],
                              relief: GroundReliefFrame? = nil) {
         preparedKitTileDraws.removeAll(keepingCapacity: true)
+        preparedKitActiveTileKeys.removeAll(keepingCapacity: true)
+        preparedKitLiftsByTile.removeAll(keepingCapacity: true)
         kitModulesDrawnThisFrame.removeAll(keepingCapacity: true)
         kitDrawnInstancesLastFrame = 0
         let kitShare = Self.kitDensityShare(zoom: planningZoom)
@@ -1828,6 +1847,21 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                     reliefTexture: kitGround?.texture ?? resources.fallbackReliefTexture,
                     thinnedRanges: thinnedRanges
                 ))
+                preparedKitActiveTileKeys.insert(kitTile.tileKey)
+                if let relief, relief.isActive, let kitGround,
+                   relief.strength > 0.0001, relief.worldUnitsPerMetre > 0,
+                   kitTile.buildingPickSpans.isEmpty == false {
+                    let tileSizeM = max(EndureReliefResolver.tileSizeMeters(for: kitTile.tile), 1.0)
+                    let invTileSize = 1.0 / tileSizeM
+                    var spanLifts: [Float] = []
+                    spanLifts.reserveCapacity(kitTile.buildingPickSpans.count)
+                    for span in kitTile.buildingPickSpans {
+                        let u = min(max(span.centroidMeters.x * invTileSize, 0.0), 1.0)
+                        let v = min(max(1.0 - span.centroidMeters.y * invTileSize, 0.0), 1.0)
+                        spanLifts.append(kitGround.metres(atTileUV: SIMD2<Float>(u, v)))
+                    }
+                    preparedKitLiftsByTile[kitTile.tileKey] = spanLifts
+                }
                 kitDrawnInstancesLastFrame += tileDrawn
             }
         }

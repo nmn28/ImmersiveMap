@@ -472,7 +472,9 @@ public enum EndurePickResult: Equatable, Sendable {
                             seed: Float,
                             latitude: Double,
                             longitude: Double,
-                            distanceMeters: Float)
+                            distanceMeters: Float,
+                            modelId: String? = nil,
+                            landmarkSlug: String? = nil)
     case water(tileKey: String,
                bodyTypes: [String],
                latitude: Double,

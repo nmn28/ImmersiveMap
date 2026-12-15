@@ -10,6 +10,22 @@ enum ModelTileMeshError: Error, Equatable {
     case allocationFailed
 }
 
+/// Lightweight per-model picking metadata retained on `ModelTileMesh` and
+/// copied into frame pick state when the tile is drawn.
+struct ModelTilePickableModel: Equatable, Sendable {
+    let id: String
+    let isLandmark: Bool
+    let latitude: Double
+    let longitude: Double
+    let altitudeMeters: Float
+    /// Model bounding box in tile space (`0...4096`, Z up in tile units).
+    let boundsMin: SIMD3<Float>
+    let boundsMax: SIMD3<Float>
+    /// Raw OSM element id: first z15 `replacedBuildings` entry, else first
+    /// any-zoom entry, else parsed from `photo_osm_{way|relation|node}_(\d+)`.
+    let primaryOsmId: UInt64?
+}
+
 /// A model tile on the GPU: one vertex buffer, one index buffer and one
 /// texture array for every model of the tile. The vertices are in the
 /// tile's space, so the frame binds each once, sets the tile's matrix, and
@@ -39,6 +55,8 @@ final class ModelTileMesh: @unchecked Sendable {
     /// The bounds of the whole tile, in tile space.
     let boundsMinimum: SIMD3<Float>
     let boundsMaximum: SIMD3<Float>
+    /// Lightweight per-model bounds and identifiers for 3D ray-picking.
+    let pickableModels: [ModelTilePickableModel]
     /// The vertices' stored positions into tile space
     /// (`ModelTileContents.positionMatrix`): the first matrix a vertex of
     /// the tile takes.
@@ -55,6 +73,51 @@ final class ModelTileMesh: @unchecked Sendable {
     /// buildings use `"photo_"`).
     static func isLandmarkModelID(_ id: String) -> Bool {
         id.hasPrefix("lmk_")
+    }
+
+    /// Resolves the primary raw OSM element id for a decoded archive model:
+    /// 1. First `replacedBuildings` entry at map tile zoom 15 (`element.id`).
+    /// 2. Else first `replacedBuildings` entry at any zoom (`element.id`).
+    /// 3. Else parses `photo_osm_{way|relation|node}_(\d+)` from `model.id`.
+    static func resolvePrimaryOsmId(for model: ModelTileContents.Model) -> UInt64? {
+        if let z15 = model.replacedBuildings.first(where: { $0.mapTileZoom == 15 }) {
+            return z15.element.id
+        }
+        if let anyZoom = model.replacedBuildings.first {
+            return anyZoom.element.id
+        }
+        return parsePhotoOsmId(from: model.id)
+    }
+
+    /// Parses raw numeric OSM id from `"photo_osm_{way|relation|node}_(\d+)"`.
+    static func parsePhotoOsmId(from modelId: String) -> UInt64? {
+        let prefixes = ["photo_osm_way_", "photo_osm_relation_", "photo_osm_node_"]
+        for prefix in prefixes where modelId.hasPrefix(prefix) {
+            let suffix = modelId.dropFirst(prefix.count)
+            let digits = suffix.prefix(while: { $0 >= "0" && $0 <= "9" })
+            guard digits.isEmpty == false else { return nil }
+            return UInt64(digits)
+        }
+        return nil
+    }
+
+    /// Builds lightweight pickable model descriptors from decoded tile models.
+    static func makePickableModels(from models: [ModelTileContents.Model]) -> [ModelTilePickableModel] {
+        var result: [ModelTilePickableModel] = []
+        result.reserveCapacity(models.count)
+        for model in models where model.indexCount > 0 {
+            result.append(ModelTilePickableModel(
+                id: model.id,
+                isLandmark: isLandmarkModelID(model.id),
+                latitude: model.latitude,
+                longitude: model.longitude,
+                altitudeMeters: model.altitudeMeters,
+                boundsMin: model.boundsMinimum,
+                boundsMax: model.boundsMaximum,
+                primaryOsmId: resolvePrimaryOsmId(for: model)
+            ))
+        }
+        return result
     }
 
     /// Splits a tile's models (sorted by `firstIndex`) into coalesced index
@@ -191,6 +254,7 @@ final class ModelTileMesh: @unchecked Sendable {
         self.landmarkIndexRanges = partitioned.landmark
         self.boundsMinimum = contents.boundsMinimum
         self.boundsMaximum = contents.boundsMaximum
+        self.pickableModels = Self.makePickableModels(from: contents.models)
         self.positionMatrix = contents.positionMatrix
         var replaced: [Int: Set<UInt64>] = [:]
         var landmarkReplaced: [Int: Set<UInt64>] = [:]

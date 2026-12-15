@@ -206,10 +206,12 @@ final class EndureWorldTests: XCTestCase {
             elevationSampler: { _, _ in 42.0 },
             sceneModelHitTester: { _, _ in (id: 7, coordinate: GeoCoordinate(latitude: lat, longitude: lng)) }
         )
-        if case let .proceduralBuilding(tileKey, osmId, seed, _, _, _) = hit2 {
+        if case let .proceduralBuilding(tileKey, osmId, seed, _, _, _, modelId, landmarkSlug) = hit2 {
             XCTAssertEqual(tileKey, "15/5270/12708")
             XCTAssertEqual(osmId, 987654)
             XCTAssertEqual(seed, 0.42, accuracy: 1e-5)
+            XCTAssertNil(modelId)
+            XCTAssertNil(landmarkSlug)
         } else {
             XCTFail("Expected proceduralBuilding hit, got \(String(describing: hit2))")
         }

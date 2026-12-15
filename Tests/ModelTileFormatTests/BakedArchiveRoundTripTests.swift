@@ -22,6 +22,9 @@ final class BakedArchiveRoundTripTests: XCTestCase {
 
         XCTAssertEqual([contents.zoom, contents.x, contents.y], [14, 8188, 5447])
         XCTAssertEqual(contents.models.map(\.id), ["lmk_polygonia_gherkin_tower"])
+        XCTAssertEqual(contents.models[0].latitude, 51.5145, accuracy: 0.01)
+        XCTAssertEqual(contents.models[0].longitude, -0.0803, accuracy: 0.01)
+        XCTAssertTrue(contents.models[0].altitudeMeters.isFinite)
         XCTAssertFalse(contents.models[0].replacedBuildings.isEmpty, "auto-resolved replaced buildings must be present")
         XCTAssertGreaterThan(contents.vertexCount, 0)
         XCTAssertGreaterThan(contents.indexCount, 0)

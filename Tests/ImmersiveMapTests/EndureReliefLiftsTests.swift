@@ -647,9 +647,11 @@ final class EndureReliefLiftsTests: XCTestCase {
             elevationSampler: nil,
             sceneModelHitTester: nil
         )
-        if case let .proceduralBuilding(tileKey, osmId, _, _, _, _) = hit {
+        if case let .proceduralBuilding(tileKey, osmId, _, _, _, _, modelId, landmarkSlug) = hit {
             XCTAssertEqual(tileKey, "15/5270/12708")
             XCTAssertEqual(osmId, 424242)
+            XCTAssertNil(modelId)
+            XCTAssertNil(landmarkSlug)
         } else {
             XCTFail("Expected lifted proceduralBuilding hit at z=160m, got \(String(describing: hit))")
         }

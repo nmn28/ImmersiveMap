@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import ModelTileFormat
+import simd
 
 /// One model tile that casts into the frame's shadow map: the loaded tile
 /// and the copy of the world it draws in. Its models never move, so the
@@ -146,6 +147,19 @@ struct EndureShadowSignature: Equatable {
     let castersHash: Int
 }
 
+/// Snapshot of a model-archive tile drawn on the current frame, carried from
+/// `ModelTileRenderSubsystem` to `EndureWorldRenderSubsystem` -> `EndurePickFrameState`
+/// so unified ray-picking tests against exact drawn archive/landmark transforms.
+struct DrawnArchiveModelTile: Equatable, Sendable {
+    let tileKey: String
+    /// Tile-space (`0...4096`, Z up) to flat-world transform including terrain
+    /// `liftWorldZ` and extrusion-rise `-depth`.
+    let modelMatrix: matrix_float4x4
+    let inverseModelMatrix: matrix_float4x4
+    let landmarksOnly: Bool
+    let pickableModels: [ModelTilePickableModel]
+}
+
 struct SceneModelFrameState {
     static let empty = SceneModelFrameState(hasActiveAnimations: false,
                                             hasShadowCasters: false,
@@ -177,6 +191,9 @@ struct SceneModelFrameState {
     /// the model at; the engine forwards them so the controller's descriptor
     /// stays truthful and the app's completion fires exactly once.
     var pathAnimationResults: [SceneModelPathAnimationResult]
+    /// Model-archive and landmark tiles drawn in view on this frame, used for
+    /// unified 3D building/landmark ray-picking.
+    var drawnArchiveModelTiles: [DrawnArchiveModelTile] = []
 }
 
 extension SceneModelFrameState: FrameState {

@@ -114,7 +114,24 @@ struct EndureKitTilePayload: Sendable {
     let tileLng: Double
     let instances: [EndureKitTileInstance]
     let ranges: [EndureKitTileRange]
+    let buildingPickSpans: [EndureBuildingPickSpan]
     let revision: UInt64
+
+    init(tileKey: String,
+         tileLat: Double,
+         tileLng: Double,
+         instances: [EndureKitTileInstance],
+         ranges: [EndureKitTileRange],
+         buildingPickSpans: [EndureBuildingPickSpan] = [],
+         revision: UInt64) {
+        self.tileKey = tileKey
+        self.tileLat = tileLat
+        self.tileLng = tileLng
+        self.instances = instances
+        self.ranges = ranges
+        self.buildingPickSpans = buildingPickSpans
+        self.revision = revision
+    }
 }
 
 struct EndureUserLocationState: Equatable, Sendable {
@@ -220,11 +237,15 @@ struct EndurePickFrameState: Sendable {
     let flatRenderPan: SIMD2<Double>
     let renderMapSize: Double
     let isFlatMode: Bool
+    let planningZoom: Double
     let reliefDatumMetres: Float
     let reliefStrength: Float
     let reliefUnitsPerMetre: Float
     let buildingUpperLiftsByTile: [String: [Float]]
+    let kitLiftsByTile: [String: [Float]]
+    let activeKitTileKeys: Set<String>?
     let propGroundMetersByBatch: [String: [Float]]
+    let drawnArchiveModelTiles: [DrawnArchiveModelTile]
 
     init(projectionView: simd_float4x4,
          inverseProjectionView: simd_float4x4,
@@ -232,22 +253,30 @@ struct EndurePickFrameState: Sendable {
          flatRenderPan: SIMD2<Double>,
          renderMapSize: Double,
          isFlatMode: Bool,
+         planningZoom: Double = 16.0,
          reliefDatumMetres: Float,
          reliefStrength: Float,
          reliefUnitsPerMetre: Float,
          buildingUpperLiftsByTile: [String: [Float]] = [:],
-         propGroundMetersByBatch: [String: [Float]] = [:]) {
+         kitLiftsByTile: [String: [Float]] = [:],
+         activeKitTileKeys: Set<String>? = nil,
+         propGroundMetersByBatch: [String: [Float]] = [:],
+         drawnArchiveModelTiles: [DrawnArchiveModelTile] = []) {
         self.projectionView = projectionView
         self.inverseProjectionView = inverseProjectionView
         self.cameraEyeWorld = cameraEyeWorld
         self.flatRenderPan = flatRenderPan
         self.renderMapSize = renderMapSize
         self.isFlatMode = isFlatMode
+        self.planningZoom = planningZoom
         self.reliefDatumMetres = reliefDatumMetres
         self.reliefStrength = reliefStrength
         self.reliefUnitsPerMetre = reliefUnitsPerMetre
         self.buildingUpperLiftsByTile = buildingUpperLiftsByTile
+        self.kitLiftsByTile = kitLiftsByTile
+        self.activeKitTileKeys = activeKitTileKeys
         self.propGroundMetersByBatch = propGroundMetersByBatch
+        self.drawnArchiveModelTiles = drawnArchiveModelTiles
     }
 }
 
@@ -614,7 +643,8 @@ private final class EndureControllerStateBox: @unchecked Sendable {
                                 tileLat: Double,
                                 tileLng: Double,
                                 instances: [EndureKitTileInstance],
-                                ranges: [EndureKitTileRange]) {
+                                ranges: [EndureKitTileRange],
+                                buildingPickSpans: [EndureBuildingPickSpan] = []) {
         lock.withLock {
             revisionCounter &+= 1
             if instances.isEmpty || ranges.isEmpty {
@@ -626,6 +656,7 @@ private final class EndureControllerStateBox: @unchecked Sendable {
                     tileLng: tileLng,
                     instances: instances,
                     ranges: ranges,
+                    buildingPickSpans: buildingPickSpans,
                     revision: revisionCounter
                 )
             }
@@ -765,9 +796,10 @@ private final class EndureControllerStateBox: @unchecked Sendable {
     func pickInputs() -> (EndurePickFrameState?,
                           [String: EndureInstancedBatchPayload],
                           [String: EndureProceduralBuildingTilePayload],
+                          [String: EndureKitTilePayload],
                           [String: EndureWaterTilePayload]) {
         lock.withLock {
-            (latestPickFrameState, instancedBatches, buildingTiles, waterTiles)
+            (latestPickFrameState, instancedBatches, buildingTiles, kitTiles, waterTiles)
         }
     }
 
@@ -1136,17 +1168,20 @@ public final class ImmersiveMapEndureController {
     }
 
     /// Uploads ONE immutable per-tile GPU buffer of 64-byte `EndureKitTileInstance`
-    /// transforms and their `(moduleKey, firstInstance, instanceCount)` draw ranges.
+    /// transforms, their `(moduleKey, firstInstance, instanceCount)` draw ranges,
+    /// and optional per-building ray-picking spans (`buildingPickSpans`).
     public func upsertKitTileInstances(tileKey: String,
                                        tileLat: Double,
                                        tileLng: Double,
                                        instances: [EndureKitTileInstance],
-                                       ranges: [EndureKitTileRange]) {
+                                       ranges: [EndureKitTileRange],
+                                       buildingPickSpans: [EndureBuildingPickSpan] = []) {
         stateBox.upsertKitTileInstances(tileKey: tileKey,
                                         tileLat: tileLat,
                                         tileLng: tileLng,
                                         instances: instances,
-                                        ranges: ranges)
+                                        ranges: ranges,
+                                        buildingPickSpans: buildingPickSpans)
         notifyStateChanged()
     }
 
@@ -1272,7 +1307,7 @@ public final class ImmersiveMapEndureController {
 
     public func pick(at viewPoint: CGPoint, viewportSize: CGSize) -> EndurePickResult? {
         guard viewportSize.width > 0, viewportSize.height > 0 else { return nil }
-        let (frameState, batches, buildings, waters) = stateBox.pickInputs()
+        let (frameState, batches, buildings, kitTiles, waters) = stateBox.pickInputs()
         guard let frameState else { return nil }
 
         return EndurePickMath.pick(
@@ -1281,6 +1316,7 @@ public final class ImmersiveMapEndureController {
             frameState: frameState,
             instancedBatches: batches,
             buildingTiles: buildings,
+            kitTiles: kitTiles,
             waterTiles: waters,
             elevationSampler: elevationSampler,
             sceneModelHitTester: sceneModelHitTester

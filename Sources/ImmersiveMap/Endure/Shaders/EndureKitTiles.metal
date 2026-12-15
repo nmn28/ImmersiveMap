@@ -232,6 +232,12 @@ fragment half4 endureKitTileFragment(EndureKitTileVertexOut in [[stage_in]],
         lit += albedo * float3(0.75, 0.85, 1.0) * env.fxParams.z * (0.25 + 0.5 * hemi);
     }
 
+    // Selected building blue highlight (matching endure-kit-tiles.wgsl:234).
+    float highlightSeed = env.fxParams.w;
+    if (highlightSeed > 0.0 && in.seed > 0.0 && abs(in.seed - highlightSeed) < 0.0005) {
+        lit = mix(lit, float3(0.18, 0.46, 1.0), 0.45);
+    }
+
     // Distance fog in linear space before sRGB encoding so horizon blend matches sky exactly.
     float fogNear = env.fogColorAndNear.w;
     float fogFar = env.fogParams.x;

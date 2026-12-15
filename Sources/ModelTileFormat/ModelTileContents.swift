@@ -161,6 +161,12 @@ public struct ModelTileContents: Equatable, Sendable {
 
     public struct Model: Equatable, Sendable {
         public var id: String
+        /// Origin latitude of the model in degrees.
+        public var latitude: Double
+        /// Origin longitude of the model in degrees.
+        public var longitude: Double
+        /// Altitude of the origin above the map surface in meters (already baked into vertices).
+        public var altitudeMeters: Float
         /// The features of the map's own tiles the model stands in for,
         /// each in the map tiles of one zoom: the building's outline and
         /// its parts in the deepest tiles, the groups they are merged into
@@ -172,6 +178,26 @@ public struct ModelTileContents: Equatable, Sendable {
         /// In tile space.
         public var boundsMinimum: SIMD3<Float>
         public var boundsMaximum: SIMD3<Float>
+
+        public init(id: String,
+                    latitude: Double = 0,
+                    longitude: Double = 0,
+                    altitudeMeters: Float = 0,
+                    replacedBuildings: [ReplacedBuilding],
+                    firstIndex: Int,
+                    indexCount: Int,
+                    boundsMinimum: SIMD3<Float>,
+                    boundsMaximum: SIMD3<Float>) {
+            self.id = id
+            self.latitude = latitude
+            self.longitude = longitude
+            self.altitudeMeters = altitudeMeters
+            self.replacedBuildings = replacedBuildings
+            self.firstIndex = firstIndex
+            self.indexCount = indexCount
+            self.boundsMinimum = boundsMinimum
+            self.boundsMaximum = boundsMaximum
+        }
     }
 
     public struct Texture: Equatable, Sendable {
@@ -378,6 +404,9 @@ public struct ModelTileContents: Equatable, Sendable {
                 throw ModelTileFormatError.malformed("model \(id) reaches outside the replaced buildings")
             }
             models.append(Model(id: id,
+                                latitude: latitude,
+                                longitude: longitude,
+                                altitudeMeters: altitudeMeters,
                                 replacedBuildings: Array(replacedElements[firstReplaced..<(firstReplaced + replacedCount)]),
                                 firstIndex: firstIndex,
                                 indexCount: modelIndexCount,
