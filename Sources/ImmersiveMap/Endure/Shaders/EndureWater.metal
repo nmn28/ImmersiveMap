@@ -142,10 +142,42 @@ fragment float4 endureWaterFragment(EndureWaterVertexOut in [[stage_in]],
         discard_fragment();
     }
 
-    float t = env.fogParams.w;
     float uNight = clamp(env.sunDirAndNight.w, 0.0, 1.0);
-    float uDusk = clamp(env.sunColorAndDusk.w, 0.0, 1.0);
     float3 sDir = normalize(env.sunDirAndNight.xyz);
+
+    int wMat = int(in.materialId + 0.5);
+    bool isPool = (wMat == 17);
+    bool isRiver = (wMat == 39);
+    bool isOcean = (wMat == 40 || wMat == 41);
+    bool isDynamic = (wMat == 41);
+
+    // PoolCoping (43): matte architectural stone; PoolTile (44): matte ceramic tile.
+    // Rendered as solid matte surfaces without wave ripples, refraction, Fresnel reflection, or ice.
+    if (wMat == 43 || wMat == 44) {
+        float3 n = normalize(in.baseNormal);
+        float ndotl = max(dot(n, sDir), 0.0);
+        float hemi = 0.5 + 0.5 * n.y;
+        float sunVis = smoothstep(-0.05, 0.08, sDir.y) * (1.0 - uNight);
+
+        float3 ambient = env.ambientColorAndHour.rgb * mix(0.78, 1.05, hemi);
+        float3 direct = env.sunColorAndDusk.rgb * ndotl * sunVis * 0.72;
+        float3 dayLit = in.baseColor * (ambient + direct);
+        float3 nightAmbient = max(ambient * 0.65,
+                                  mix(float3(0.18, 0.22, 0.32), float3(0.28, 0.34, 0.46), hemi));
+        float3 nightLit = in.baseColor * nightAmbient;
+        float3 lit = mix(dayLit, nightLit, uNight);
+
+        float shadowFactor = sampleShadowFactor(shadow, shadowMap, in.worldPos, float3(0.0, 0.0, 1.0));
+        float3 shadowTint = shadowColorMultiplier(shadow, shadowFactor);
+
+        float3 outRGB = lit * shadowTint;
+        outRGB = endureApplyDistanceFog(outRGB, in.camDistM, env);
+        outRGB = float3(applyGroundFog(half3(outRGB), in.worldPos, groundFog));
+        return float4(outRGB, feather);
+    }
+
+    float t = env.fogParams.w;
+    float uDusk = clamp(env.sunColorAndDusk.w, 0.0, 1.0);
     float3 vL = normalize(tile.cameraLocalPos.xyz - in.localPos);
 
     float iceCover = env.waterParams0.x;
@@ -163,12 +195,6 @@ fragment float4 endureWaterFragment(EndureWaterVertexOut in [[stage_in]],
     float windLen = length(windRaw);
     float2 windVec = windLen > 1e-4 ? (windRaw / windLen) : float2(0.7071, -0.7071);
     float2 windPerp = float2(-windVec.y, windVec.x);
-
-    int wMat = int(in.materialId + 0.5);
-    bool isPool = (wMat == 17);
-    bool isRiver = (wMat == 39);
-    bool isOcean = (wMat == 40 || wMat == 41);
-    bool isDynamic = (wMat == 41);
 
     float2 worldXZ = in.worldMeters.xz;
 
