@@ -92,8 +92,49 @@ final class RenderFrameEngine {
     /// completion thread and read on the main thread when the next frame's
     /// diagnostics are built.
     private let lastCompletedGPUFrameDuration = OSAllocatedUnfairLock<TimeInterval>(initialState: 0)
+    /// App/scene lifecycle gate: false while `scenePhase` is `.inactive` or `.background`
+    /// (or after `willResignActive`). Checked BEFORE creating or committing any `MTLCommandBuffer`.
+    private let appActiveState = OSAllocatedUnfairLock<Bool>(initialState: true)
+    /// Monotonic count of Metal command buffers actually committed by this engine.
+    private let submittedFrameCountState = OSAllocatedUnfairLock<UInt64>(initialState: 0)
 
     private(set) var currentDiagnostics: FrameDiagnostics?
+
+    var isAppActive: Bool {
+        appActiveState.withLock { $0 }
+    }
+
+    var submittedFrameCount: UInt64 {
+        submittedFrameCountState.withLock { $0 }
+    }
+
+    func setAppActive(_ active: Bool) {
+        appActiveState.withLock { $0 = active }
+    }
+
+    func pauseRenderingForInactive() {
+        setAppActive(false)
+    }
+
+    func releaseEndureGPUResources() {
+        renderGraph.releaseEndureGPUResources()
+    }
+
+    func gpuMemoryCounters() -> ImmersiveMapGPUMemoryCounters {
+        let stats = renderGraph.endureGpuStats() ?? .zero
+        let raster = renderGraph.endureRasterOverlayCacheCounters()
+        let textureCount = stats.textureCount + raster.textureCount
+        let textureBytes = stats.textureBytes + raster.textureBytes
+        return ImmersiveMapGPUMemoryCounters(
+            gpuMemoryBytes: stats.totalGpuBytes + raster.textureBytes,
+            bufferCount: stats.bufferCount,
+            bufferBytes: stats.bufferBytes,
+            textureCount: textureCount,
+            textureBytes: textureBytes,
+            tileCount: stats.tileCount,
+            submittedFrameCount: submittedFrameCount
+        )
+    }
 
     /// The active terrain relief store, or nil when ground relief is disabled.
     var groundReliefStore: GroundReliefStore? {
@@ -215,6 +256,10 @@ final class RenderFrameEngine {
     /// and never blocks in `nextDrawable()` mid-encode.
     @discardableResult
     func render(to layer: CAMetalLayer, drawable: any CAMetalDrawable) -> Bool {
+        guard isAppActive else {
+            recordSkippedFrame(reason: .appInactive)
+            return false
+        }
         updatePresentationSyncMode(layer: layer)
         guard let frameSlotIndex = inFlightFramePool.tryAcquire() else {
             recordSkippedFrame(reason: .inFlightSlotsExhausted)
@@ -261,6 +306,10 @@ final class RenderFrameEngine {
     /// Metal completion thread only when this call returned `true`.
     @discardableResult
     func render(offscreen request: RenderFrameOffscreenRequest) -> Bool {
+        guard isAppActive else {
+            recordSkippedFrame(reason: .appInactive)
+            return false
+        }
         guard let frameSlotIndex = inFlightFramePool.tryAcquire() else {
             recordSkippedFrame(reason: .inFlightSlotsExhausted)
             return false
@@ -302,6 +351,14 @@ final class RenderFrameEngine {
         eventSink.attachTileLoadingStatus(provider: nil)
         persistentContext.tileLoadingStatusReporter?.onChange = nil
         eventSink.invalidateDelivery()
+        renderGraph.teardown()
+        attachments.reset()
+    }
+
+    deinit {
+        persistentContext.tileRenderStore.cancelLoading()
+        renderGraph.teardown()
+        attachments.reset()
     }
 
     // MARK: - Memory
@@ -318,6 +375,10 @@ final class RenderFrameEngine {
                              frameSlotIndex: Int,
                              acquireTarget: () -> FrameRenderTarget?,
                              onGPUComplete: (@Sendable (Bool) -> Void)?) -> Bool {
+        guard isAppActive else {
+            recordSkippedFrame(reason: .appInactive)
+            return false
+        }
         let signposter = MapSignposts.render
         let frameSignpostState = signposter.beginInterval("frame")
         defer { signposter.endInterval("frame", frameSignpostState) }
@@ -661,6 +722,7 @@ final class RenderFrameEngine {
         } else {
             commandBuffer.commit()
         }
+        submittedFrameCountState.withLock { $0 &+= 1 }
         renderGraph.frameCommitted()
         return true
     }

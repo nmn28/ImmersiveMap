@@ -3,6 +3,47 @@
 
 import QuartzCore
 
+/// Live GPU resource & submission counters for a map view's renderer.
+public struct ImmersiveMapGPUMemoryCounters: Equatable, Sendable {
+    public let gpuMemoryBytes: Int
+    public let bufferCount: Int
+    public let bufferBytes: Int
+    public let textureCount: Int
+    public let textureBytes: Int
+    public let tileCount: Int
+    public let submittedFrameCount: UInt64
+
+    public init(gpuMemoryBytes: Int = 0,
+                bufferCount: Int = 0,
+                bufferBytes: Int = 0,
+                textureCount: Int = 0,
+                textureBytes: Int = 0,
+                tileCount: Int = 0,
+                submittedFrameCount: UInt64 = 0) {
+        self.gpuMemoryBytes = gpuMemoryBytes
+        self.bufferCount = bufferCount
+        self.bufferBytes = bufferBytes
+        self.textureCount = textureCount
+        self.textureBytes = textureBytes
+        self.tileCount = tileCount
+        self.submittedFrameCount = submittedFrameCount
+    }
+
+    public static let zero = ImmersiveMapGPUMemoryCounters()
+}
+
+/// Combined render-loop 3-tier pacing state and live GPU buffer/texture/frame counters.
+public struct ImmersiveMapRenderDiagnostics: Equatable, Sendable {
+    public let renderLoopPolicy: RenderLoopPolicyState
+    public let gpuCounters: ImmersiveMapGPUMemoryCounters
+
+    public init(renderLoopPolicy: RenderLoopPolicyState,
+                gpuCounters: ImmersiveMapGPUMemoryCounters) {
+        self.renderLoopPolicy = renderLoopPolicy
+        self.gpuCounters = gpuCounters
+    }
+}
+
 /// Owns the render-loop runtime state of a single map view.
 /// Wraps `ImmersiveMapRenderDriver`, tracks render activities, frame requests, and renderer attachment.
 package final class ImmersiveMapRenderRuntime {
@@ -42,6 +83,28 @@ package final class ImmersiveMapRenderRuntime {
         driver.cameraAnimationRenderingActive
     }
 
+    var isAppActive: Bool {
+        driver.isAppActive
+    }
+
+    var isPaused: Bool {
+        driver.isPaused
+    }
+
+    var preferredFramesPerSecond: Int {
+        driver.preferredFramesPerSecond
+    }
+
+    func policyState(at now: CFTimeInterval = CACurrentMediaTime()) -> RenderLoopPolicyState {
+        driver.policyState(at: now)
+    }
+
+    func diagnostics(at now: CFTimeInterval = CACurrentMediaTime()) -> ImmersiveMapRenderDiagnostics {
+        let policy = driver.policyState(at: now)
+        let counters = renderer?.gpuMemoryCounters() ?? .zero
+        return ImmersiveMapRenderDiagnostics(renderLoopPolicy: policy, gpuCounters: counters)
+    }
+
     @MainActor
     func start(frameDelegate: ImmersiveMapRenderDriverFrameDelegate,
                layer: CAMetalLayer) {
@@ -55,6 +118,15 @@ package final class ImmersiveMapRenderRuntime {
 
     func setParked(_ parked: Bool) {
         driver.setParked(parked)
+    }
+
+    func setAppActive(_ active: Bool) {
+        driver.setAppActive(active)
+        renderer?.setAppActive(active)
+    }
+
+    func pauseRenderingForInactive() {
+        setAppActive(false)
     }
 
     func attachRenderer(_ renderer: RenderFrameEngine) {
@@ -142,6 +214,11 @@ package final class ImmersiveMapRenderRuntime {
                            active: isActive)
     }
 
+    func setEndureAmbientEffectsRenderingActive(_ isActive: Bool) {
+        driver.setActivity(.endureAmbientEffects,
+                           active: isActive)
+    }
+
     /// See `ImmersiveMapRenderDriver.noteExternalCameraDrive`.
     func noteExternalCameraDrive() {
         driver.noteExternalCameraDrive()
@@ -155,8 +232,8 @@ package final class ImmersiveMapRenderRuntime {
         setAnimatedZoomRenderingActive(state.animatedZoomRenderingActive)
     }
 
-    func beginFrame() -> Bool {
-        driver.beginFrame()
+    func beginFrame(at now: CFTimeInterval = CACurrentMediaTime()) -> Bool {
+        driver.beginFrame(at: now)
     }
 
     func continueFrameAfterPreparation() -> Bool {

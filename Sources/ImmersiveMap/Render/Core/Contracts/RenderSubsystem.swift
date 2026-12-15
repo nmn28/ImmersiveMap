@@ -20,6 +20,9 @@ protocol RenderSubsystem: AnyObject {
     /// depends on the encoded GPU work must not be committed before this hook.
     func frameCommitted()
     func handleMemoryWarning()
+    /// Releases all GPU buffers, textures, and transient caches owned by this subsystem
+    /// when the owning renderer is discarded or torn down.
+    func teardown()
 }
 
 /// A subsystem implements the steps it has work in. The rest do nothing.
@@ -29,4 +32,5 @@ extension RenderSubsystem {
     func encode(layer _: RenderLayer, encoder _: MTLRenderCommandEncoder, frameContext _: FrameContext) {}
     func frameCommitted() {}
     func handleMemoryWarning() {}
+    func teardown() {}
 }

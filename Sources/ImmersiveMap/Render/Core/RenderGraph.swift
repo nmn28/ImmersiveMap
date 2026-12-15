@@ -47,4 +47,24 @@ final class RenderGraph {
     func handleMemoryWarning() {
         registry.handleMemoryWarning()
     }
+
+    func teardown() {
+        registry.teardown()
+    }
+
+    func releaseEndureGPUResources() {
+        registry.firstSubsystem(ofType: EndureWorldRenderSubsystem.self)?.releaseAllGPUResources()
+        registry.firstSubsystem(ofType: EndureRasterOverlaySubsystem.self)?.teardown()
+    }
+
+    func endureGpuStats() -> EndureGpuStats? {
+        registry.firstSubsystem(ofType: EndureWorldRenderSubsystem.self)?.computeGpuStats()
+    }
+
+    func endureRasterOverlayCacheCounters() -> (textureCount: Int, textureBytes: Int) {
+        guard let raster = registry.firstSubsystem(ofType: EndureRasterOverlaySubsystem.self) else {
+            return (0, 0)
+        }
+        return (raster.textureCache.count, raster.textureCache.totalGpuBytes)
+    }
 }

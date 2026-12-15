@@ -5,6 +5,11 @@ import CoreGraphics
 import Foundation
 import OSLog
 import QuartzCore
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 /// Logic shared by the UIKit/AppKit host views for owning the runtime graph and `RenderFrameEngine`:
 /// applying settings, syncing controllers, creating and recreating the renderer.
@@ -21,6 +26,9 @@ final class ImmersiveMapHostRuntime {
     /// marker views into the video.
     private var currentAnnotationContent: AnnotationViewContent?
     private var powerStateObservers: NotificationObserverBag?
+    /// Watches app/scene active/inactive lifecycle transitions so Metal command
+    /// buffer submission stops immediately on `.inactive` / `willResignActive`.
+    private var appLifecycleObservers: NotificationObserverBag?
     /// Watches for the archive's depth turning out other than the one the
     /// map was planned by (`TileArchiveDepths.didChange`).
     private var archiveDepthObserver: NotificationObserverBag?
@@ -57,8 +65,61 @@ final class ImmersiveMapHostRuntime {
             guard let self else { return }
             self.applySettings(self.runtimeGraph.cameraRuntime.currentSettings)
         }
+        runtimeGraph.endureRuntime.onControllerDetached = { [weak self] in
+            self?.renderer?.releaseEndureGPUResources()
+        }
         subscribeToPowerStateNotifications()
+        subscribeToAppLifecycleNotifications()
         subscribeToArchiveDepthChanges()
+    }
+
+    /// Stops submitting Metal command buffers immediately on `willResignActive`
+    /// (`.inactive`) and `didEnterBackground`, and resumes cleanly on `didBecomeActive`.
+    /// Works alongside SwiftUI `@Environment(\.scenePhase)` as a belt-and-suspenders guard.
+    private func subscribeToAppLifecycleNotifications() {
+        let center = NotificationCenter.default
+        #if canImport(UIKit)
+        appLifecycleObservers = NotificationObserverBag(observers: [
+            center.addObserver(forName: UIApplication.willResignActiveNotification,
+                               object: nil,
+                               queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.pauseRenderingForInactive()
+                }
+            },
+            center.addObserver(forName: UIApplication.didEnterBackgroundNotification,
+                               object: nil,
+                               queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.pauseRenderingForInactive()
+                }
+            },
+            center.addObserver(forName: UIApplication.didBecomeActiveNotification,
+                               object: nil,
+                               queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.setAppActive(true)
+                }
+            }
+        ])
+        #elseif canImport(AppKit)
+        appLifecycleObservers = NotificationObserverBag(observers: [
+            center.addObserver(forName: NSApplication.willResignActiveNotification,
+                               object: nil,
+                               queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.pauseRenderingForInactive()
+                }
+            },
+            center.addObserver(forName: NSApplication.didBecomeActiveNotification,
+                               object: nil,
+                               queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.setAppActive(true)
+                }
+            }
+        ])
+        #endif
     }
 
     /// When the archive's header names a depth other than the one the map
@@ -120,6 +181,24 @@ final class ImmersiveMapHostRuntime {
 
     func requestFrame() {
         runtimeGraph.renderRuntime.requestFrame()
+    }
+
+    func setAppActive(_ active: Bool) {
+        runtimeGraph.renderRuntime.setAppActive(active)
+    }
+
+    func pauseRenderingForInactive() {
+        runtimeGraph.renderRuntime.pauseRenderingForInactive()
+    }
+
+    func renderDiagnostics() -> ImmersiveMapRenderDiagnostics {
+        runtimeGraph.renderRuntime.diagnostics()
+    }
+
+    func prepareForDiscard() {
+        pendingRendererCreation?.cancel()
+        pendingRendererCreation = nil
+        renderer?.prepareForDiscard()
     }
 
     func handleMemoryPressure() {
@@ -242,6 +321,7 @@ final class ImmersiveMapHostRuntime {
         syncEndureController(nil)
         syncTourVideoRecorder(nil)
         updateAnnotationContent(nil)
+        renderer?.releaseEndureGPUResources()
     }
 
 

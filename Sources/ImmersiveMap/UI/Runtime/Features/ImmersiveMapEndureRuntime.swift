@@ -15,6 +15,7 @@ final class ImmersiveMapEndureRuntime: EndureRenderSource, @unchecked Sendable {
     private weak var reliefStore: GroundReliefStore?
     private var activeEnvironmentOverride: EndureEnvironmentSettings?
     private var environmentSettingsChangedHandler: (@MainActor (EndureEnvironmentSettings) -> Void)?
+    private var controllerDetachedHandler: (@MainActor () -> Void)?
 
     init() {}
 
@@ -22,6 +23,12 @@ final class ImmersiveMapEndureRuntime: EndureRenderSource, @unchecked Sendable {
     var onEnvironmentSettingsChanged: (@MainActor (EndureEnvironmentSettings) -> Void)? {
         get { lock.withLock { environmentSettingsChangedHandler } }
         set { lock.withLock { environmentSettingsChangedHandler = newValue } }
+    }
+
+    @MainActor
+    var onControllerDetached: (@MainActor () -> Void)? {
+        get { lock.withLock { controllerDetachedHandler } }
+        set { lock.withLock { controllerDetachedHandler = newValue } }
     }
 
     @MainActor
@@ -48,7 +55,9 @@ final class ImmersiveMapEndureRuntime: EndureRenderSource, @unchecked Sendable {
 
         guard let newController else {
             renderRuntime.setEndureContinuousRenderingActive(false)
+            renderRuntime.setEndureAmbientEffectsRenderingActive(false)
             renderRuntime.setBeforeFrameAction(nil)
+            onControllerDetached?()
             return
         }
 
@@ -64,8 +73,9 @@ final class ImmersiveMapEndureRuntime: EndureRenderSource, @unchecked Sendable {
                 }
                 self.onEnvironmentSettingsChanged?(env)
             },
-            onContinuousRenderingChanged: { [weak renderRuntime] enabled in
-                renderRuntime?.setEndureContinuousRenderingActive(enabled)
+            onRenderPacingChanged: { [weak renderRuntime] demand in
+                renderRuntime?.setEndureContinuousRenderingActive(demand.wantsFullRateContinuous)
+                renderRuntime?.setEndureAmbientEffectsRenderingActive(demand.wantsAmbientEffects)
             },
             onBeforeFrameChanged: { [weak renderRuntime] action in
                 renderRuntime?.setBeforeFrameAction(action)
@@ -83,6 +93,9 @@ final class ImmersiveMapEndureRuntime: EndureRenderSource, @unchecked Sendable {
                     return nil
                 }
                 return (id: hit.selection.objectID, coordinate: coord)
+            },
+            renderDiagnosticsProvider: { [weak renderRuntime] in
+                renderRuntime?.diagnostics()
             }
         )
         renderRuntime.requestFrame(reason: .externalStateChanged)
@@ -99,7 +112,9 @@ final class ImmersiveMapEndureRuntime: EndureRenderSource, @unchecked Sendable {
         }
         prev?.detachRuntime(ownedBy: self)
         renderRuntime?.setEndureContinuousRenderingActive(false)
+        renderRuntime?.setEndureAmbientEffectsRenderingActive(false)
         renderRuntime?.setBeforeFrameAction(nil)
+        onControllerDetached?()
     }
 
     func attachReliefStore(_ store: GroundReliefStore?) {

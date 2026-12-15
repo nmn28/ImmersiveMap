@@ -78,6 +78,7 @@ enum RenderSkipReason: String, CaseIterable, Hashable {
     case inFlightSlotsExhausted
     case missingDrawable
     case missingCommandBuffer
+    case appInactive
     case noLabelContent
     case noPinContent
     case noSceneModelContent

@@ -22,6 +22,7 @@ import AppKit
 // launch environment, no keys or secrets.
 
 public struct ImmersiveMapView: View {
+    @Environment(\.scenePhase) private var scenePhase
     /// The settings the map draws by: a style file's, changed by the
     /// modifiers. Nil where the file gave none (`styleFileError`), and the
     /// view then says why in the map's place.
@@ -113,7 +114,8 @@ public struct ImmersiveMapView: View {
                                         reliefLoadedAction: reliefLoadedAction,
                                         annotationContent: annotationContent,
                                         tourVideoRecorder: tourVideoRecorder,
-                                        debugPanel: debugPanel)
+                                        debugPanel: debugPanel,
+                                        isSceneActive: scenePhase == .active)
             .immersiveMapCameraControlsOverlay(
                 isEnabled: isCameraUIControlsEnabled && settings.controls.isHidden == false,
                 camera: cameraController,
@@ -158,6 +160,7 @@ private struct ImmersiveMapUIViewRepresentable: UIViewRepresentable {
     let annotationContent: AnnotationViewContent?
     let tourVideoRecorder: ImmersiveMapTourVideoRecorder?
     let debugPanel: ImmersiveMapDebugPanel?
+    let isSceneActive: Bool
 
     public func makeUIView(context: Context) -> ImmersiveMapUIView {
         // Adopt a parked view when reuse is on: renderer and tile cache come
@@ -180,6 +183,7 @@ private struct ImmersiveMapUIViewRepresentable: UIViewRepresentable {
                                        terrainSurroundingsAction: terrainSurroundingsAction,
                                        reliefLoadedAction: reliefLoadedAction,
                                        annotationContent: annotationContent)
+            adopted.setAppActive(isSceneActive)
             return adopted
         }
         let uiView = ImmersiveMapUIView(frame: .zero,
@@ -199,10 +203,12 @@ private struct ImmersiveMapUIViewRepresentable: UIViewRepresentable {
                                         terrainSurroundingsAction: terrainSurroundingsAction,
                                         reliefLoadedAction: reliefLoadedAction,
                                         annotationContent: annotationContent)
+        uiView.setAppActive(isSceneActive)
         return uiView
     }
 
     public func updateUIView(_ uiView: ImmersiveMapUIView, context: Context) {
+        uiView.setAppActive(isSceneActive)
         uiView.update(settings: settings,
                       pinsController: pinsController,
                       sceneModelsController: sceneModelsController,
@@ -251,6 +257,7 @@ private struct ImmersiveMapUIViewRepresentable: NSViewRepresentable {
     let annotationContent: AnnotationViewContent?
     let tourVideoRecorder: ImmersiveMapTourVideoRecorder?
     let debugPanel: ImmersiveMapDebugPanel?
+    let isSceneActive: Bool
 
     public func makeNSView(context: Context) -> ImmersiveMapNSView {
         // Adopt a parked view when reuse is on: renderer and tile cache come
@@ -273,6 +280,7 @@ private struct ImmersiveMapUIViewRepresentable: NSViewRepresentable {
                                        terrainSurroundingsAction: terrainSurroundingsAction,
                                        reliefLoadedAction: reliefLoadedAction,
                                        annotationContent: annotationContent)
+            adopted.setAppActive(isSceneActive)
             return adopted
         }
         let nsView = ImmersiveMapNSView(frame: .zero,
@@ -292,10 +300,12 @@ private struct ImmersiveMapUIViewRepresentable: NSViewRepresentable {
                                         terrainSurroundingsAction: terrainSurroundingsAction,
                                         reliefLoadedAction: reliefLoadedAction,
                                         annotationContent: annotationContent)
+        nsView.setAppActive(isSceneActive)
         return nsView
     }
 
     public func updateNSView(_ nsView: ImmersiveMapNSView, context: Context) {
+        nsView.setAppActive(isSceneActive)
         nsView.update(settings: settings,
                       pinsController: pinsController,
                       sceneModelsController: sceneModelsController,

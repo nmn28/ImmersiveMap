@@ -30,6 +30,22 @@ final class ImmersiveMapRenderDriver: NSObject {
         pacing.isCameraAnimationRenderingActive
     }
 
+    var isAppActive: Bool {
+        pacing.isAppActive
+    }
+
+    var isPaused: Bool {
+        displayLink?.isPaused ?? pacing.shouldPauseDisplayLink
+    }
+
+    var preferredFramesPerSecond: Int {
+        pacing.targetFramesPerSecond
+    }
+
+    func policyState(at now: CFTimeInterval = CACurrentMediaTime()) -> RenderLoopPolicyState {
+        pacing.policyState(at: now)
+    }
+
     /// The layer must already carry its Metal device (the renderer is created
     /// before the loop starts): the link is built from the layer and follows
     /// it for the lifetime of the driver, across renderer recreations and
@@ -51,6 +67,7 @@ final class ImmersiveMapRenderDriver: NSObject {
 
     func attachRenderer(_ renderer: RenderFrameEngine) {
         self.renderer = renderer
+        renderer.setAppActive(pacing.isAppActive)
     }
 
     func detachRenderer() {
@@ -114,6 +131,30 @@ final class ImmersiveMapRenderDriver: NSObject {
         }
     }
 
+    /// Updates app/scene active lifecycle state. Immediately pauses the display
+    /// link and blocks Metal command buffer submission when `active == false`
+    /// (`scenePhase == .inactive` or `.background` or `willResignActive`).
+    /// Cleanly resumes and requests a redraw when returning to `active == true`.
+    func setAppActive(_ active: Bool) {
+        performOnMain {
+            let wasActive = self.pacing.isAppActive
+            self.renderer?.setAppActive(active)
+            self.updatePacing {
+                self.pacing.setAppActive(active, at: CACurrentMediaTime())
+                if active && wasActive == false {
+                    self.pacing.requestOneFrame(reason: .externalStateChanged,
+                                                at: CACurrentMediaTime())
+                }
+            }
+        }
+    }
+
+    /// Immediately pauses rendering for `.inactive` / `willResignActive` so zero
+    /// Metal command buffers are created or committed while the app is inactive.
+    func pauseRenderingForInactive() {
+        setAppActive(false)
+    }
+
     func stop() {
         // Full teardown (host-runtime deinit / pool drop): the engine is being
         // discarded with the driver: stop its tile loader and cut late event
@@ -136,8 +177,8 @@ final class ImmersiveMapRenderDriver: NSObject {
     }
     #endif
 
-    func beginFrame() -> Bool {
-        pacing.expireExternalCameraDrive(at: CACurrentMediaTime())
+    func beginFrame(at now: CFTimeInterval = CACurrentMediaTime()) -> Bool {
+        pacing.advance(at: now)
         guard pacing.needsFrameRendering else {
             applyDisplayLinkState()
             return false
@@ -159,7 +200,7 @@ final class ImmersiveMapRenderDriver: NSObject {
     func renderFrame(layer: CAMetalLayer,
                      drawable: any CAMetalDrawable,
                      isRenderable: Bool) -> Bool {
-        guard isRenderable else {
+        guard isRenderable, pacing.isAppActive, pacing.needsFrameRendering else {
             applyDisplayLinkState()
             return false
         }

@@ -185,11 +185,24 @@ struct EndureWorldSnapshot: Sendable {
             || userLocation?.isRenderable == true
     }
 
+    var hasAmbientAnimatedEffects: Bool {
+        weather.needsContinuousRendering
+            || environment.cloudCover > 0.01
+            || waterTiles.isEmpty == false
+            || instancedBatches.values.contains(where: { $0.instances.contains(where: \.hasWindFlex) })
+    }
+
     var needsContinuousRendering: Bool {
         isContinuousRenderingRequested
-            || weather.needsContinuousRendering
-            || waterTiles.isEmpty == false
     }
+}
+
+/// Separates full-rate continuous rendering (explicit avatar/replay animation)
+/// from ambient animated effects (water tiles, clouds > 0.01, wind batches) that
+/// tick at 20 fps while idle and auto-pause to 0 fps after 10 s idle.
+struct EndureRenderPacingDemand: Equatable, Sendable {
+    let wantsFullRateContinuous: Bool
+    let wantsAmbientEffects: Bool
 }
 
 /// Internal protocol bridged by `ImmersiveMapEndureRuntime` into `RenderPersistentContext`.
@@ -328,29 +341,50 @@ private final class EndureControllerStateBox: @unchecked Sendable {
     var currentReplacedOsmIds: Set<UInt64> { lock.withLock { modelArchiveReplacedOsmIds } }
     var currentNightFactor: Float { lock.withLock { environment.nightFactor } }
 
-    func setEnvironment(_ settings: EndureEnvironmentSettings) {
+    private var hasWindBatchesLocked: Bool {
+        instancedBatches.values.contains { batch in
+            batch.instances.contains(where: \.hasWindFlex)
+        }
+    }
+
+    private var hasAmbientEffectsLocked: Bool {
+        waterTiles.isEmpty == false
+            || weather.needsContinuousRendering
+            || environment.cloudCover > 0.01
+            || hasWindBatchesLocked
+    }
+
+    private var renderPacingDemandLocked: EndureRenderPacingDemand {
+        EndureRenderPacingDemand(
+            wantsFullRateContinuous: continuousRenderingEnabled,
+            wantsAmbientEffects: hasAmbientEffectsLocked
+        )
+    }
+
+    func setEnvironment(_ settings: EndureEnvironmentSettings) -> EndureRenderPacingDemand {
         lock.withLock {
             environment = settings
             if settings.highlightSeed >= 0 {
                 highlightedBuildingSeed = settings.highlightSeed
             }
             snapshotVersion &+= 1
+            return renderPacingDemandLocked
         }
     }
 
-    func setWeather(_ settings: EndureWeatherSettings) -> Bool {
+    func setWeather(_ settings: EndureWeatherSettings) -> EndureRenderPacingDemand {
         lock.withLock {
             weather = settings
             snapshotVersion &+= 1
-            return continuousRenderingEnabled || settings.needsContinuousRendering || waterTiles.isEmpty == false
+            return renderPacingDemandLocked
         }
     }
 
-    func setContinuousRendering(_ enabled: Bool) -> Bool {
+    func setContinuousRendering(_ enabled: Bool) -> EndureRenderPacingDemand {
         lock.withLock {
             continuousRenderingEnabled = enabled
             snapshotVersion &+= 1
-            return enabled || weather.needsContinuousRendering || waterTiles.isEmpty == false
+            return renderPacingDemandLocked
         }
     }
 
@@ -425,7 +459,7 @@ private final class EndureControllerStateBox: @unchecked Sendable {
                          vertices: Data,
                          indices: Data,
                          bodyTypes: [String],
-                         isDynamic: Bool) -> Bool {
+                         isDynamic: Bool) -> EndureRenderPacingDemand {
         lock.withLock {
             revisionCounter &+= 1
             if isDynamic && (vertices.isEmpty || indices.isEmpty) {
@@ -443,16 +477,15 @@ private final class EndureControllerStateBox: @unchecked Sendable {
                 )
             }
             snapshotVersion &+= 1
-            return continuousRenderingEnabled || weather.needsContinuousRendering || waterTiles.isEmpty == false
+            return renderPacingDemandLocked
         }
     }
 
-    func removeWaterTile(key: String) -> (removed: Bool, wantsContinuous: Bool) {
+    func removeWaterTile(key: String) -> (removed: Bool, pacingDemand: EndureRenderPacingDemand) {
         lock.withLock {
             let existed = waterTiles.removeValue(forKey: key) != nil
             if existed { snapshotVersion &+= 1 }
-            let wants = continuousRenderingEnabled || weather.needsContinuousRendering || waterTiles.isEmpty == false
-            return (existed, wants)
+            return (existed, renderPacingDemandLocked)
         }
     }
 
@@ -475,7 +508,9 @@ private final class EndureControllerStateBox: @unchecked Sendable {
         }
     }
 
-    func setInstancedBatch(batchKey: String, assetId: String, instances: [EndureInstanceInput]) {
+    func setInstancedBatch(batchKey: String,
+                           assetId: String,
+                           instances: [EndureInstanceInput]) -> EndureRenderPacingDemand {
         lock.withLock {
             revisionCounter &+= 1
             instancedBatches[batchKey] = EndureInstancedBatchPayload(
@@ -485,14 +520,15 @@ private final class EndureControllerStateBox: @unchecked Sendable {
                 revision: revisionCounter
             )
             snapshotVersion &+= 1
+            return renderPacingDemandLocked
         }
     }
 
-    func removeInstancedBatch(batchKey: String) -> Bool {
+    func removeInstancedBatch(batchKey: String) -> (removed: Bool, pacingDemand: EndureRenderPacingDemand) {
         lock.withLock {
             let existed = instancedBatches.removeValue(forKey: batchKey) != nil
             if existed { snapshotVersion &+= 1 }
-            return existed
+            return (existed, renderPacingDemandLocked)
         }
     }
 
@@ -803,9 +839,41 @@ private final class EndureControllerStateBox: @unchecked Sendable {
         }
     }
 
-    func attachSnapshot() -> (EndureEnvironmentSettings, Bool) {
+    func attachSnapshot() -> (EndureEnvironmentSettings, EndureRenderPacingDemand) {
         lock.withLock {
-            (environment, continuousRenderingEnabled || weather.needsContinuousRendering || waterTiles.isEmpty == false)
+            (environment, renderPacingDemandLocked)
+        }
+    }
+
+    func clearAllResources() -> EndureRenderPacingDemand {
+        lock.withLock {
+            environment = .default
+            weather = .clear
+            textures = nil
+            buildingTiles.removeAll()
+            hiddenBuildingOsmIds.removeAll()
+            highlightedBuildingSeed = -1
+            waterTiles.removeAll()
+            instancedAssets.removeAll()
+            instancedBatches.removeAll()
+            kitPalettes.removeAll()
+            kitModules.removeAll()
+            kitTiles.removeAll()
+            immKitPacks.removeAll()
+            drapedRoutes.removeAll()
+            revisionCounter &+= 1
+            drapedRoutesRevision = revisionCounter
+            overlayVolumes.removeAll()
+            overlayVolumesRevision = revisionCounter
+            rasterOverlays.removeAll()
+            mvtRouteOverlays.removeAll()
+            mvtRouteOverlaysRevision = revisionCounter
+            userLocation = nil
+            continuousRenderingEnabled = false
+            modelArchiveReplacedOsmIds.removeAll()
+            latestPickFrameState = nil
+            snapshotVersion &+= 1
+            return renderPacingDemandLocked
         }
     }
 
@@ -893,10 +961,11 @@ public final class ImmersiveMapEndureController {
     private weak var runtimeOwner: AnyObject?
     private var onStateChanged: (() -> Void)?
     private var onEnvironmentChanged: ((EndureEnvironmentSettings) -> Void)?
-    private var onContinuousRenderingChanged: ((Bool) -> Void)?
+    private var onRenderPacingChanged: ((EndureRenderPacingDemand) -> Void)?
     private var onBeforeFrameChanged: ((((Double) -> Void)?) -> Void)?
     private var elevationSampler: ((Double, Double) -> Double?)?
     private var sceneModelHitTester: ((CGPoint, CGSize) -> (id: UInt64, coordinate: GeoCoordinate)?)?
+    private var renderDiagnosticsProvider: (() -> ImmersiveMapRenderDiagnostics?)?
 
     public init() {}
 
@@ -926,29 +995,45 @@ public final class ImmersiveMapEndureController {
         stateBox.currentReplacedOsmIds
     }
 
+    /// Returns the live render-loop 3-tier policy state and GPU buffer/texture/frame
+    /// counters from the attached map view, or nil when not attached to a view.
+    public func renderDiagnostics() -> ImmersiveMapRenderDiagnostics? {
+        renderDiagnosticsProvider?()
+    }
+
+    /// Releases all CPU-side tiles, meshes, textures, routes, overlays, and resets
+    /// continuous/ambient rendering demands.
+    public func clearAllResources() {
+        let demand = stateBox.clearAllResources()
+        onRenderPacingChanged?(demand)
+        notifyStateChanged()
+    }
+
     // MARK: - Environment & Weather
 
     /// Updates Metal `EndureEnvironmentUniforms` and synchronizes the engine's
     /// `SceneSettings` sun direction, fog/haze, sky/horizon, and stars.
     public func setEnvironment(_ settings: EndureEnvironmentSettings) {
-        stateBox.setEnvironment(settings)
+        let demand = stateBox.setEnvironment(settings)
         onEnvironmentChanged?(settings)
+        onRenderPacingChanged?(demand)
         notifyStateChanged()
     }
 
-    /// Updates weather particles, cloud strata, and lightning. Activates continuous
-    /// rendering while active and drops back to 0 FPS idle when clear.
+    /// Updates weather particles, cloud strata, and lightning. Activates 20 fps
+    /// ambient rendering while active (pausing to 0 fps after 10 s idle) and drops
+    /// immediately to 0 fps when clear.
     public func setWeather(_ settings: EndureWeatherSettings) {
-        let wantsContinuous = stateBox.setWeather(settings)
-        onContinuousRenderingChanged?(wantsContinuous)
+        let demand = stateBox.setWeather(settings)
+        onRenderPacingChanged?(demand)
         notifyStateChanged()
     }
 
-    /// Enables or disables ProMotion-paced continuous rendering on the attached
-    /// `ImmersiveMapRenderDriver` (for avatar/replay/water updates).
+    /// Enables or disables full-rate ProMotion-paced continuous rendering on the
+    /// attached `ImmersiveMapRenderDriver` (for active avatar or replay animation).
     public func setContinuousRendering(_ enabled: Bool) {
-        let wantsContinuous = stateBox.setContinuousRendering(enabled)
-        onContinuousRenderingChanged?(wantsContinuous)
+        let demand = stateBox.setContinuousRendering(enabled)
+        onRenderPacingChanged?(demand)
         notifyStateChanged()
     }
 
@@ -1014,21 +1099,21 @@ public final class ImmersiveMapEndureController {
                                       vertices: Data,
                                       indices: Data,
                                       bodyTypes: [String]) {
-        let wantsContinuous = stateBox.upsertWaterTile(key: key,
-                                                       originLat: tileLat,
-                                                       originLng: tileLng,
-                                                       vertices: vertices,
-                                                       indices: indices,
-                                                       bodyTypes: bodyTypes,
-                                                       isDynamic: false)
-        onContinuousRenderingChanged?(wantsContinuous)
+        let demand = stateBox.upsertWaterTile(key: key,
+                                              originLat: tileLat,
+                                              originLng: tileLng,
+                                              vertices: vertices,
+                                              indices: indices,
+                                              bodyTypes: bodyTypes,
+                                              isDynamic: false)
+        onRenderPacingChanged?(demand)
         notifyStateChanged()
     }
 
     public func removeGroundWaterTile(key: String) {
         let result = stateBox.removeWaterTile(key: key)
         if result.removed {
-            onContinuousRenderingChanged?(result.wantsContinuous)
+            onRenderPacingChanged?(result.pacingDemand)
             notifyStateChanged()
         }
     }
@@ -1038,14 +1123,14 @@ public final class ImmersiveMapEndureController {
                                     originLng: Double,
                                     vertices: Data,
                                     indices: Data) {
-        let wantsContinuous = stateBox.upsertWaterTile(key: key,
-                                                       originLat: originLat,
-                                                       originLng: originLng,
-                                                       vertices: vertices,
-                                                       indices: indices,
-                                                       bodyTypes: ["dynamic"],
-                                                       isDynamic: true)
-        onContinuousRenderingChanged?(wantsContinuous)
+        let demand = stateBox.upsertWaterTile(key: key,
+                                              originLat: originLat,
+                                              originLng: originLng,
+                                              vertices: vertices,
+                                              indices: indices,
+                                              bodyTypes: ["dynamic"],
+                                              isDynamic: true)
+        onRenderPacingChanged?(demand)
         notifyStateChanged()
     }
 
@@ -1067,12 +1152,15 @@ public final class ImmersiveMapEndureController {
     public func setInstancedBatch(batchKey: String,
                                   assetId: String,
                                   instances: [EndureInstanceInput]) {
-        stateBox.setInstancedBatch(batchKey: batchKey, assetId: assetId, instances: instances)
+        let demand = stateBox.setInstancedBatch(batchKey: batchKey, assetId: assetId, instances: instances)
+        onRenderPacingChanged?(demand)
         notifyStateChanged()
     }
 
     public func removeInstancedBatch(batchKey: String) {
-        if stateBox.removeInstancedBatch(batchKey: batchKey) {
+        let result = stateBox.removeInstancedBatch(batchKey: batchKey)
+        if result.removed {
+            onRenderPacingChanged?(result.pacingDemand)
             notifyStateChanged()
         }
     }
@@ -1328,21 +1416,23 @@ public final class ImmersiveMapEndureController {
     func attachRuntime(owner: AnyObject,
                        onStateChanged: @escaping () -> Void,
                        onEnvironmentChanged: @escaping (EndureEnvironmentSettings) -> Void,
-                       onContinuousRenderingChanged: @escaping (Bool) -> Void,
+                       onRenderPacingChanged: @escaping (EndureRenderPacingDemand) -> Void,
                        onBeforeFrameChanged: @escaping (((Double) -> Void)?) -> Void,
                        elevationSampler: @escaping (Double, Double) -> Double?,
-                       sceneModelHitTester: @escaping (CGPoint, CGSize) -> (id: UInt64, coordinate: GeoCoordinate)?) {
+                       sceneModelHitTester: @escaping (CGPoint, CGSize) -> (id: UInt64, coordinate: GeoCoordinate)?,
+                       renderDiagnosticsProvider: @escaping () -> ImmersiveMapRenderDiagnostics?) {
         runtimeOwner = owner
         self.onStateChanged = onStateChanged
         self.onEnvironmentChanged = onEnvironmentChanged
-        self.onContinuousRenderingChanged = onContinuousRenderingChanged
+        self.onRenderPacingChanged = onRenderPacingChanged
         self.onBeforeFrameChanged = onBeforeFrameChanged
         self.elevationSampler = elevationSampler
         self.sceneModelHitTester = sceneModelHitTester
+        self.renderDiagnosticsProvider = renderDiagnosticsProvider
 
-        let (env, wantsContinuous) = stateBox.attachSnapshot()
+        let (env, demand) = stateBox.attachSnapshot()
         onEnvironmentChanged(env)
-        onContinuousRenderingChanged(wantsContinuous)
+        onRenderPacingChanged(demand)
         onBeforeFrameChanged(onBeforeFrame)
     }
 
@@ -1351,10 +1441,11 @@ public final class ImmersiveMapEndureController {
         runtimeOwner = nil
         onStateChanged = nil
         onEnvironmentChanged = nil
-        onContinuousRenderingChanged = nil
+        onRenderPacingChanged = nil
         onBeforeFrameChanged = nil
         elevationSampler = nil
         sceneModelHitTester = nil
+        renderDiagnosticsProvider = nil
     }
 
     nonisolated func snapshot() -> EndureWorldSnapshot {

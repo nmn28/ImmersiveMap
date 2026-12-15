@@ -49,4 +49,19 @@ final class RenderSubsystemRegistry {
             subsystem.handleMemoryWarning()
         }
     }
+
+    func teardown() {
+        for subsystem in subsystems {
+            subsystem.teardown()
+        }
+    }
+
+    func firstSubsystem<T: RenderSubsystem>(ofType _: T.Type) -> T? {
+        for subsystem in subsystems {
+            if let matched = subsystem as? T {
+                return matched
+            }
+        }
+        return nil
+    }
 }

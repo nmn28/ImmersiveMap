@@ -66,7 +66,9 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         let indexCount: Int
         let texture: MTLTexture?
         let revision: UInt64
-        let gpuBytes: Int
+        let bufferBytes: Int
+        let textureBytes: Int
+        var gpuBytes: Int { bufferBytes + textureBytes }
     }
 
     private struct PreparedInstancedBatch {
@@ -271,6 +273,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
 
         guard let snapshot = source.currentEndureSnapshot() else {
             currentSnapshot = nil
+            releaseAllGPUResources()
             return
         }
         currentSnapshot = snapshot
@@ -1289,7 +1292,16 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     // MARK: - GPU Cache Synchronization
 
     private func syncTextures(_ payload: EndureTextureUploadPayload?) {
-        guard let payload, payload.revision != texturesRevision else { return }
+        guard let payload else {
+            if paletteTexture != nil || facadeAtlasTexture != nil || texturesGpuBytes != 0 {
+                paletteTexture = nil
+                facadeAtlasTexture = nil
+                texturesRevision = 0
+                texturesGpuBytes = 0
+            }
+            return
+        }
+        guard payload.revision != texturesRevision else { return }
         texturesRevision = payload.revision
         paletteTexture = EndureSharedResources.makeRGBA8Texture(
             device: device,
@@ -1415,7 +1427,8 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 indexCount: payload.indices.count / MemoryLayout<UInt32>.stride,
                 texture: texture,
                 revision: payload.revision,
-                gpuBytes: vb.length + ib.length + texBytes
+                bufferBytes: vb.length + ib.length,
+                textureBytes: texBytes
             )
         }
     }
@@ -1955,27 +1968,71 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     }
 
     func computeGpuStats() -> EndureGpuStats {
+        var bufferCount = buildingReliefLifts.cachedBufferCount
+        var bufferBytes = buildingReliefLifts.cachedGpuBytes
+        var textureCount = (paletteTexture != nil ? 1 : 0) + (facadeAtlasTexture != nil ? 1 : 0)
+        var textureBytes = texturesGpuBytes
+
         var buildingAndWater = texturesGpuBytes + buildingReliefLifts.cachedGpuBytes
-        for t in buildingTilesGPU.values { buildingAndWater += t.gpuBytes }
-        for w in waterTilesGPU.values { buildingAndWater += w.gpuBytes }
-        for a in instancedAssetsGPU.values { buildingAndWater += a.gpuBytes }
-        for r in routeMeshesGPU { buildingAndWater += r.gpuBytes }
-        for r in mvtRouteMeshesGPU { buildingAndWater += r.gpuBytes }
-        if let v = volumeMeshGPU { buildingAndWater += v.gpuBytes }
+        for t in buildingTilesGPU.values {
+            buildingAndWater += t.gpuBytes
+            bufferCount += 1 + (t.opaqueIndexBuffer != nil ? 1 : 0) + (t.contactIndexBuffer != nil ? 1 : 0)
+            bufferBytes += t.gpuBytes
+        }
+        for w in waterTilesGPU.values {
+            buildingAndWater += w.gpuBytes
+            bufferCount += 2
+            bufferBytes += w.gpuBytes
+        }
+        for a in instancedAssetsGPU.values {
+            buildingAndWater += a.gpuBytes
+            bufferCount += 2
+            bufferBytes += a.bufferBytes
+            if a.texture != nil {
+                textureCount += 1
+                textureBytes += a.textureBytes
+            }
+        }
+        for r in routeMeshesGPU {
+            buildingAndWater += r.gpuBytes
+            bufferCount += 2
+            bufferBytes += r.gpuBytes
+        }
+        for r in mvtRouteMeshesGPU {
+            buildingAndWater += r.gpuBytes
+            bufferCount += 2
+            bufferBytes += r.gpuBytes
+        }
+        if let v = volumeMeshGPU {
+            buildingAndWater += v.gpuBytes
+            bufferCount += 2
+            bufferBytes += v.gpuBytes
+        }
 
         var kitPaletteBytes = 0
-        for p in kitPalettes.values { kitPaletteBytes += p.byteSize }
+        for p in kitPalettes.values {
+            kitPaletteBytes += p.byteSize
+            textureCount += 1
+            textureBytes += p.byteSize
+        }
 
         var kitModuleBytes = 0
-        for m in kitModules.values { kitModuleBytes += m.byteSize }
+        for m in kitModules.values {
+            kitModuleBytes += m.byteSize
+            bufferCount += 1
+            bufferBytes += m.byteSize
+        }
 
         var kitInstanceCount = 0
         var kitTileInstanceBytes = 0
         for t in kitTiles.values {
             kitInstanceCount += t.instanceCount
             kitTileInstanceBytes += t.byteSize
+            bufferCount += 1
+            bufferBytes += t.byteSize
         }
 
+        let tileCount = buildingTilesGPU.count + waterTilesGPU.count + kitTiles.count
         let subsystemPackBytes = loadedImmKitPacks.values.reduce(UInt64(0)) { $0 &+ UInt64($1.data.count) }
         let kitCpuPackBytes = lastSnapshotCpuPackBytes &+ subsystemPackBytes
 
@@ -1990,8 +2047,89 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             kitDrawnInstancesLastFrame: kitDrawnInstancesLastFrame,
             kitTileInstanceBytes: kitTileInstanceBytes,
             kitModuleEvictionsTotal: kitModuleEvictionsTotal,
-            kitCpuPackBytes: kitCpuPackBytes
+            kitCpuPackBytes: kitCpuPackBytes,
+            bufferCount: bufferCount,
+            bufferBytes: bufferBytes,
+            textureCount: textureCount,
+            textureBytes: textureBytes,
+            tileCount: tileCount
         )
+    }
+
+    /// Releases every cached Metal buffer, texture, kit pack, and per-frame draw
+    /// reference owned by this subsystem and reports zeroed stats back to the source.
+    func releaseAllGPUResources() {
+        let hadAnyResources = paletteTexture != nil
+            || facadeAtlasTexture != nil
+            || texturesGpuBytes != 0
+            || buildingTilesGPU.isEmpty == false
+            || waterTilesGPU.isEmpty == false
+            || instancedAssetsGPU.isEmpty == false
+            || kitPalettes.isEmpty == false
+            || kitModules.isEmpty == false
+            || kitTiles.isEmpty == false
+            || loadedImmKitPacks.isEmpty == false
+            || routeMeshesGPU.isEmpty == false
+            || mvtRouteMeshesGPU.isEmpty == false
+            || volumeMeshGPU != nil
+            || buildingReliefLifts.cachedBufferCount > 0
+
+        paletteTexture = nil
+        facadeAtlasTexture = nil
+        texturesRevision = 0
+        texturesGpuBytes = 0
+
+        buildingTilesGPU.removeAll()
+        waterTilesGPU.removeAll()
+        instancedAssetsGPU.removeAll()
+
+        kitPalettes.removeAll()
+        kitModules.removeAll()
+        kitTiles.removeAll()
+        kitModuleRefcounts.removeAll()
+        kitModulesDrawnThisFrame.removeAll()
+        loadedImmKitPacks.removeAll()
+        lastSnapshotCpuPackBytes = 0
+
+        routeMeshesGPU.removeAll()
+        routeMeshesRevision = 0
+        mvtRouteMeshesGPU.removeAll()
+        mvtRouteSignature = (0, 0, -1, 0)
+        volumeMeshGPU = nil
+        volumeMeshRevision = 0
+        cachedReliefSignature = nil
+        buildingReliefLifts.removeAll()
+        propGroundCache.removeAll()
+
+        currentSnapshot = nil
+        preparedBuildingDraws.removeAll()
+        preparedInstancedDraws.removeAll()
+        preparedKitTileDraws.removeAll()
+        preparedKitActiveTileKeys.removeAll()
+        preparedKitLiftsByTile.removeAll()
+        kitDrawnInstancesLastFrame = 0
+        preparedWaterDraws.removeAll()
+        preparedRouteDraws.removeAll()
+        preparedMvtRouteDraws.removeAll()
+        preparedVolumeDraw = nil
+        preparedUserLocationDraws.removeAll()
+        preparedWeatherUniforms = nil
+        preparedLightningBuffer = nil
+        preparedLightningVertexCount = 0
+        needsSceneModelsLayer = false
+        needsAppLayersLayer = false
+
+        if hadAnyResources {
+            source.reportGpuStats(computeGpuStats())
+        }
+    }
+
+    func teardown() {
+        releaseAllGPUResources()
+    }
+
+    deinit {
+        releaseAllGPUResources()
     }
 
     func handleMemoryWarning() {

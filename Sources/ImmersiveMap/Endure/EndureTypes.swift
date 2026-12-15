@@ -367,11 +367,11 @@ public struct EndureWeatherSettings: Equatable, Sendable {
 
     public static let clear = EndureWeatherSettings()
 
-    /// True when any animated weather effect requires continuous frame updates;
+    /// True when any animated weather effect requires ambient frame updates;
     /// drops to false (0 FPS idle) when clear.
     public var needsContinuousRendering: Bool {
         (precipMode != .none && precipIntensity > 0.01)
-            || cloudCover > 0.02
+            || cloudCover > 0.01
             || lightningFlash > 0.01
             || lightningSegments.isEmpty == false
     }
@@ -510,6 +510,16 @@ public struct EndureGpuStats: Equatable, Sendable {
     /// CPU memory (bytes) currently retained by full `.immkit` pack binaries or pending
     /// kit chunk staging buffers (`0` under IMKT v2 zero-retained-CPU chunk streaming).
     public var kitCpuPackBytes: UInt64
+    /// Live Metal buffer count across buildings, relief lifts, water, props, kits, routes, and volumes.
+    public var bufferCount: Int
+    /// Total bytes across live Metal buffers.
+    public var bufferBytes: Int
+    /// Live Metal texture count across palettes, facade atlases, prop textures, and kit palettes.
+    public var textureCount: Int
+    /// Total bytes across live Metal textures.
+    public var textureBytes: Int
+    /// Live Endure tile count (procedural building tiles + water tiles + kit tiles).
+    public var tileCount: Int
     public var totalGpuBytes: Int
 
     public init(buildingAndWaterGpuBytes: Int = 0,
@@ -522,7 +532,12 @@ public struct EndureGpuStats: Equatable, Sendable {
                 kitDrawnInstancesLastFrame: Int = 0,
                 kitTileInstanceBytes: Int = 0,
                 kitModuleEvictionsTotal: UInt64 = 0,
-                kitCpuPackBytes: UInt64 = 0) {
+                kitCpuPackBytes: UInt64 = 0,
+                bufferCount: Int = 0,
+                bufferBytes: Int = 0,
+                textureCount: Int = 0,
+                textureBytes: Int = 0,
+                tileCount: Int = 0) {
         self.buildingAndWaterGpuBytes = buildingAndWaterGpuBytes
         self.kitPaletteCount = kitPaletteCount
         self.kitPaletteBytes = kitPaletteBytes
@@ -534,6 +549,11 @@ public struct EndureGpuStats: Equatable, Sendable {
         self.kitTileInstanceBytes = kitTileInstanceBytes
         self.kitModuleEvictionsTotal = kitModuleEvictionsTotal
         self.kitCpuPackBytes = kitCpuPackBytes
+        self.bufferCount = bufferCount
+        self.bufferBytes = bufferBytes
+        self.textureCount = textureCount
+        self.textureBytes = textureBytes
+        self.tileCount = tileCount
         self.totalGpuBytes = buildingAndWaterGpuBytes + kitPaletteBytes + kitModuleBytes + kitTileInstanceBytes
     }
 

@@ -274,6 +274,7 @@ public class ImmersiveMapNSView: NSView {
         cameraAnimationRuntime.cancelAnimations()
         dismantle()
         guard viewReuse.isEnabled else {
+            hostRuntime.prepareForDiscard()
             return
         }
         // A parked view must idle. Interaction sources stuck by an interrupted
@@ -329,6 +330,24 @@ public class ImmersiveMapNSView: NSView {
 
     func requestFrame() {
         hostRuntime.requestFrame()
+    }
+
+    /// Updates app/scene active lifecycle state. Immediately pauses the display link
+    /// and blocks Metal command buffer submission when `active == false` (`.inactive`
+    /// or `.background`), and resumes cleanly when `active == true`.
+    public func setAppActive(_ active: Bool) {
+        hostRuntime.setAppActive(active)
+    }
+
+    /// Immediately pauses rendering and prevents Metal command buffer submission
+    /// while the app or scene is inactive.
+    public func pauseRenderingForInactive() {
+        hostRuntime.pauseRenderingForInactive()
+    }
+
+    /// Returns live 3-tier render-loop policy state and GPU buffer/texture/frame counters.
+    public func renderDiagnostics() -> ImmersiveMapRenderDiagnostics {
+        hostRuntime.renderDiagnostics()
     }
 
     #if DEBUG

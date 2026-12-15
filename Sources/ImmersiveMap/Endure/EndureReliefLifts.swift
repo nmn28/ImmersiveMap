@@ -334,6 +334,10 @@ final class EndureBuildingReliefLifts {
         return resolved
     }
 
+    var cachedBufferCount: Int {
+        entriesByKey.count
+    }
+
     var cachedGpuBytes: Int {
         entriesByKey.values.reduce(0) { $0 + $1.buffer.length }
     }

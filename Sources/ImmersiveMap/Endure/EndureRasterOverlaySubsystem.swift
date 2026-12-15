@@ -187,6 +187,7 @@ final class EndureRasterTileTextureCache: @unchecked Sendable {
     private var inFlight: Set<EndureRasterTileKey> = []
     private var failedAt: [EndureRasterTileKey: TimeInterval] = [:]
     private var tick: UInt64 = 0
+    private var isTornDown: Bool = false
 
     init(maxEntries: Int = EndureRasterTileTextureCache.defaultMaxEntries) {
         self.maxEntries = max(1, maxEntries)
@@ -213,6 +214,7 @@ final class EndureRasterTileTextureCache: @unchecked Sendable {
     func insert(_ texture: MTLTexture, byteSize: Int, for key: EndureRasterTileKey) {
         lock.withLock {
             inFlight.remove(key)
+            guard isTornDown == false else { return }
             failedAt.removeValue(forKey: key)
             tick &+= 1
             entries[key] = Entry(texture: texture, byteSize: byteSize, lastUsedTick: tick)
@@ -222,6 +224,7 @@ final class EndureRasterTileTextureCache: @unchecked Sendable {
 
     func beginFetchIfNeeded(for key: EndureRasterTileKey, now: TimeInterval = Date().timeIntervalSinceReferenceDate) -> Bool {
         lock.withLock {
+            guard isTornDown == false else { return false }
             if entries[key] != nil || inFlight.contains(key) {
                 return false
             }
@@ -253,6 +256,21 @@ final class EndureRasterTileTextureCache: @unchecked Sendable {
             entries.removeAll()
             inFlight.removeAll()
             failedAt.removeAll()
+        }
+    }
+
+    func teardown() {
+        lock.withLock {
+            isTornDown = true
+            entries.removeAll()
+            inFlight.removeAll()
+            failedAt.removeAll()
+        }
+    }
+
+    func reactivate() {
+        lock.withLock {
+            isTornDown = false
         }
     }
 
@@ -345,6 +363,7 @@ final class EndureRasterOverlaySubsystem: RenderSubsystem, RenderPassAvailabilit
             }
             return
         }
+        textureCache.reactivate()
 
         let currentIds = Set(snapshot.rasterOverlays.map(\.id))
         let removedIds = activeOverlayIds.subtracting(currentIds)
@@ -432,6 +451,16 @@ final class EndureRasterOverlaySubsystem: RenderSubsystem, RenderPassAvailabilit
 
     func handleMemoryWarning() {
         textureCache.clear()
+    }
+
+    func teardown() {
+        preparedDraws.removeAll()
+        activeOverlayIds.removeAll()
+        textureCache.teardown()
+    }
+
+    deinit {
+        textureCache.teardown()
     }
 
     private func scheduleFetch(overlay: EndureRasterOverlayConfig,
