@@ -33,6 +33,11 @@ package final class ImmersiveMapRenderRuntime {
         renderer?.currentScreenProjection
     }
 
+    func surfaceLiftWorldUnits(at coordinate: GeoCoordinate,
+                               constants: GeoScreenProjectionMath.FrameConstants) -> Float {
+        renderer?.surfaceLiftWorldUnits(at: coordinate, constants: constants) ?? 0
+    }
+
     var cameraAnimationRenderingActive: Bool {
         driver.cameraAnimationRenderingActive
     }

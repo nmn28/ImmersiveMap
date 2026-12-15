@@ -124,8 +124,12 @@ enum GeoScreenPlaceMath {
     /// The pixel a coordinate is drawn at, nil where the map does not show
     /// it.
     static func project(_ coordinate: GeoCoordinate,
+                        altitudeMeters: Double = 0,
+                        surfaceLiftWorldUnits: Float = 0,
                         _ projection: GeoScreenProjectionMath.FrameConstants) -> SIMD2<Double>? {
         let output = GeoScreenProjectionMath.project(basis: GeoProjectionBasis(coordinate: coordinate),
+                                                     altitudeMeters: altitudeMeters,
+                                                     surfaceLiftWorldUnits: surfaceLiftWorldUnits,
                                                      constants: projection)
         guard output.visible != 0, output.visibilityAlpha > 0,
               output.position.x.isFinite, output.position.y.isFinite else {
@@ -169,9 +173,15 @@ enum GeoScreenPlaceMath {
     /// view's bounds is still a point: the place is on the map, off the
     /// screen.
     static func viewPoint(of coordinate: GeoCoordinate,
+                          altitudeMeters: Double = 0,
+                          surfaceLiftWorldUnits: Float = 0,
                           constants: GeoScreenProjectionMath.FrameConstants,
                           contentsScale: CGFloat) -> CGPoint? {
-        guard contentsScale > 0, let pixel = project(coordinate, constants) else { return nil }
+        guard contentsScale > 0,
+              let pixel = project(coordinate,
+                                  altitudeMeters: altitudeMeters,
+                                  surfaceLiftWorldUnits: surfaceLiftWorldUnits,
+                                  constants) else { return nil }
         return viewPoint(fromPixel: CGPoint(x: pixel.x, y: pixel.y),
                          drawSize: constants.drawSize,
                          contentsScale: contentsScale)

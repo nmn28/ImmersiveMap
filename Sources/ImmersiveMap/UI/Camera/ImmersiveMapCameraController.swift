@@ -145,7 +145,17 @@ public final class ImmersiveMapCameraController {
     /// still a point: the place is on the map and off the screen.
     @MainActor
     public func point(for coordinate: GeoCoordinate) -> CGPoint? {
-        (runtimeOwner as? ImmersiveMapCameraRuntime)?.point(for: coordinate)
+        point(for: coordinate, altitudeMeters: 0.0)
+    }
+
+    /// The point of the map view a coordinate elevated by `altitudeMeters`
+    /// above the ground surface is drawn at, in the view's own points with
+    /// the origin at its top left corner. Matches scene model elevation
+    /// (`groundRelief + altitudeMeters`) in both flat and globe modes.
+    @MainActor
+    public func point(for coordinate: GeoCoordinate, altitudeMeters: Double) -> CGPoint? {
+        (runtimeOwner as? ImmersiveMapCameraRuntime)?.point(for: coordinate,
+                                                            altitudeMeters: altitudeMeters)
     }
 
     /// Attaches the controller to the map runtime and replays the accumulated commands.
@@ -205,13 +215,13 @@ public final class ImmersiveMapCameraController {
         onMapBackgroundTap?()
     }
 
-    @MainActor func addUserInteractionObserver(_ observer: @escaping () -> Void) -> UUID {
+    @MainActor public func addUserInteractionObserver(_ observer: @escaping () -> Void) -> UUID {
         let token = UUID()
         userInteractionObservers[token] = observer
         return token
     }
 
-    @MainActor func removeUserInteractionObserver(_ token: UUID) {
+    @MainActor public func removeUserInteractionObserver(_ token: UUID) {
         userInteractionObservers[token] = nil
     }
 

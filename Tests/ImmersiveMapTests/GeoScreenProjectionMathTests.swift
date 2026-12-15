@@ -346,6 +346,74 @@ final class GeoScreenProjectionMathTests: XCTestCase {
                                                   contentsScale: 0))
     }
 
+    func testAltitudeProjectionStrictlyAboveGroundAndZoomScaleProof() throws {
+        let coord = GeoCoordinate(latitude: 37.3900, longitude: -122.0800)
+        let pitchRadians = Float(55.0 * Double.pi / 180.0)
+        let measuredAvatarHeight = 1.9494
+        let avatarMinScreenPt = 56.0
+        let zooms: [Double] = [18.0, 16.0, 15.0]
+        let viewports: [(label: String, sizePt: CGSize, scale: CGFloat)] = [
+            ("390x844", CGSize(width: 390, height: 844), 3.0),
+            ("1280x800", CGSize(width: 1280, height: 800), 2.0),
+        ]
+
+        for viewport in viewports {
+            let drawSizePx = CGSize(width: viewport.sizePt.width * viewport.scale,
+                                    height: viewport.sizePt.height * viewport.scale)
+            var previousPxPerMetre = Double.greatestFiniteMagnitude
+            print("=== ImmersiveMap Altitude Projection Proof (\(viewport.label) pt, pitch=55°, bearing=0°) ===")
+            for zoom in zooms {
+                let cameraState = makeCameraState(latitude: coord.latitude,
+                                                  longitude: coord.longitude,
+                                                  zoom: zoom,
+                                                  bearing: 0,
+                                                  pitch: pitchRadians)
+                let env = try makeEnvironment(cameraState: cameraState, drawSize: drawSizePx)
+                XCTAssertEqual(env.constants.mode, .flat)
+
+                let p0 = try XCTUnwrap(GeoScreenPlaceMath.viewPoint(of: coord,
+                                                                    altitudeMeters: 0.0,
+                                                                    constants: env.constants,
+                                                                    contentsScale: viewport.scale))
+                let p1 = try XCTUnwrap(GeoScreenPlaceMath.viewPoint(of: coord,
+                                                                    altitudeMeters: 1.0,
+                                                                    constants: env.constants,
+                                                                    contentsScale: viewport.scale))
+
+                // Top-left view origin: +1m altitude must have strictly smaller screen y.
+                XCTAssertLessThan(p1.y, p0.y, "Zoom \(zoom) \(viewport.label): +1m must project above ground")
+
+                let pxPerMetre = hypot(Double(p1.x - p0.x), Double(p1.y - p0.y))
+                XCTAssertGreaterThan(pxPerMetre, 0.0)
+                XCTAssertLessThan(pxPerMetre, previousPxPerMetre)
+                previousPxPerMetre = pxPerMetre
+
+                let scale = max(1.0, avatarMinScreenPt / (measuredAvatarHeight * pxPerMetre))
+                let renderedHeightPt = measuredAvatarHeight * scale * pxPerMetre
+                let cutoutRadiusPt = 0.6 * renderedHeightPt
+
+                XCTAssertGreaterThanOrEqual(renderedHeightPt, avatarMinScreenPt - 1e-4)
+
+                print(String(format: "  zoom=%2.0f | pxPerMetre=%7.3f | scale=%6.3f | renderedHeightPt=%7.2f | cutoutRadiusPt=%6.2f",
+                             zoom, pxPerMetre, scale, renderedHeightPt, cutoutRadiusPt))
+            }
+        }
+
+        // Also verify altitude projection in globe mode lifts cleanly along the surface normal.
+        let globeState = makeCameraState(latitude: 37.3900, longitude: -122.0800, zoom: 2.0, bearing: 0, pitch: 0.6)
+        let globeEnv = try makeEnvironment(cameraState: globeState, drawSize: CGSize(width: 780, height: 1688))
+        XCTAssertEqual(globeEnv.constants.mode, .globe)
+        let g0 = try XCTUnwrap(GeoScreenPlaceMath.viewPoint(of: coord,
+                                                            altitudeMeters: 0.0,
+                                                            constants: globeEnv.constants,
+                                                            contentsScale: 2.0))
+        let g1 = try XCTUnwrap(GeoScreenPlaceMath.viewPoint(of: coord,
+                                                            altitudeMeters: 100_000.0,
+                                                            constants: globeEnv.constants,
+                                                            contentsScale: 2.0))
+        XCTAssertLessThan(g1.y, g0.y, "Globe mode: +100km altitude must project above surface under tilt")
+    }
+
     private func assertRoundTrip(of point: CGPoint,
                                  constants: GeoScreenProjectionMath.FrameConstants,
                                  file: StaticString = #filePath,
@@ -370,11 +438,13 @@ final class GeoScreenProjectionMathTests: XCTestCase {
         let constants: GeoScreenProjectionMath.FrameConstants
     }
 
-    private func makeEnvironment(cameraState: ImmersiveMapCameraState) throws -> Environment {
+    private func makeEnvironment(cameraState: ImmersiveMapCameraState,
+                                 drawSize customDrawSize: CGSize? = nil) throws -> Environment {
+        let targetDrawSize = customDrawSize ?? drawSize
         let presentation = PresentationStateResolver.resolve(cameraState: cameraState,
                                                              settings: presentationSettings)
         let camera = RenderCamera()
-        camera.recalculateProjection(aspect: Float(drawSize.width / drawSize.height))
+        camera.recalculateProjection(aspect: Float(targetDrawSize.width / targetDrawSize.height))
         let poseResolver = RenderCameraPoseResolver()
         poseResolver.updateIfNeeded(camera: camera, cameraState: cameraState, transition: presentation.presentationState.transition)
         let cameraMatrix = try XCTUnwrap(camera.cameraMatrix)
@@ -383,7 +453,7 @@ final class GeoScreenProjectionMathTests: XCTestCase {
                                           padding: 0)
         return Environment(
             presentation: presentation,
-            constants: GeoScreenProjectionMath.FrameConstants(drawSize: drawSize,
+            constants: GeoScreenProjectionMath.FrameConstants(drawSize: targetDrawSize,
                                                               cameraUniform: cameraUniform,
                                                               resolvedPresentation: presentation))
     }

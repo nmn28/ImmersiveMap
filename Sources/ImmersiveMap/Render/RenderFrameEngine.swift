@@ -82,6 +82,8 @@ final class RenderFrameEngine {
     /// the view is turned into a place on the map by, and back, between
     /// frames.
     private(set) var currentScreenProjection: GeoScreenProjectionMath.FrameConstants?
+    private(set) var currentGroundRelief: GroundReliefFrame?
+    private(set) var currentTileZoomLevel: Int = 0
     private let clock: RenderFrameClock
     /// The loader's status last written to the tile trace: the trace takes
     /// a status once per change, not once per frame.
@@ -96,6 +98,28 @@ final class RenderFrameEngine {
     /// The active terrain relief store, or nil when ground relief is disabled.
     var groundReliefStore: GroundReliefStore? {
         persistentContext.groundRelief?.store
+    }
+
+    /// World-space vertical lift from active ground relief at `coordinate`, matching
+    /// `SceneModelRenderSubsystem` so altitude-aware projections stay aligned with scene models.
+    func surfaceLiftWorldUnits(at coordinate: GeoCoordinate,
+                               constants: GeoScreenProjectionMath.FrameConstants) -> Float {
+        guard constants.mode == .flat,
+              let relief = currentGroundRelief,
+              relief.isActive else {
+            return 0
+        }
+        let basis = GeoProjectionBasis(coordinate: coordinate)
+        let normalizedWorld = SIMD2<Double>(
+            ImmersiveMapProjection.wrapNormalizedWorldX(basis.normalizedWorldX),
+            ImmersiveMapProjection.clampNormalizedWorldY((1.0 - basis.mercatorYNormalized) * 0.5)
+        )
+        let targetZoom = relief.terrainZoom(forTargetZoom: currentTileZoomLevel)
+        guard let elevation = relief.elevation(atNormalizedWorld: normalizedWorld, terrainZoom: targetZoom)
+            ?? relief.elevation(atNormalizedWorld: normalizedWorld, terrainZoom: relief.cameraTerrainZoom) else {
+            return 0
+        }
+        return (elevation - relief.datumMetres) * relief.strength * relief.worldUnitsPerMetre
     }
 
     // MARK: - Initialization
@@ -366,6 +390,8 @@ final class RenderFrameEngine {
         currentTerrainSurroundings = frameContext.terrainSurroundings
         if didSchedule {
             currentScreenProjection = frameContext.screenProjection
+            currentGroundRelief = frameContext.services.groundRelief
+            currentTileZoomLevel = frameContext.visibleContent.tileZoomLevel
         }
         return didSchedule
     }

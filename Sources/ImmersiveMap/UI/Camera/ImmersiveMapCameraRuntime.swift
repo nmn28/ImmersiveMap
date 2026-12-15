@@ -244,12 +244,15 @@ package final class ImmersiveMapCameraRuntime {
     }
 
     /// The point of the view a coordinate is drawn at, by the frame last
-    /// drawn (`ImmersiveMapCameraController.point(for:)`).
-    func point(for coordinate: GeoCoordinate) -> CGPoint? {
+    /// drawn (`ImmersiveMapCameraController.point(for:)` / `point(for:altitudeMeters:)`).
+    func point(for coordinate: GeoCoordinate, altitudeMeters: Double = 0) -> CGPoint? {
         guard let projection = renderRuntime.currentScreenProjection else {
             return nil
         }
+        let surfaceLift = renderRuntime.surfaceLiftWorldUnits(at: coordinate, constants: projection)
         return GeoScreenPlaceMath.viewPoint(of: coordinate,
+                                            altitudeMeters: altitudeMeters,
+                                            surfaceLiftWorldUnits: surfaceLift,
                                             constants: projection,
                                             contentsScale: viewportRuntime.contentsScale)
     }

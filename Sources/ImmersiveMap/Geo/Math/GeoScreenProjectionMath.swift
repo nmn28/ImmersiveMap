@@ -105,6 +105,49 @@ enum GeoScreenProjectionMath {
         }
     }
 
+    /// Projects a coordinate raised vertically above the map surface in the exact
+    /// same coordinate convention as `SceneModelAnchorMath` (`surfaceLiftWorldUnits`
+    /// plus `altitudeMeters * unitsPerMeter` along the local surface normal).
+    static func project(basis: GeoProjectionBasis,
+                        altitudeMeters: Double,
+                        surfaceLiftWorldUnits: Float = 0,
+                        constants: FrameConstants) -> ScreenPointOutput {
+        if altitudeMeters == 0 && surfaceLiftWorldUnits == 0 {
+            return project(basis: basis, constants: constants)
+        }
+
+        let frame = GeoSurfaceFrameMath.resolve(basis: basis, constants: constants)
+        let worldPosition = frame.worldPosition
+            + frame.up * (surfaceLiftWorldUnits + Float(altitudeMeters) * frame.unitsPerMeter)
+        let clip = constants.cameraUniform.matrix * SIMD4<Float>(worldPosition, 1.0)
+        var point = screenPointFromClip(clip: clip, viewportSize: constants.viewport)
+        guard point.visible != 0 else {
+            return point
+        }
+
+        if constants.mode == .globe {
+            guard frame.passesHorizonGate else {
+                return ScreenPointOutput(position: point.position,
+                                         depth: point.depth,
+                                         visible: 0,
+                                         visibilityAlpha: 0.0)
+            }
+            let flat = constants.globeFlatWorldPosition(basis: basis)
+            let visibility = globeVisibility(worldPosition: frame.worldPosition,
+                                             sphereWorldPosition: frame.sphereWorldPosition,
+                                             flatWorldPosition: SIMD2<Float>(flat.x, flat.y),
+                                             constants: constants)
+            guard visibility.alpha > 0.0 else {
+                return ScreenPointOutput(position: point.position,
+                                         depth: point.depth,
+                                         visible: 0,
+                                         visibilityAlpha: 0.0)
+            }
+            point.visibilityAlpha = visibility.alpha
+        }
+        return point
+    }
+
     /// Soft horizon against the unrolling sphere the surface lives on
     /// (GlobeUnrollMath.horizonAlpha), times the unroll's cut: a point whose
     /// remaining chart travel is long is hidden exactly like the ground
