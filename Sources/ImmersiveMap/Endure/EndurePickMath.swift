@@ -203,16 +203,18 @@ enum EndurePickMath {
                                    center: SIMD3<Float>,
                                    radius: Float) -> Float? {
         guard radius > 0 else { return nil }
-        let oc = ro - center
-        let b = simd_dot(oc, rd)
-        let c = simd_dot(oc, oc) - radius * radius
-        let disc = b * b - c
-        guard disc >= 0 else { return nil }
-        let sqrtDisc = sqrt(disc)
-        let t0 = -b - sqrtDisc
-        if t0 >= 0 { return t0 }
-        let t1 = -b + sqrtDisc
-        return t1 >= 0 ? t1 : nil
+        // Numerically stable closest-point formulation avoids Float32 catastrophic
+        // cancellation in `b*b - (dot(oc,oc) - r*r)` when camera distance >> radius.
+        let toCenter = center - ro
+        let proj = simd_dot(toCenter, rd)
+        let perp = toCenter - proj * rd
+        let halfChordSq = radius * radius - simd_dot(perp, perp)
+        guard halfChordSq >= 0 else { return nil }
+        let halfChord = sqrt(halfChordSq)
+        let t0 = proj - halfChord
+        if t0 > 0 { return t0 }
+        let t1 = proj + halfChord
+        return t1 > 0 ? t1 : nil
     }
 
     /// Ray-AABB intersection returning positive entry distance `t`, or nil.
@@ -243,7 +245,8 @@ enum EndurePickMath {
     }
 
     /// Unified ray-pick pipeline:
-    /// props -> nearest 3D building {kit spans, model-archive/landmark models, procedural spans} -> water -> scene models -> ground.
+    /// nearest 3D solid {instanced props, kit spans, model-archive/landmark models, procedural spans}
+    /// by flat render-world ray distance `t > 0` (smallest `t` wins) -> water -> scene models -> ground.
     static func pick(viewPoint: CGPoint,
                      viewportSize: CGSize,
                      frameState: EndurePickFrameState,
@@ -279,10 +282,23 @@ enum EndurePickMath {
             ))
         }
 
-        // 1. Instanced props / kits / landmarks (highest priority).
+        // 1. Nearest 3D solid across {instanced props, kit building spans, model-archive/landmark
+        // models, procedural building spans}. Every hit parameter `t` is measured along the exact
+        // same flat render-world ray `(ro, rd)` with unit `rd` (affine inverse-transform ray tests
+        // in `SceneModelPickMath` leave local direction unnormalized so `t` stays in world units);
+        // smallest `t > 0` wins.
         let reliefActive = frameState.reliefStrength > 0.001 && frameState.reliefUnitsPerMetre > 0
         let reliefWorldPerM = frameState.reliefUnitsPerMetre * frameState.reliefStrength
-        var bestProp: (t: Float, result: EndurePickResult)?
+        var bestSolid: (t: Float, result: EndurePickResult)?
+
+        func considerSolidHit(t: Float, result: EndurePickResult) {
+            guard t.isFinite, t > 0 else { return }
+            if bestSolid == nil || t < bestSolid!.t {
+                bestSolid = (t, result)
+            }
+        }
+
+        // 1a. Instanced props / scatter / landmarks.
         for (batchKey, batch) in instancedBatches {
             let cachedGrounds = frameState.propGroundMetersByBatch[batchKey]
             for (instanceIndex, instance) in batch.instances.enumerated() {
@@ -321,27 +337,23 @@ enum EndurePickMath {
                 }
                 let radiusWorld = max(instance.boundingRadiusMeters, 1.0) * upm
                 let center = SIMD3<Float>(xy.x, xy.y, z + radiusWorld * 0.5)
-                if let t = intersectRaySphere(origin: ro, direction: rd, center: center, radius: radiusWorld) {
+                if let t = intersectRaySphere(origin: ro, direction: rd, center: center, radius: radiusWorld),
+                   t.isFinite, t > 0 {
                     let distM = t / max(upm, 1e-9)
-                    if bestProp == nil || t < bestProp!.t {
-                        bestProp = (t, .prop(batchKey: batchKey,
-                                             assetId: batch.assetId,
-                                             instanceId: instance.id,
-                                             latitude: instance.latitude,
-                                             longitude: instance.longitude,
-                                             distanceMeters: distM))
-                    }
+                    considerSolidHit(
+                        t: t,
+                        result: .prop(batchKey: batchKey,
+                                      assetId: batch.assetId,
+                                      instanceId: instance.id,
+                                      latitude: instance.latitude,
+                                      longitude: instance.longitude,
+                                      distanceMeters: distM)
+                    )
                 }
             }
         }
-        if let bestProp {
-            return bestProp.result
-        }
 
-        // 2. Nearest 3D building across {kit building spans, model-archive/landmark models, procedural building spans}.
-        var bestBuilding: (t: Float, result: EndurePickResult)?
-
-        // 2a. Pack-building kit spans (lifted by EndureReliefResolver displacement terrain;
+        // 1b. Pack-building kit spans (lifted by EndureReliefResolver displacement terrain;
         // skipped below KIT_MINIMUM_ZOOM = 14.5 or outside KIT_MAX_DRAW_DISTANCE_METRES = 600 m).
         if frameState.planningZoom >= EndureWorldRenderSubsystem.kitMinimumZoom {
             for (tileKey, kitTile) in kitTiles where kitTile.buildingPickSpans.isEmpty == false {
@@ -396,24 +408,25 @@ enum EndurePickMath {
                     }
 
                     if let t = intersectRayAABB(origin: ro, direction: rd, minBounds: lo, maxBounds: hi),
-                       t.isFinite, t >= 0 {
+                       t.isFinite, t > 0 {
                         let distM = t / safeUpm
-                        if bestBuilding == nil || t < bestBuilding!.t {
-                            bestBuilding = (t, .proceduralBuilding(tileKey: tileKey,
-                                                                   osmId: span.osmId,
-                                                                   seed: span.seed,
-                                                                   latitude: bLat,
-                                                                   longitude: bLng,
-                                                                   distanceMeters: distM,
-                                                                   modelId: nil,
-                                                                   landmarkSlug: nil))
-                        }
+                        considerSolidHit(
+                            t: t,
+                            result: .proceduralBuilding(tileKey: tileKey,
+                                                        osmId: span.osmId,
+                                                        seed: span.seed,
+                                                        latitude: bLat,
+                                                        longitude: bLng,
+                                                        distanceMeters: distM,
+                                                        modelId: nil,
+                                                        landmarkSlug: nil)
+                        )
                     }
                 }
             }
         }
 
-        // 2b. Model-archive & landmark tiles drawn this frame (via SceneModelPickMath, respecting landmarksOnly).
+        // 1c. Model-archive & landmark tiles drawn this frame (via SceneModelPickMath, respecting landmarksOnly).
         if frameState.drawnArchiveModelTiles.isEmpty == false {
             let pickRay = SceneModelPickMath.Ray(origin: ro, direction: rd)
             for drawnTile in frameState.drawnArchiveModelTiles {
@@ -426,25 +439,26 @@ enum EndurePickMath {
                         boundsMin: model.boundsMin,
                         boundsMax: model.boundsMax,
                         inverseModelMatrix: drawnTile.inverseModelMatrix
-                    ), t.isFinite, t >= 0 {
+                    ), t.isFinite, t > 0 {
                         let upm = worldUnitsPerMeter(lat: model.latitude)
                         let distM = t / max(upm, 1e-9)
-                        if bestBuilding == nil || t < bestBuilding!.t {
-                            bestBuilding = (t, .proceduralBuilding(tileKey: drawnTile.tileKey,
-                                                                   osmId: model.primaryOsmId ?? 0,
-                                                                   seed: 0,
-                                                                   latitude: model.latitude,
-                                                                   longitude: model.longitude,
-                                                                   distanceMeters: distM,
-                                                                   modelId: model.id,
-                                                                   landmarkSlug: model.isLandmark ? model.id : nil))
-                        }
+                        considerSolidHit(
+                            t: t,
+                            result: .proceduralBuilding(tileKey: drawnTile.tileKey,
+                                                        osmId: model.primaryOsmId ?? 0,
+                                                        seed: 0,
+                                                        latitude: model.latitude,
+                                                        longitude: model.longitude,
+                                                        distanceMeters: distM,
+                                                        modelId: model.id,
+                                                        landmarkSlug: model.isLandmark ? model.id : nil)
+                        )
                     }
                 }
             }
         }
 
-        // 2c. Procedural buildings (tile AABB pick spans, lifted by cached upperLiftM).
+        // 1d. Procedural buildings (tile AABB pick spans, lifted by cached upperLiftM).
         for (tileKey, tile) in buildingTiles {
             let latRad = tile.tileLat * .pi / 180.0
             let lngRad = tile.tileLng * .pi / 180.0
@@ -490,28 +504,29 @@ enum EndurePickMath {
                 let lo = simd_min(minW, maxW)
                 let hi = simd_max(minW, maxW)
                 if let t = intersectRayAABB(origin: ro, direction: rd, minBounds: lo, maxBounds: hi),
-                   t.isFinite, t >= 0 {
+                   t.isFinite, t > 0 {
                     let distM = t / max(upm, 1e-9)
-                    if bestBuilding == nil || t < bestBuilding!.t {
-                        let bLat = tile.tileLat + Double(span.centroidMeters.y) / 111_320.0
-                        let bLng = tile.tileLng + Double(span.centroidMeters.x) / (111_320.0 * cosLat)
-                        bestBuilding = (t, .proceduralBuilding(tileKey: tileKey,
-                                                               osmId: span.osmId,
-                                                               seed: span.seed,
-                                                               latitude: bLat,
-                                                               longitude: bLng,
-                                                               distanceMeters: distM,
-                                                               modelId: nil,
-                                                               landmarkSlug: nil))
-                    }
+                    let bLat = tile.tileLat + Double(span.centroidMeters.y) / 111_320.0
+                    let bLng = tile.tileLng + Double(span.centroidMeters.x) / (111_320.0 * cosLat)
+                    considerSolidHit(
+                        t: t,
+                        result: .proceduralBuilding(tileKey: tileKey,
+                                                    osmId: span.osmId,
+                                                    seed: span.seed,
+                                                    latitude: bLat,
+                                                    longitude: bLng,
+                                                    distanceMeters: distM,
+                                                    modelId: nil,
+                                                    landmarkSlug: nil)
+                    )
                 }
             }
         }
-        if let bestBuilding {
-            return bestBuilding.result
+        if let bestSolid {
+            return bestSolid.result
         }
 
-        // 3. Water tiles.
+        // 2. Water tiles (checked only if no 3D solid hit).
         if abs(rd.z) > 1e-6 {
             let tPlane = -ro.z / rd.z
             if tPlane >= 0 {
@@ -549,14 +564,14 @@ enum EndurePickMath {
             }
         }
 
-        // 4. Engine scene models.
+        // 3. Engine scene models.
         if let modelHit = sceneModelHitTester?(viewPoint, viewportSize) {
             return .sceneModel(id: modelHit.id,
                                latitude: modelHit.coordinate.latitude,
                                longitude: modelHit.coordinate.longitude)
         }
 
-        // 5. Ground plane intersection + terrain elevation query.
+        // 4. Ground plane intersection + terrain elevation query.
         if abs(rd.z) > 1e-6 {
             let tGround = -ro.z / rd.z
             if tGround >= 0 {

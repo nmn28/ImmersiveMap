@@ -896,4 +896,415 @@ final class EndureBuildingPickingTests: XCTestCase {
         XCTAssertEqual(rows.count, 10) // header + separator + 8 rows
         print("SWIFT_PICK_PROOF_BEGIN\n" + rows.joined(separator: "\n") + "\nSWIFT_PICK_PROOF_END")
     }
+
+    // MARK: - 6. Unified Nearest-Solid Ray Priority (Prop Behind Building vs Prop In Front of Building)
+
+    func testPropBehindBuildingRayHitsBuilding() {
+        let lat = 51.5145
+        let lng = -0.0803
+        let renderMapSize = 65536.0
+        let merc = ImmersiveMapProjection.worldMercator(latitude: lat * .pi / 180.0, longitude: lng * .pi / 180.0)
+        let flatPan = ImmersiveMapProjection.flatPan(fromCenterWorldMercator: merc)
+        let upm = Float(ImmersiveMapProjection.worldUnitsPerMeter(latitudeRadians: lat * .pi / 180.0, renderMapSize: renderMapSize))
+        let originXY = ImmersiveMapProjection.flatWorldPosition(
+            latitude: lat * .pi / 180.0,
+            longitude: lng * .pi / 180.0,
+            flatRenderPan: flatPan,
+            renderMapSize: renderMapSize
+        )
+
+        // Camera at y = -200m looking north (+Y) along z = 15m.
+        let eye = SIMD3<Float>(originXY.x, originXY.y - 200 * upm, 15 * upm)
+        let center = SIMD3<Float>(originXY.x, originXY.y, 15 * upm)
+        let view = Matrix.lookAt(eye: eye, center: center, up: SIMD3<Float>(0, 0, 1))
+        let proj = Matrix.perspectiveMatrix(fovRadians: 0.6, aspect: 1.0, near: 1 * upm, far: 1000 * upm)
+        let pv = proj * view
+        let centerPt = CGPoint(x: 50, y: 50)
+        let viewport = CGSize(width: 100, height: 100)
+
+        // Prop placed BEHIND the building at northOffset = +60m (sphere entry at +50m -> ~249m from near plane).
+        let behindPropGeo = EndurePickMath.geoCoordinate(
+            fromFlatWorldXY: SIMD2<Float>(originXY.x, originXY.y + 60 * upm),
+            flatRenderPan: flatPan,
+            renderMapSize: renderMapSize
+        )
+        let behindPropBatch: [String: EndureInstancedBatchPayload] = [
+            "trees": EndureInstancedBatchPayload(
+                batchKey: "trees",
+                assetId: "oak",
+                instances: [
+                    EndureInstanceInput(
+                        id: "prop-behind",
+                        latitude: behindPropGeo.latitude,
+                        longitude: behindPropGeo.longitude,
+                        elevationMeters: 10,
+                        boundingRadiusMeters: 10
+                    )
+                ],
+                revision: 1
+            )
+        ]
+
+        // Building spans [-10m, +10m] in north (entry at -10m -> ~189m from near plane), strictly closer than prop (+50m).
+        let procTileKey = "15/16376/10894"
+        let procTiles: [String: EndureProceduralBuildingTilePayload] = [
+            procTileKey: EndureProceduralBuildingTilePayload(
+                key: procTileKey,
+                tile: Tile(x: 16376, y: 10894, z: 15),
+                tileLat: lat,
+                tileLng: lng,
+                vertices: Data(),
+                opaqueIndices: Data(),
+                contactIndices: Data(),
+                buildingPickSpans: [
+                    EndureBuildingPickSpan(
+                        osmId: 500_001,
+                        seed: 0.51,
+                        minMeters: SIMD3<Float>(-10, 0, -10),
+                        maxMeters: SIMD3<Float>(10, 40, 10)
+                    )
+                ],
+                revision: 1
+            )
+        ]
+        let kitTiles: [String: EndureKitTilePayload] = [
+            procTileKey: EndureKitTilePayload(
+                tileKey: procTileKey,
+                tileLat: lat,
+                tileLng: lng,
+                instances: [EndureKitTileInstance(zUpMatrix: matrix_identity_float4x4, flags: 0, seed: 0.62)],
+                ranges: [EndureKitTileRange(moduleKey: "m", firstInstance: 0, instanceCount: 1)],
+                buildingPickSpans: [
+                    EndureBuildingPickSpan(
+                        osmId: 500_002,
+                        seed: 0.62,
+                        minMeters: SIMD3<Float>(-10, 0, -10),
+                        maxMeters: SIMD3<Float>(10, 40, 10)
+                    )
+                ],
+                revision: 1
+            )
+        ]
+
+        // Archive model in non-unit tile coordinates (4 local units per metre -> scale = 0.25 * upm).
+        let archiveScale = 0.25 * upm
+        let archiveModelMatrix = simd_float4x4(columns: (
+            SIMD4<Float>(archiveScale, 0, 0, 0),
+            SIMD4<Float>(0, archiveScale, 0, 0),
+            SIMD4<Float>(0, 0, archiveScale, 0),
+            SIMD4<Float>(originXY.x, originXY.y, 0, 1)
+        ))
+        let drawnArchiveTile = DrawnArchiveModelTile(
+            tileKey: "14/8188/5447",
+            modelMatrix: archiveModelMatrix,
+            inverseModelMatrix: simd_inverse(archiveModelMatrix),
+            landmarksOnly: false,
+            pickableModels: [
+                ModelTilePickableModel(
+                    id: "lmk_polygonia_gherkin_tower",
+                    isLandmark: true,
+                    latitude: lat,
+                    longitude: lng,
+                    altitudeMeters: 0,
+                    boundsMin: SIMD3<Float>(-40, -40, 0),
+                    boundsMax: SIMD3<Float>(40, 40, 160),
+                    primaryOsmId: 500_003
+                )
+            ]
+        )
+
+        let baseFrameState = EndurePickFrameState(
+            projectionView: pv,
+            inverseProjectionView: pv.inverse,
+            cameraEyeWorld: eye,
+            flatRenderPan: flatPan,
+            renderMapSize: renderMapSize,
+            isFlatMode: true,
+            planningZoom: 16.0,
+            reliefDatumMetres: 0,
+            reliefStrength: 0,
+            reliefUnitsPerMetre: 0
+        )
+
+        // 1) Prop BEHIND procedural building -> procedural building wins.
+        let procHit = EndurePickMath.pick(
+            viewPoint: centerPt,
+            viewportSize: viewport,
+            frameState: baseFrameState,
+            instancedBatches: behindPropBatch,
+            buildingTiles: procTiles,
+            kitTiles: [:],
+            waterTiles: [:],
+            elevationSampler: nil,
+            sceneModelHitTester: nil
+        )
+        if case let .proceduralBuilding(_, osmId, seed, _, _, distM, modelId, _) = procHit {
+            XCTAssertEqual(osmId, 500_001)
+            XCTAssertEqual(seed, 0.51, accuracy: 1e-5)
+            XCTAssertNil(modelId)
+            XCTAssertEqual(distM, 189.0, accuracy: 2.0)
+        } else {
+            XCTFail("Expected procedural building in front of prop to win, got \(String(describing: procHit))")
+        }
+
+        // 2) Prop BEHIND kit building span -> kit building wins.
+        let kitHit = EndurePickMath.pick(
+            viewPoint: centerPt,
+            viewportSize: viewport,
+            frameState: baseFrameState,
+            instancedBatches: behindPropBatch,
+            buildingTiles: [:],
+            kitTiles: kitTiles,
+            waterTiles: [:],
+            elevationSampler: nil,
+            sceneModelHitTester: nil
+        )
+        if case let .proceduralBuilding(_, osmId, seed, _, _, distM, modelId, _) = kitHit {
+            XCTAssertEqual(osmId, 500_002)
+            XCTAssertEqual(seed, 0.62, accuracy: 1e-5)
+            XCTAssertNil(modelId)
+            XCTAssertEqual(distM, 189.0, accuracy: 2.0)
+        } else {
+            XCTFail("Expected kit building in front of prop to win, got \(String(describing: kitHit))")
+        }
+
+        // 3) Prop BEHIND scaled tile-space archive model -> archive model wins.
+        let archiveFrameState = EndurePickFrameState(
+            projectionView: pv,
+            inverseProjectionView: pv.inverse,
+            cameraEyeWorld: eye,
+            flatRenderPan: flatPan,
+            renderMapSize: renderMapSize,
+            isFlatMode: true,
+            planningZoom: 16.0,
+            reliefDatumMetres: 0,
+            reliefStrength: 0,
+            reliefUnitsPerMetre: 0,
+            drawnArchiveModelTiles: [drawnArchiveTile]
+        )
+        let archiveHit = EndurePickMath.pick(
+            viewPoint: centerPt,
+            viewportSize: viewport,
+            frameState: archiveFrameState,
+            instancedBatches: behindPropBatch,
+            buildingTiles: [:],
+            kitTiles: [:],
+            waterTiles: [:],
+            elevationSampler: nil,
+            sceneModelHitTester: nil
+        )
+        if case let .proceduralBuilding(_, osmId, _, _, _, distM, modelId, landmarkSlug) = archiveHit {
+            XCTAssertEqual(osmId, 500_003)
+            XCTAssertEqual(modelId, "lmk_polygonia_gherkin_tower")
+            XCTAssertEqual(landmarkSlug, "lmk_polygonia_gherkin_tower")
+            XCTAssertEqual(distM, 189.0, accuracy: 2.0)
+        } else {
+            XCTFail("Expected archive model in front of prop to win, got \(String(describing: archiveHit))")
+        }
+    }
+
+    func testPropInFrontOfBuildingRayHitsProp() {
+        let lat = 51.5145
+        let lng = -0.0803
+        let renderMapSize = 65536.0
+        let merc = ImmersiveMapProjection.worldMercator(latitude: lat * .pi / 180.0, longitude: lng * .pi / 180.0)
+        let flatPan = ImmersiveMapProjection.flatPan(fromCenterWorldMercator: merc)
+        let upm = Float(ImmersiveMapProjection.worldUnitsPerMeter(latitudeRadians: lat * .pi / 180.0, renderMapSize: renderMapSize))
+        let originXY = ImmersiveMapProjection.flatWorldPosition(
+            latitude: lat * .pi / 180.0,
+            longitude: lng * .pi / 180.0,
+            flatRenderPan: flatPan,
+            renderMapSize: renderMapSize
+        )
+
+        // Camera at y = -200m looking north (+Y) along z = 15m.
+        let eye = SIMD3<Float>(originXY.x, originXY.y - 200 * upm, 15 * upm)
+        let center = SIMD3<Float>(originXY.x, originXY.y, 15 * upm)
+        let view = Matrix.lookAt(eye: eye, center: center, up: SIMD3<Float>(0, 0, 1))
+        let proj = Matrix.perspectiveMatrix(fovRadians: 0.6, aspect: 1.0, near: 1 * upm, far: 1000 * upm)
+        let pv = proj * view
+        let centerPt = CGPoint(x: 50, y: 50)
+        let viewport = CGSize(width: 100, height: 100)
+
+        // Prop placed IN FRONT OF the building at northOffset = -60m (sphere entry at -70m -> ~129m from near plane).
+        let frontPropGeo = EndurePickMath.geoCoordinate(
+            fromFlatWorldXY: SIMD2<Float>(originXY.x, originXY.y - 60 * upm),
+            flatRenderPan: flatPan,
+            renderMapSize: renderMapSize
+        )
+        let frontPropBatch: [String: EndureInstancedBatchPayload] = [
+            "trees": EndureInstancedBatchPayload(
+                batchKey: "trees",
+                assetId: "oak",
+                instances: [
+                    EndureInstanceInput(
+                        id: "prop-front",
+                        latitude: frontPropGeo.latitude,
+                        longitude: frontPropGeo.longitude,
+                        elevationMeters: 10,
+                        boundingRadiusMeters: 10
+                    )
+                ],
+                revision: 1
+            )
+        ]
+
+        // Building spans [-10m, +10m] in north (entry at -10m -> ~189m from near plane), strictly behind prop (-70m).
+        let procTileKey = "15/16376/10894"
+        let procTiles: [String: EndureProceduralBuildingTilePayload] = [
+            procTileKey: EndureProceduralBuildingTilePayload(
+                key: procTileKey,
+                tile: Tile(x: 16376, y: 10894, z: 15),
+                tileLat: lat,
+                tileLng: lng,
+                vertices: Data(),
+                opaqueIndices: Data(),
+                contactIndices: Data(),
+                buildingPickSpans: [
+                    EndureBuildingPickSpan(
+                        osmId: 600_001,
+                        seed: 0.71,
+                        minMeters: SIMD3<Float>(-10, 0, -10),
+                        maxMeters: SIMD3<Float>(10, 40, 10)
+                    )
+                ],
+                revision: 1
+            )
+        ]
+        let kitTiles: [String: EndureKitTilePayload] = [
+            procTileKey: EndureKitTilePayload(
+                tileKey: procTileKey,
+                tileLat: lat,
+                tileLng: lng,
+                instances: [EndureKitTileInstance(zUpMatrix: matrix_identity_float4x4, flags: 0, seed: 0.82)],
+                ranges: [EndureKitTileRange(moduleKey: "m", firstInstance: 0, instanceCount: 1)],
+                buildingPickSpans: [
+                    EndureBuildingPickSpan(
+                        osmId: 600_002,
+                        seed: 0.82,
+                        minMeters: SIMD3<Float>(-10, 0, -10),
+                        maxMeters: SIMD3<Float>(10, 40, 10)
+                    )
+                ],
+                revision: 1
+            )
+        ]
+
+        // Archive model in coarse local units (1 local unit = 4 metres -> scale = 4.0 * upm) so any
+        // unscaled local-space t would falsely look 4x closer than world t.
+        let archiveScale = 4.0 * upm
+        let archiveModelMatrix = simd_float4x4(columns: (
+            SIMD4<Float>(archiveScale, 0, 0, 0),
+            SIMD4<Float>(0, archiveScale, 0, 0),
+            SIMD4<Float>(0, 0, archiveScale, 0),
+            SIMD4<Float>(originXY.x, originXY.y, 0, 1)
+        ))
+        let drawnArchiveTile = DrawnArchiveModelTile(
+            tileKey: "14/8188/5447",
+            modelMatrix: archiveModelMatrix,
+            inverseModelMatrix: simd_inverse(archiveModelMatrix),
+            landmarksOnly: false,
+            pickableModels: [
+                ModelTilePickableModel(
+                    id: "lmk_polygonia_gherkin_tower",
+                    isLandmark: true,
+                    latitude: lat,
+                    longitude: lng,
+                    altitudeMeters: 0,
+                    boundsMin: SIMD3<Float>(-2.5, -2.5, 0),
+                    boundsMax: SIMD3<Float>(2.5, 2.5, 10),
+                    primaryOsmId: 600_003
+                )
+            ]
+        )
+
+        let baseFrameState = EndurePickFrameState(
+            projectionView: pv,
+            inverseProjectionView: pv.inverse,
+            cameraEyeWorld: eye,
+            flatRenderPan: flatPan,
+            renderMapSize: renderMapSize,
+            isFlatMode: true,
+            planningZoom: 16.0,
+            reliefDatumMetres: 0,
+            reliefStrength: 0,
+            reliefUnitsPerMetre: 0
+        )
+
+        // 1) Prop IN FRONT OF procedural building -> prop wins.
+        let hitVsProc = EndurePickMath.pick(
+            viewPoint: centerPt,
+            viewportSize: viewport,
+            frameState: baseFrameState,
+            instancedBatches: frontPropBatch,
+            buildingTiles: procTiles,
+            kitTiles: [:],
+            waterTiles: [:],
+            elevationSampler: nil,
+            sceneModelHitTester: nil
+        )
+        if case let .prop(batchKey, assetId, instanceId, _, _, distM) = hitVsProc {
+            XCTAssertEqual(batchKey, "trees")
+            XCTAssertEqual(assetId, "oak")
+            XCTAssertEqual(instanceId, "prop-front")
+            XCTAssertEqual(distM, 129.0, accuracy: 2.0)
+        } else {
+            XCTFail("Expected prop in front of procedural building to win, got \(String(describing: hitVsProc))")
+        }
+
+        // 2) Prop IN FRONT OF kit building span -> prop wins.
+        let hitVsKit = EndurePickMath.pick(
+            viewPoint: centerPt,
+            viewportSize: viewport,
+            frameState: baseFrameState,
+            instancedBatches: frontPropBatch,
+            buildingTiles: [:],
+            kitTiles: kitTiles,
+            waterTiles: [:],
+            elevationSampler: nil,
+            sceneModelHitTester: nil
+        )
+        if case let .prop(batchKey, assetId, instanceId, _, _, distM) = hitVsKit {
+            XCTAssertEqual(batchKey, "trees")
+            XCTAssertEqual(assetId, "oak")
+            XCTAssertEqual(instanceId, "prop-front")
+            XCTAssertEqual(distM, 129.0, accuracy: 2.0)
+        } else {
+            XCTFail("Expected prop in front of kit building to win, got \(String(describing: hitVsKit))")
+        }
+
+        // 3) Prop IN FRONT OF scaled tile-space archive model -> prop wins.
+        let archiveFrameState = EndurePickFrameState(
+            projectionView: pv,
+            inverseProjectionView: pv.inverse,
+            cameraEyeWorld: eye,
+            flatRenderPan: flatPan,
+            renderMapSize: renderMapSize,
+            isFlatMode: true,
+            planningZoom: 16.0,
+            reliefDatumMetres: 0,
+            reliefStrength: 0,
+            reliefUnitsPerMetre: 0,
+            drawnArchiveModelTiles: [drawnArchiveTile]
+        )
+        let hitVsArchive = EndurePickMath.pick(
+            viewPoint: centerPt,
+            viewportSize: viewport,
+            frameState: archiveFrameState,
+            instancedBatches: frontPropBatch,
+            buildingTiles: [:],
+            kitTiles: [:],
+            waterTiles: [:],
+            elevationSampler: nil,
+            sceneModelHitTester: nil
+        )
+        if case let .prop(batchKey, assetId, instanceId, _, _, distM) = hitVsArchive {
+            XCTAssertEqual(batchKey, "trees")
+            XCTAssertEqual(assetId, "oak")
+            XCTAssertEqual(instanceId, "prop-front")
+            XCTAssertEqual(distM, 129.0, accuracy: 2.0)
+        } else {
+            XCTFail("Expected prop in front of archive model to win, got \(String(describing: hitVsArchive))")
+        }
+    }
 }

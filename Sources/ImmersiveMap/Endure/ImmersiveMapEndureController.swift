@@ -1303,7 +1303,7 @@ public final class ImmersiveMapEndureController {
         stateBox.mvtRouteTileStore
     }
 
-    // MARK: - Unified Ray-Picking (Props -> Procedural Buildings -> Water -> Scene Models -> Ground)
+    // MARK: - Unified Ray-Picking (Nearest 3D Solid {Props, Kit Spans, Archive Models, Procedural Buildings} -> Water -> Scene Models -> Ground)
 
     public func pick(at viewPoint: CGPoint, viewportSize: CGSize) -> EndurePickResult? {
         guard viewportSize.width > 0, viewportSize.height > 0 else { return nil }
