@@ -208,6 +208,9 @@ fragment float4 endureBuildingFragment(EndureBuildingVertexOut in [[stage_in]],
     float2 du2 = dfdy(wallUv);
 
     float3 paletteColor = paletteTex.sample(palSampler, in.uv).rgb;
+    // Palette v4 rows 7 (day) / 8 (night) hold REAL colours: OSM colour tags and roofs measured
+    // from aerial imagery (endure-character-core palette.rs TAG_RGB / DARK_TAG_RGB).
+    bool isTagColour = in.uv.y >= (7.0 / 16.0) && in.uv.y < (9.0 / 16.0);
     bool nonHabitable = (wallUv.x < -0.5 || ft == 7 || ft == 12 || ft == 13);
 
     float3 albedo = paletteColor;
@@ -217,7 +220,9 @@ fragment float4 endureBuildingFragment(EndureBuildingVertexOut in [[stage_in]],
     if (wallUv.x >= -0.5 && !nonHabitable && wallUv.y < 0.0) {
         // Basement band (wall_uv.y < 0.0): exact darkened foundation stone, zero windows.
         float3 stone = paletteColor * 0.72;
-        float3 nightStone = mix(stone * float3(0.36, 0.42, 0.54), float3(0.14, 0.18, 0.26), 0.25);
+        // Real colours keep their hue at night (row 8 is already darkened): no blue-grey wash.
+        float3 nightStone = isTagColour ? mix(stone * 0.6, float3(0.14, 0.18, 0.26), 0.10)
+                                        : mix(stone * float3(0.36, 0.42, 0.54), float3(0.14, 0.18, 0.26), 0.25);
         albedo = mix(stone, nightStone, uNight);
     } else if (!nonHabitable && wallUv.y >= 0.0) {
         // Habitable facade wall: atlas v2 (ground vs upper cell), 0.18m recessed window parallax.
@@ -267,7 +272,14 @@ fragment float4 endureBuildingFragment(EndureBuildingVertexOut in [[stage_in]],
             }
         }
 
-        float3 dayColor = atlasSample.rgb;
+        // Real wall colour (tag rows): recolour the masonry with the building's colour while keeping the
+        // facade's light/dark detail; glass untouched. Untagged buildings unchanged.
+        float3 lumW = float3(0.2126, 0.7152, 0.0722);
+        float facadeLum = dot(atlasSample.rgb, lumW);
+        float palLum = max(dot(paletteColor, lumW), 0.02);
+        float3 tintedMasonry = paletteColor * mix(facadeLum / palLum, 1.0, 0.5);
+        float3 masonry = (isTagColour && !isGlass) ? tintedMasonry : atlasSample.rgb;
+        float3 dayColor = masonry;
         if (isGlass) {
             dayColor = mix(dayColor, float3(0.7, 0.8, 0.95), 0.15);
         }
@@ -281,7 +293,8 @@ fragment float4 endureBuildingFragment(EndureBuildingVertexOut in [[stage_in]],
         float3 litColor = mix(float3(1.0, 0.77, 0.42), float3(0.81, 0.89, 1.0), fract(seed * 3.7));
         float3 unlitDark = float3(0.15, 0.17, 0.22);
 
-        float3 nightWall = mix(atlasSample.rgb * float3(0.36, 0.42, 0.54), float3(0.14, 0.18, 0.26), 0.25);
+        float3 nightWall = isTagColour ? mix(masonry * 0.6, float3(0.14, 0.18, 0.26), 0.10)
+                                       : mix(masonry * float3(0.36, 0.42, 0.54), float3(0.14, 0.18, 0.26), 0.25);
         float3 nightColor = isGlass ? (lit ? litColor : unlitDark) : nightWall;
         float3 finalColor = mix(dayColor * recess, nightColor, uNight);
 
@@ -310,7 +323,8 @@ fragment float4 endureBuildingFragment(EndureBuildingVertexOut in [[stage_in]],
     } else {
         // Roofs and non-habitable structures.
         float3 dayRoof = paletteColor * 1.04 + float3(0.02, 0.022, 0.026);
-        float3 nightRoof = max(paletteColor * float3(0.42, 0.48, 0.62), float3(0.14, 0.17, 0.24));
+        float3 nightRoof = isTagColour ? mix(paletteColor * 0.6, float3(0.14, 0.18, 0.26), 0.10)
+                                       : max(paletteColor * float3(0.42, 0.48, 0.62), float3(0.14, 0.17, 0.24));
         albedo = mix(dayRoof, nightRoof, uNight);
 
         // Roof wetness darkening + sheen.
