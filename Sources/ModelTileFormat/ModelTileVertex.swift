@@ -24,14 +24,24 @@ public struct ModelTileVertex: Hashable, Sendable {
     public var normal: SIMD3<Int8>
     /// The layer of the tile's texture array.
     public var layer: UInt8
+    /// Per-vertex night emissive intensity (0...255 -> 0...1; 0 on v4/upstream tiles).
+    public var nightEmissive: UInt8
+    /// Per-vertex night architectural floodlight intensity (0...255 -> 0...1; 0 on v4/upstream tiles).
+    public var nightFloodlight: UInt8
 
     /// A vertex of a surface, its place not yet set. `normal` is in tile
     /// space, `coordinate` inside the unit square.
-    public init(normal: SIMD3<Float>, layer: UInt8, coordinate: SIMD2<Float>) {
+    public init(normal: SIMD3<Float>,
+                layer: UInt8,
+                coordinate: SIMD2<Float>,
+                nightEmissive: UInt8 = 0,
+                nightFloodlight: UInt8 = 0) {
         self.normal = SIMD3<Int8>(Self.signed(normal.x), Self.signed(normal.y), Self.signed(normal.z))
         self.layer = layer
         self.u = Self.unsigned(coordinate.x)
         self.v = Self.unsigned(coordinate.y)
+        self.nightEmissive = nightEmissive
+        self.nightFloodlight = nightFloodlight
     }
 
     /// Sets the position, given in tile space, as a place in the tile's
@@ -52,11 +62,11 @@ public struct ModelTileVertex: Hashable, Sendable {
 
     /// The vertex's bytes, appended to a vertex block.
     public func append(to block: inout Data) {
-        // The fields in the tile's order, each little-endian, with the
-        // reserved two bytes that make the stride a multiple of four. A
-        // tuple of these lies as the tile's vertex does, with no padding.
+        // The fields in the tile's order, each little-endian, ending with
+        // bytes 14 (nightEmissive) and 15 (nightFloodlight) so the stride
+        // stays 16 bytes (0, 0 on v4/upstream tiles).
         var record = (x.littleEndian, y.littleEndian, z.littleEndian, u.littleEndian, v.littleEndian,
-                      normal.x, normal.y, normal.z, layer, UInt16(0))
+                      normal.x, normal.y, normal.z, layer, nightEmissive, nightFloodlight)
         precondition(MemoryLayout.size(ofValue: record) == ModelTileContents.vertexStride)
         withUnsafeBytes(of: &record) { block.append(contentsOf: $0) }
     }

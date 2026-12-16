@@ -96,6 +96,22 @@ final class ModelTileWriterTests: XCTestCase {
         XCTAssertEqual(block.count, ModelTileContents.vertexStride)
     }
 
+    func testAVertexEncodesNightEmissiveAndFloodlightBytes14And15() {
+        var vertex = ModelTileVertex(normal: SIMD3(0, 0, 1),
+                                     layer: 2,
+                                     coordinate: SIMD2(0.5, 0.5),
+                                     nightEmissive: 255,
+                                     nightFloodlight: 180)
+        vertex.place(SIMD3(0, 0, 0), minimum: SIMD3(0, 0, 0), maximum: SIMD3(10, 10, 10))
+        var block = Data()
+        vertex.append(to: &block)
+
+        XCTAssertEqual(block.count, ModelTileContents.vertexStride)
+        XCTAssertEqual(block[ModelTileContents.layerOffset], 2)
+        XCTAssertEqual(block[ModelTileContents.nightLightOffset], 255)
+        XCTAssertEqual(block[ModelTileContents.nightLightOffset + 1], 180)
+    }
+
     /// The decoder's matrix takes a written place back to where it was, to
     /// within a step of the box.
     func testAPlacedPositionComesBackThroughTheTilesMatrix() throws {

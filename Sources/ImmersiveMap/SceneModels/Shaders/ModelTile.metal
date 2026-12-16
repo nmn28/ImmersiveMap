@@ -47,6 +47,9 @@ struct ModelTileVertexIn {
     // Unsigned normalized shorts in the tile, V down: the origin is the top
     // left of the image, as Metal samples.
     float2 uv [[attribute(3)]];
+    // Per-vertex Barrelman night lighting (bytes 14 & 15, uchar2Normalized):
+    // x = nightEmissive (0...1), y = nightFloodlight (0...1); (0, 0) on v4 tiles.
+    float2 nightLight [[attribute(4)]];
 };
 
 struct ModelTileVertexOut {
@@ -54,6 +57,7 @@ struct ModelTileVertexOut {
     float3 worldPosition;
     float3 worldNormal;
     float2 uv;
+    float2 nightLight;
     uint layer [[flat]];
 };
 
@@ -71,6 +75,7 @@ vertex ModelTileVertexOut modelTileVertexShader(ModelTileVertexIn vertexIn [[sta
     // and a translation and a uniform scale leave a direction as it is.
     out.worldNormal = normalize(vertexIn.normal);
     out.uv = vertexIn.uv;
+    out.nightLight = vertexIn.nightLight;
     out.layer = vertexIn.layer;
     return out;
 }
@@ -117,6 +122,28 @@ fragment half4 modelTileFragmentShader(ModelTileVertexOut in [[stage_in]],
     if (landmarkUplight > 0.01h) {
         // Warm architectural floodlight uplighting matching EnvPropsLayer / EndureInstanced.metal:156.
         lit += base.rgb * half3(0.58h, 0.50h, 0.42h) * landmarkUplight;
+    }
+    if (nightFactor > 0.01h) {
+        float nf = float(nightFactor);
+        float nightEmissive = clamp(in.nightLight.x, 0.0f, 1.0f) * nf;
+        float nightFlood = clamp(in.nightLight.y, 0.0f, 1.0f) * nf;
+        if (nightFlood > 0.005f || nightEmissive > 0.005f) {
+            float3 baseRGB = float3(base.rgb);
+            float3 litF = float3(lit);
+            if (nightFlood > 0.005f) {
+                litF += baseRGB * float3(0.75f, 0.66f, 0.52f) * nightFlood;
+            }
+            if (nightEmissive > 0.005f) {
+                float cMax = max(max(baseRGB.r, baseRGB.g), baseRGB.b);
+                float cMin = min(min(baseRGB.r, baseRGB.g), baseRGB.b);
+                float isNeonLike = step(0.18f, cMax - cMin);
+                float3 warmWindow = float3(1.0f, 0.84f, 0.56f) * 0.92f;
+                float3 neonGlow = max(baseRGB * 1.45f, float3(0.35f));
+                float3 emissiveCol = mix(warmWindow, neonGlow, isNeonLike);
+                litF = mix(litF, emissiveCol, nightEmissive);
+            }
+            lit = half3(litF);
+        }
     }
     half3 fogged = applyGroundFog(lit, in.worldPosition, groundFog);
     half3 finalColor = lighting.isLandmark > 0.5f ? mix(lit, fogged, 0.45h) : fogged;

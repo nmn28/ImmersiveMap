@@ -108,7 +108,10 @@ public enum ModelTileFormatError: Error, Equatable, Sendable {
 ///     6   u16 x 2  texture coordinate, unsigned normalized, V down
 ///     10  i8 x 3   normal, signed normalized, tile space
 ///     13  u8       texture layer
-///     14  u16      reserved, 0
+///     14  u8       night emissive, unsigned normalized (0...255 -> 0...1;
+///                  255 for emissive windows/neon/lamps, 0 on v4/upstream tiles)
+///     15  u8       night floodlight, unsigned normalized (0...255 -> 0...1;
+///                  round(_FLOODLIGHT * 255), 0 on v4/upstream tiles)
 ///
 /// A position is a place in the tile's bounding box, the header's: 0 on an
 /// axis is the box's minimum there and 65535 its maximum, so a position in
@@ -143,6 +146,7 @@ public struct ModelTileContents: Equatable, Sendable {
     public static let textureCoordinateOffset = 6
     public static let normalOffset = 10
     public static let layerOffset = 13
+    public static let nightLightOffset = 14
     /// What the vertex, index and texture blocks each start on a multiple
     /// of, and the tile ends on: a page of the devices' memory.
     public static let blockAlignment = 16_384

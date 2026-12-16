@@ -23,6 +23,8 @@ package struct ModelTileFixture {
         /// space and the texture layer.
         package var triangles: [[SIMD3<Float>]]
         package var layer: UInt8 = 0
+        package var nightEmissive: UInt8 = 0
+        package var nightFloodlight: UInt8 = 0
 
         package init(id: String,
                      latitude: Double = 55.7558,
@@ -30,7 +32,9 @@ package struct ModelTileFixture {
                      altitudeMeters: Float = 0,
                      replaced: [(kind: UInt64, id: UInt64, zoom: UInt32)] = [],
                      triangles: [[SIMD3<Float>]] = [[SIMD3(0, 0, 0), SIMD3(10, 0, 0), SIMD3(0, 20, -5)]],
-                     layer: UInt8 = 0) {
+                     layer: UInt8 = 0,
+                     nightEmissive: UInt8 = 0,
+                     nightFloodlight: UInt8 = 0) {
             self.id = id
             self.latitude = latitude
             self.longitude = longitude
@@ -38,6 +42,8 @@ package struct ModelTileFixture {
             self.replaced = replaced
             self.triangles = triangles
             self.layer = layer
+            self.nightEmissive = nightEmissive
+            self.nightFloodlight = nightFloodlight
         }
     }
 
@@ -58,6 +64,23 @@ package struct ModelTileFixture {
     /// simplest block the format has.
     package static let solidBlock: [UInt8] = [0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
                                       0x00, 0x80, 0x00, 0x60, 0x00, 0x40, 0xFF, 0xFF]
+
+    /// Optional per-layer solid ASTC blocks overriding `solidBlock` when set.
+    package var layerBlocks: [[UInt8]]? = nil
+
+    /// Creates a constant-color 2D LDR ASTC void-extent block for normalized `r, g, b` in `0...1`.
+    package static func solidBlock(r: Float, g: Float, b: Float) -> [UInt8] {
+        func unorm16(_ v: Float) -> (UInt8, UInt8) {
+            let clamped = max(0, min(1, v))
+            let raw = UInt16((clamped * 65_535).rounded())
+            return (UInt8(raw & 0xFF), UInt8(raw >> 8))
+        }
+        let (rLo, rHi) = unorm16(r)
+        let (gLo, gHi) = unorm16(g)
+        let (bLo, bHi) = unorm16(b)
+        return [0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                rLo, rHi, gLo, gHi, bLo, bHi, 0xFF, 0xFF]
+    }
 
     package var mipLevelCount: Int {
         Int(log2(Double(textureSize))) + 1
@@ -96,8 +119,8 @@ package struct ModelTileFixture {
                     append(UInt16(0), to: &vertices)
                     append(UInt16(65_535), to: &vertices)
                     // The normal straight up, then the layer and the
-                    // reserved bytes.
-                    vertices.append(contentsOf: [0, 127, 0, model.layer, 0, 0])
+                    // night-emissive / night-floodlight bytes.
+                    vertices.append(contentsOf: [0, 127, 0, model.layer, model.nightEmissive, model.nightFloodlight])
                     append(vertexCount, to: &indices)
                     vertexCount += 1
                     indexCount += 1
@@ -132,8 +155,11 @@ package struct ModelTileFixture {
         for level in 0..<mipLevelCount {
             let size = max(1, textureSize >> level)
             let blocks = (size + blockEdge - 1) / blockEdge
-            for _ in 0..<(layerCount * blocks * blocks) {
-                texture.append(contentsOf: Self.solidBlock)
+            for layer in 0..<layerCount {
+                let block = (layerBlocks != nil && layer < layerBlocks!.count) ? layerBlocks![layer] : Self.solidBlock
+                for _ in 0..<(blocks * blocks) {
+                    texture.append(contentsOf: block)
+                }
             }
         }
 

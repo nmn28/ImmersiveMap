@@ -37,6 +37,9 @@ final class ModelTilePipeline {
         vertexDescriptor.attributes[3].format = .ushort2Normalized
         vertexDescriptor.attributes[3].offset = ModelTileContents.textureCoordinateOffset
         vertexDescriptor.attributes[3].bufferIndex = 0
+        vertexDescriptor.attributes[4].format = .uchar2Normalized
+        vertexDescriptor.attributes[4].offset = ModelTileContents.nightLightOffset
+        vertexDescriptor.attributes[4].bufferIndex = 0
         vertexDescriptor.layouts[0].stride = ModelTileContents.vertexStride
         vertexDescriptor.layouts[0].stepFunction = .perVertex
 
