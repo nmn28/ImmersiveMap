@@ -259,6 +259,7 @@ struct EndurePickFrameState: Sendable {
     let activeKitTileKeys: Set<String>?
     let propGroundMetersByBatch: [String: [Float]]
     let drawnArchiveModelTiles: [DrawnArchiveModelTile]
+    let archiveModelFootprints: ArchiveModelFootprintIndex
 
     init(projectionView: simd_float4x4,
          inverseProjectionView: simd_float4x4,
@@ -274,7 +275,8 @@ struct EndurePickFrameState: Sendable {
          kitLiftsByTile: [String: [Float]] = [:],
          activeKitTileKeys: Set<String>? = nil,
          propGroundMetersByBatch: [String: [Float]] = [:],
-         drawnArchiveModelTiles: [DrawnArchiveModelTile] = []) {
+         drawnArchiveModelTiles: [DrawnArchiveModelTile] = [],
+         archiveModelFootprints: ArchiveModelFootprintIndex = .empty) {
         self.projectionView = projectionView
         self.inverseProjectionView = inverseProjectionView
         self.cameraEyeWorld = cameraEyeWorld
@@ -290,6 +292,7 @@ struct EndurePickFrameState: Sendable {
         self.activeKitTileKeys = activeKitTileKeys
         self.propGroundMetersByBatch = propGroundMetersByBatch
         self.drawnArchiveModelTiles = drawnArchiveModelTiles
+        self.archiveModelFootprints = archiveModelFootprints
     }
 }
 
@@ -1050,6 +1053,45 @@ public final class ImmersiveMapEndureController {
         notifyStateChanged()
     }
 
+    /// Most recent procedural building buffer validation error (set when a legacy
+    /// 48-byte v1 or otherwise invalid vertex/index buffer is rejected).
+    public private(set) var lastBuildingBufferError: EndureBuildingBufferError?
+
+    /// Validated throwing upload for procedural building tiles. Strictly enforces
+    /// the 56-byte `EndureBuildingVertex` (v2) layout and throws
+    /// `EndureBuildingBufferError` loudly on legacy v1 or wrong-stride buffers.
+    public func upsertProceduralBuildingTileValidated(key: String,
+                                                      tileZ: Int,
+                                                      tileX: Int,
+                                                      tileY: Int,
+                                                      tileLat: Double,
+                                                      tileLng: Double,
+                                                      vertices: Data,
+                                                      opaqueIndices: Data,
+                                                      contactIndices: Data,
+                                                      buildingPickSpans: [EndureBuildingPickSpan],
+                                                      buildingAnchors: [Float] = []) throws {
+        do {
+            try EndureBuildingVertex.validateBuffers(vertices: vertices,
+                                                     opaqueIndices: opaqueIndices,
+                                                     contactIndices: contactIndices)
+        } catch let error as EndureBuildingBufferError {
+            lastBuildingBufferError = error
+            fputs("[ImmersiveMap][ERROR] Rejected procedural building tile '\(key)': \(error.localizedDescription)\n", stderr)
+            throw error
+        }
+        stateBox.upsertBuildingTile(key: key,
+                                    tile: Tile(x: tileX, y: tileY, z: tileZ),
+                                    tileLat: tileLat,
+                                    tileLng: tileLng,
+                                    vertices: vertices,
+                                    opaqueIndices: opaqueIndices,
+                                    contactIndices: contactIndices,
+                                    buildingPickSpans: buildingPickSpans,
+                                    buildingAnchors: buildingAnchors)
+        notifyStateChanged()
+    }
+
     public func upsertProceduralBuildingTile(key: String,
                                              tileZ: Int,
                                              tileX: Int,
@@ -1061,16 +1103,22 @@ public final class ImmersiveMapEndureController {
                                              contactIndices: Data,
                                              buildingPickSpans: [EndureBuildingPickSpan],
                                              buildingAnchors: [Float] = []) {
-        stateBox.upsertBuildingTile(key: key,
-                                    tile: Tile(x: tileX, y: tileY, z: tileZ),
-                                    tileLat: tileLat,
-                                    tileLng: tileLng,
-                                    vertices: vertices,
-                                    opaqueIndices: opaqueIndices,
-                                    contactIndices: contactIndices,
-                                    buildingPickSpans: buildingPickSpans,
-                                    buildingAnchors: buildingAnchors)
-        notifyStateChanged()
+        do {
+            try upsertProceduralBuildingTileValidated(key: key,
+                                                      tileZ: tileZ,
+                                                      tileX: tileX,
+                                                      tileY: tileY,
+                                                      tileLat: tileLat,
+                                                      tileLng: tileLng,
+                                                      vertices: vertices,
+                                                      opaqueIndices: opaqueIndices,
+                                                      contactIndices: contactIndices,
+                                                      buildingPickSpans: buildingPickSpans,
+                                                      buildingAnchors: buildingAnchors)
+        } catch {
+            // Error already recorded in `lastBuildingBufferError` and logged loudly to stderr;
+            // invalid/v1 buffer is rejected without uploading or fabricating wallUv.
+        }
     }
 
     public func removeProceduralBuildingTile(key: String) {

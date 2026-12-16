@@ -52,9 +52,10 @@ enum TreeDrawer {
                      mesh: TreeModelMesh,
                      level: Int,
                      palette: ImmersiveMapTreePalette,
-                            zoom: Double,
+                     zoom: Double,
                      flatRenderState: FlatRenderState,
                      lightDirection: SIMD3<Float>,
+                     suppressionFootprints: ArchiveModelFootprintIndex = .empty,
                      pipeline: TreePipeline,
                      stencilTestState: MTLDepthStencilState,
                      depthDisabledState: MTLDepthStencilState) {
@@ -74,7 +75,11 @@ enum TreeDrawer {
         renderEncoder.setVertexBytes(&frameUniform, length: MemoryLayout<TreeFrameUniform>.stride, index: 7)
         renderEncoder.setFragmentBytes(&frameUniform, length: MemoryLayout<TreeFrameUniform>.stride, index: 7)
 
-        forEachTile(items: items, mesh: mesh, flatRenderState: flatRenderState, renderEncoder: renderEncoder) { _, _, tile, instanceCount in
+        forEachTile(items: items,
+                    mesh: mesh,
+                    flatRenderState: flatRenderState,
+                    suppressionFootprints: suppressionFootprints,
+                    renderEncoder: renderEncoder) { _, _, tile, instanceCount in
             renderEncoder.setStencilReferenceValue(TileSourceStencilPriority.reference(sourceZoom: tile.z)
                                                    | TileSourceStencilPriority.surfaceMaskBit)
             renderEncoder.drawIndexedPrimitives(type: .triangle,
@@ -102,6 +107,7 @@ enum TreeDrawer {
                             zoom: Double,
                             flatRenderState: FlatRenderState,
                             lightDirection: SIMD3<Float>,
+                            suppressionFootprints: ArchiveModelFootprintIndex = .empty,
                             pipeline: TreePipeline,
                             groundDepthState: MTLDepthStencilState,
                             depthDisabledState: MTLDepthStencilState) {
@@ -117,7 +123,11 @@ enum TreeDrawer {
         renderEncoder.setVertexBytes(&frameUniform, length: MemoryLayout<TreeFrameUniform>.stride, index: 7)
         renderEncoder.setFragmentBytes(&shadowUniformValue, length: MemoryLayout<ShadowUniform>.stride, index: 5)
 
-        forEachTile(items: items, mesh: mesh, flatRenderState: flatRenderState, renderEncoder: renderEncoder) { _, _, _, instanceCount in
+        forEachTile(items: items,
+                    mesh: mesh,
+                    flatRenderState: flatRenderState,
+                    suppressionFootprints: suppressionFootprints,
+                    renderEncoder: renderEncoder) { _, _, _, instanceCount in
             renderEncoder.drawPrimitives(type: .triangle,
                                          vertexStart: 0,
                                          vertexCount: 6,
@@ -133,6 +143,7 @@ enum TreeDrawer {
     private static func forEachTile(items: [Item],
                                     mesh: TreeModelMesh,
                                     flatRenderState: FlatRenderState,
+                                    suppressionFootprints: ArchiveModelFootprintIndex,
                                     renderEncoder: MTLRenderCommandEncoder,
                                     _ draw: (Item, TileBufferView, Tile, Int) -> Void) {
         for item in items where item.instanceRanges.isEmpty == false {
@@ -147,10 +158,36 @@ enum TreeDrawer {
                                                                              flatRenderPan: flatRenderState.pan,
                                                                              renderMapSize: flatRenderState.renderMapSize)
             let scale = originAndSize.z / Float(TileCoordinateSpace.tileExtent)
+            let tileMinXY = SIMD2<Float>(originAndSize.x, originAndSize.y)
+            let tileMaxXY = tileMinXY + SIMD2<Float>(repeating: originAndSize.z)
+            let overlapping = suppressionFootprints.overlapping(minXY: tileMinXY, maxXY: tileMaxXY)
+            var footprintCount: UInt32 = 0
+            if overlapping.isEmpty {
+                var dummy = SIMD4<Float>.zero
+                renderEncoder.setVertexBytes(&dummy, length: MemoryLayout<SIMD4<Float>>.stride, index: 5)
+            } else if overlapping.count <= 256 {
+                footprintCount = UInt32(overlapping.count)
+                overlapping.withUnsafeBytes { bytes in
+                    if let base = bytes.baseAddress {
+                        renderEncoder.setVertexBytes(base, length: bytes.count, index: 5)
+                    }
+                }
+            } else if let buffer = renderEncoder.device.makeBuffer(
+                bytes: overlapping,
+                length: overlapping.count * MemoryLayout<SIMD4<Float>>.stride,
+                options: .storageModeShared
+            ) {
+                footprintCount = UInt32(overlapping.count)
+                renderEncoder.setVertexBuffer(buffer, offset: 0, index: 5)
+            } else {
+                var dummy = SIMD4<Float>.zero
+                renderEncoder.setVertexBytes(&dummy, length: MemoryLayout<SIMD4<Float>>.stride, index: 5)
+            }
             var tileUniform = TreeTileUniform(
                 modelMatrix: Matrix.translationMatrix(x: originAndSize.x, y: originAndSize.y, z: 0)
                     * Matrix.scaleMatrix(sx: scale, sy: scale, sz: scale),
-                heightScale: item.riseScale / mesh.contents.heightMetres)
+                heightScale: item.riseScale / mesh.contents.heightMetres,
+                footprintCount: footprintCount)
             renderEncoder.setVertexBytes(&tileUniform, length: MemoryLayout<TreeTileUniform>.stride, index: 3)
             for range in item.instanceRanges {
                 let clamped = range.clamped(to: 0..<trees.count)
@@ -170,11 +207,13 @@ enum TreeDrawer {
 struct TreeTileUniform {
     var modelMatrix: matrix_float4x4
     var heightScale: Float
-    var padding: SIMD3<Float> = .zero
+    var footprintCount: UInt32 = 0
+    var padding: SIMD2<Float> = .zero
 
-    init(modelMatrix: matrix_float4x4, heightScale: Float) {
+    init(modelMatrix: matrix_float4x4, heightScale: Float, footprintCount: UInt32 = 0) {
         self.modelMatrix = modelMatrix
         self.heightScale = heightScale
+        self.footprintCount = footprintCount
     }
 }
 

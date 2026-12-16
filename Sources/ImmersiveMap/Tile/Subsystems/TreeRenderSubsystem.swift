@@ -37,6 +37,7 @@ final class TreeRenderSubsystem: RenderSubsystem {
     private var riseSeconds: TimeInterval
     private var rise = ExtrusionRise<VisibleTile>()
     private var items: [TreeDrawer.Item] = []
+    private var suppressionFootprints: ArchiveModelFootprintIndex = .empty
     private var level = 0
 
     init(modelStore: TreeModelStore,
@@ -78,6 +79,8 @@ final class TreeRenderSubsystem: RenderSubsystem {
         let share = Float(min(1, pow(2.0, zoom - settings.fullDensityZoom)))
         level = zoom >= settings.nearDetailZoom ? 0 : 1
 
+        // Archive model footprints populated earlier this frame by ModelTileRenderSubsystem.
+        suppressionFootprints = frameContext.state[SceneModelFrameState.self].archiveModelFootprints
         items.removeAll(keepingCapacity: true)
         for (index, placement) in placements.enumerated() {
             guard let key = drawnKeys[index] else { continue }
@@ -123,6 +126,7 @@ final class TreeRenderSubsystem: RenderSubsystem {
                             zoom: frameContext.planningZoom,
                             flatRenderState: frameContext.resolvedPresentation.flatRenderState,
                             lightDirection: lightDirection,
+                            suppressionFootprints: suppressionFootprints,
                             pipeline: pipeline,
                             stencilTestState: stencilTestState,
                             depthDisabledState: depthDisabledState)
@@ -140,6 +144,7 @@ final class TreeRenderSubsystem: RenderSubsystem {
                                    zoom: frameContext.planningZoom,
                                    flatRenderState: frameContext.resolvedPresentation.flatRenderState,
                                    lightDirection: lightDirection,
+                                   suppressionFootprints: suppressionFootprints,
                                    pipeline: pipeline,
                                    groundDepthState: groundDepthState,
                                    depthDisabledState: depthDisabledState)

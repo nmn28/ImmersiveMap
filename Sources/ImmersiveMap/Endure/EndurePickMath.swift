@@ -310,6 +310,9 @@ enum EndurePickMath {
                     flatRenderPan: frameState.flatRenderPan,
                     renderMapSize: frameState.renderMapSize
                 )
+                if frameState.archiveModelFootprints.contains(flatWorldXY: xy) {
+                    continue
+                }
                 let upm = worldUnitsPerMeter(lat: instance.latitude)
                 let z: Float
                 if instance.relativeToGround {

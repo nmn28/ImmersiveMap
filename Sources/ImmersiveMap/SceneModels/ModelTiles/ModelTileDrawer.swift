@@ -32,6 +32,10 @@ struct ModelTileDrawItem {
     var landmarksOnly = false
     /// World-Z terrain lift of the ground under this tile for below-ground rise clipping.
     var groundClipZ: Float = 0
+    /// Physical metres per tile-space unit (`0...4096`) at this tile's latitude and zoom,
+    /// used to map tile-space coordinates into metric `(east_m, north_m, up_m)` for
+    /// class-1 window cell hashing. Defaults to `1.0` for synthetic metric-unit fixtures.
+    var metersPerTileUnit: Float = 1.0
 }
 
 enum ModelTileDrawer {
@@ -189,6 +193,10 @@ enum ModelTileDrawer {
         renderEncoder.setVertexBuffer(item.mesh.vertexBuffer, offset: 0, index: 0)
         renderEncoder.setVertexBytes(&modelMatrix, length: MemoryLayout<matrix_float4x4>.stride, index: 2)
         if withTextures {
+            renderEncoder.setVertexBuffer(item.mesh.modelIdBuffer, offset: 0, index: 6)
+            let s = item.metersPerTileUnit
+            var tileMetersMatrix = Matrix.scaleMatrix(sx: s, sy: s, sz: s) * item.mesh.positionMatrix
+            renderEncoder.setVertexBytes(&tileMetersMatrix, length: MemoryLayout<matrix_float4x4>.stride, index: 7)
             renderEncoder.setFragmentTexture(item.mesh.texture, index: 0)
         }
     }

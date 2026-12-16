@@ -23,6 +23,7 @@ package struct ModelTileFixture {
         /// space and the texture layer.
         package var triangles: [[SIMD3<Float>]]
         package var layer: UInt8 = 0
+        package var normal: SIMD3<Int8> = SIMD3(0, 127, 0)
         package var nightEmissive: UInt8 = 0
         package var nightFloodlight: UInt8 = 0
 
@@ -33,6 +34,7 @@ package struct ModelTileFixture {
                      replaced: [(kind: UInt64, id: UInt64, zoom: UInt32)] = [],
                      triangles: [[SIMD3<Float>]] = [[SIMD3(0, 0, 0), SIMD3(10, 0, 0), SIMD3(0, 20, -5)]],
                      layer: UInt8 = 0,
+                     normal: SIMD3<Int8> = SIMD3(0, 127, 0),
                      nightEmissive: UInt8 = 0,
                      nightFloodlight: UInt8 = 0) {
             self.id = id
@@ -42,6 +44,7 @@ package struct ModelTileFixture {
             self.replaced = replaced
             self.triangles = triangles
             self.layer = layer
+            self.normal = normal
             self.nightEmissive = nightEmissive
             self.nightFloodlight = nightFloodlight
         }
@@ -118,9 +121,16 @@ package struct ModelTileFixture {
                     }
                     append(UInt16(0), to: &vertices)
                     append(UInt16(65_535), to: &vertices)
-                    // The normal straight up, then the layer and the
+                    // The vertex normal, then the layer and the
                     // night-emissive / night-floodlight bytes.
-                    vertices.append(contentsOf: [0, 127, 0, model.layer, model.nightEmissive, model.nightFloodlight])
+                    vertices.append(contentsOf: [
+                        UInt8(bitPattern: model.normal.x),
+                        UInt8(bitPattern: model.normal.y),
+                        UInt8(bitPattern: model.normal.z),
+                        model.layer,
+                        model.nightEmissive,
+                        model.nightFloodlight,
+                    ])
                     append(vertexCount, to: &indices)
                     vertexCount += 1
                     indexCount += 1

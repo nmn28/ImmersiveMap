@@ -184,6 +184,26 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     private var texturesRevision: UInt64 = 0
     private var texturesGpuBytes: Int = 0
 
+    /// Most recent procedural building buffer validation error rejected by `syncBuildingTiles`.
+    private(set) var lastBuildingBufferError: EndureBuildingBufferError?
+
+    /// Returns true when an instanced prop at `(latitude, longitude)` lies inside any
+    /// active archive model's flat-world 2D footprint/AABB and must be suppressed.
+    static func shouldSuppressInstancedProp(latitude: Double,
+                                            longitude: Double,
+                                            flatRenderPan: SIMD2<Double>,
+                                            renderMapSize: Double,
+                                            archiveFootprints: ArchiveModelFootprintIndex) -> Bool {
+        guard archiveFootprints.isEmpty == false else { return false }
+        let xy = ImmersiveMapProjection.flatWorldPosition(
+            latitude: latitude * .pi / 180.0,
+            longitude: longitude * .pi / 180.0,
+            flatRenderPan: flatRenderPan,
+            renderMapSize: renderMapSize
+        )
+        return archiveFootprints.contains(flatWorldXY: xy)
+    }
+
     private var buildingTilesGPU: [String: BuildingTileGPU] = [:]
     private var waterTilesGPU: [String: WaterTileGPU] = [:]
     private var instancedAssetsGPU: [String: InstancedAssetGPU] = [:]
@@ -335,6 +355,9 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         let drawnArchiveModelTiles = frameContext.renderSurfaceMode == .flat
             ? frameContext.state[SceneModelFrameState.self].drawnArchiveModelTiles
             : []
+        let archiveModelFootprints = frameContext.renderSurfaceMode == .flat
+            ? frameContext.state[SceneModelFrameState.self].archiveModelFootprints
+            : .empty
 
         // Endure 3D world geometry renders in flat presentation mode.
         guard frameContext.renderSurfaceMode == .flat, snapshot.hasRenderableContent else {
@@ -350,7 +373,8 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 reliefStrength: reliefStrength,
                 reliefUnitsPerMetre: reliefUnits,
                 activeKitTileKeys: [],
-                drawnArchiveModelTiles: drawnArchiveModelTiles
+                drawnArchiveModelTiles: drawnArchiveModelTiles,
+                archiveModelFootprints: archiveModelFootprints
             )
             source.recordPickFrameState(pickState)
             kitModulesDrawnThisFrame.removeAll(keepingCapacity: true)
@@ -432,6 +456,13 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             var sampledGrounds: [Float]? = nil
 
             for (idx, input) in batch.instances.enumerated() {
+                if Self.shouldSuppressInstancedProp(latitude: input.latitude,
+                                                    longitude: input.longitude,
+                                                    flatRenderPan: flatState.pan,
+                                                    renderMapSize: flatState.renderMapSize,
+                                                    archiveFootprints: archiveModelFootprints) {
+                    continue
+                }
                 let overrideUpMeters: Double?
                 if input.relativeToGround {
                     if let relief, relief.isActive, reliefStrength > 0.001, reliefUnits > 0 {
@@ -538,7 +569,8 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             kitLiftsByTile: preparedKitLiftsByTile,
             activeKitTileKeys: preparedKitActiveTileKeys,
             propGroundMetersByBatch: propGroundMetersByBatch,
-            drawnArchiveModelTiles: drawnArchiveModelTiles
+            drawnArchiveModelTiles: drawnArchiveModelTiles,
+            archiveModelFootprints: archiveModelFootprints
         )
         source.recordPickFrameState(pickState)
 
@@ -1326,9 +1358,22 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         for key in Array(buildingTilesGPU.keys) where payloads[key] == nil {
             buildingTilesGPU.removeValue(forKey: key)
         }
-        // Upload new or updated tiles.
+        // Upload new or updated tiles (strict 56-byte EndureBuildingVertex v2 layout only).
         for (key, payload) in payloads {
             if let existing = buildingTilesGPU[key], existing.revision == payload.revision {
+                continue
+            }
+            do {
+                try EndureBuildingVertex.validateBuffers(vertices: payload.vertices,
+                                                         opaqueIndices: payload.opaqueIndices,
+                                                         contactIndices: payload.contactIndices)
+            } catch let error as EndureBuildingBufferError {
+                lastBuildingBufferError = error
+                fputs("[ImmersiveMap][ERROR] Rejected GPU upload for procedural building tile '\(key)': \(error.localizedDescription)\n", stderr)
+                buildingTilesGPU.removeValue(forKey: key)
+                continue
+            } catch {
+                buildingTilesGPU.removeValue(forKey: key)
                 continue
             }
             guard payload.vertices.isEmpty == false,

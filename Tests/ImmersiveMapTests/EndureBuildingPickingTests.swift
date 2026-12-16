@@ -1307,4 +1307,190 @@ final class EndureBuildingPickingTests: XCTestCase {
             XCTFail("Expected prop in front of archive model to win, got \(String(describing: hitVsArchive))")
         }
     }
+
+    // MARK: - 7. Task 6b: Non-zero osmId Verification Across Kit, Procedural, bm_, ImmersiveMap, lmk_, photo_
+
+    func testPickPopulatesNonZeroOsmIdAcrossKitProceduralAndAllArchiveModelTypes() {
+        let lat = 51.5387
+        let lng = -0.0166
+        let renderMapSize = 65536.0
+        let merc = ImmersiveMapProjection.worldMercator(latitude: lat * .pi / 180.0, longitude: lng * .pi / 180.0)
+        let flatPan = ImmersiveMapProjection.flatPan(fromCenterWorldMercator: merc)
+        let upm = Float(ImmersiveMapProjection.worldUnitsPerMeter(latitudeRadians: lat * .pi / 180.0, renderMapSize: renderMapSize))
+        let originXY = ImmersiveMapProjection.flatWorldPosition(latitude: lat * .pi / 180.0,
+                                                                longitude: lng * .pi / 180.0,
+                                                                flatRenderPan: flatPan,
+                                                                renderMapSize: renderMapSize)
+
+        // Verify resolvePrimaryOsmId & parseModelOsmId across all archive model ID conventions.
+        let bmReplacedModel = ModelTileContents.Model(
+            id: "bm_london_stadium",
+            latitude: lat, longitude: lng,
+            replacedBuildings: [.init(element: .way(900_003), mapTileZoom: 15)],
+            firstIndex: 0, indexCount: 6,
+            boundsMinimum: SIMD3<Float>(-10, -10, 0),
+            boundsMaximum: SIMD3<Float>(10, 10, 30)
+        )
+        let bmWayIdOnlyModel = ModelTileContents.Model(
+            id: "bm_way_900004",
+            latitude: lat, longitude: lng,
+            replacedBuildings: [],
+            firstIndex: 0, indexCount: 6,
+            boundsMinimum: SIMD3<Float>(-10, -10, 0),
+            boundsMaximum: SIMD3<Float>(10, 10, 30)
+        )
+        let bmNumericIdOnlyModel = ModelTileContents.Model(
+            id: "bm_900005",
+            latitude: lat, longitude: lng,
+            replacedBuildings: [],
+            firstIndex: 0, indexCount: 6,
+            boundsMinimum: SIMD3<Float>(-10, -10, 0),
+            boundsMaximum: SIMD3<Float>(10, 10, 30)
+        )
+        let immersiveMapWayModel = ModelTileContents.Model(
+            id: "way/900006",
+            latitude: lat, longitude: lng,
+            replacedBuildings: [],
+            firstIndex: 0, indexCount: 6,
+            boundsMinimum: SIMD3<Float>(-10, -10, 0),
+            boundsMaximum: SIMD3<Float>(10, 10, 30)
+        )
+        let immersiveMapSkipZeroReplaced = ModelTileContents.Model(
+            id: "immersivemap_model",
+            latitude: lat, longitude: lng,
+            replacedBuildings: [
+                .init(element: .way(0), mapTileZoom: 15),
+                .init(element: .relation(900_007), mapTileZoom: 14),
+            ],
+            firstIndex: 0, indexCount: 6,
+            boundsMinimum: SIMD3<Float>(-10, -10, 0),
+            boundsMaximum: SIMD3<Float>(10, 10, 30)
+        )
+        let lmkModel = ModelTileContents.Model(
+            id: "lmk_london_stadium",
+            latitude: lat, longitude: lng,
+            replacedBuildings: [.init(element: .relation(900_008), mapTileZoom: 15)],
+            firstIndex: 0, indexCount: 6,
+            boundsMinimum: SIMD3<Float>(-10, -10, 0),
+            boundsMaximum: SIMD3<Float>(10, 10, 30)
+        )
+        let photoModel = ModelTileContents.Model(
+            id: "photo_osm_way_900009",
+            latitude: lat, longitude: lng,
+            replacedBuildings: [],
+            firstIndex: 0, indexCount: 6,
+            boundsMinimum: SIMD3<Float>(-10, -10, 0),
+            boundsMaximum: SIMD3<Float>(10, 10, 30)
+        )
+
+        XCTAssertEqual(ModelTileMesh.resolvePrimaryOsmId(for: bmReplacedModel), 900_003)
+        XCTAssertEqual(ModelTileMesh.resolvePrimaryOsmId(for: bmWayIdOnlyModel), 900_004)
+        XCTAssertEqual(ModelTileMesh.resolvePrimaryOsmId(for: bmNumericIdOnlyModel), 900_005)
+        XCTAssertEqual(ModelTileMesh.resolvePrimaryOsmId(for: immersiveMapWayModel), 900_006)
+        XCTAssertEqual(ModelTileMesh.resolvePrimaryOsmId(for: immersiveMapSkipZeroReplaced), 900_007)
+        XCTAssertEqual(ModelTileMesh.resolvePrimaryOsmId(for: lmkModel), 900_008)
+        XCTAssertEqual(ModelTileMesh.resolvePrimaryOsmId(for: photoModel), 900_009)
+        XCTAssertNil(ModelTileMesh.parseModelOsmId(from: "bm_30stMary"))
+        XCTAssertNil(ModelTileMesh.parseModelOsmId(from: "lmk_30_st_mary_axe"))
+
+        // End-to-end ray-pick through EndurePickMath.pick(...) verifying non-zero osmId on every source.
+        let eye = SIMD3<Float>(0, -120 * upm, 15 * upm)
+        let center = SIMD3<Float>(0, 0, 15 * upm)
+        let pv = Matrix.perspectiveMatrix(fovRadians: 0.6, aspect: 1.0, near: 1 * upm, far: 1000 * upm)
+            * Matrix.lookAt(eye: eye, center: center, up: SIMD3<Float>(0, 0, 1))
+        let viewport = CGSize(width: 100, height: 100)
+        let centerPt = CGPoint(x: 50, y: 50)
+        let archiveMat = simd_float4x4(columns: (
+            SIMD4<Float>(upm, 0, 0, 0),
+            SIMD4<Float>(0, upm, 0, 0),
+            SIMD4<Float>(0, 0, upm, 0),
+            SIMD4<Float>(originXY.x, originXY.y, 0, 1)
+        ))
+        let archiveInv = simd_inverse(archiveMat)
+
+        // 1. Kit building -> osmId 700_001
+        let kitTile = EndureKitTilePayload(
+            tileKey: "15/16382/10890",
+            tileLat: lat, tileLng: lng,
+            instances: [EndureKitTileInstance(zUpMatrix: matrix_identity_float4x4, flags: 0, seed: 0.25)],
+            ranges: [EndureKitTileRange(moduleKey: "m", firstInstance: 0, instanceCount: 1)],
+            buildingPickSpans: [EndureBuildingPickSpan(osmId: 700_001, seed: 0.25,
+                                                       minMeters: SIMD3<Float>(-10, 0, -10),
+                                                       maxMeters: SIMD3<Float>(10, 30, 10))],
+            revision: 1
+        )
+        let baseFrame = EndurePickFrameState(projectionView: pv, inverseProjectionView: pv.inverse,
+                                             cameraEyeWorld: eye, flatRenderPan: flatPan,
+                                             renderMapSize: renderMapSize, isFlatMode: true,
+                                             planningZoom: 16.0, reliefDatumMetres: 0,
+                                             reliefStrength: 0, reliefUnitsPerMetre: 0)
+        if case let .proceduralBuilding(_, osmId, _, _, _, _, modelId, landmarkSlug) = EndurePickMath.pick(
+            viewPoint: centerPt, viewportSize: viewport, frameState: baseFrame,
+            instancedBatches: [:], buildingTiles: [:], kitTiles: [kitTile.tileKey: kitTile],
+            waterTiles: [:], elevationSampler: nil, sceneModelHitTester: nil
+        ) {
+            XCTAssertEqual(osmId, 700_001)
+            XCTAssertNil(modelId)
+            XCTAssertNil(landmarkSlug)
+        } else {
+            XCTFail("Expected kit building hit")
+        }
+
+        // 2. Procedural building -> osmId 800_002
+        let procTile = EndureProceduralBuildingTilePayload(
+            key: "15/16382/10890", tile: Tile(x: 16382, y: 10890, z: 15),
+            tileLat: lat, tileLng: lng,
+            vertices: Data(), opaqueIndices: Data(), contactIndices: Data(),
+            buildingPickSpans: [EndureBuildingPickSpan(osmId: 800_002, seed: 0.5,
+                                                       minMeters: SIMD3<Float>(-10, 0, -10),
+                                                       maxMeters: SIMD3<Float>(10, 30, 10))],
+            revision: 1
+        )
+        if case let .proceduralBuilding(_, osmId, _, _, _, _, _, _) = EndurePickMath.pick(
+            viewPoint: centerPt, viewportSize: viewport, frameState: baseFrame,
+            instancedBatches: [:], buildingTiles: [procTile.key: procTile], kitTiles: [:],
+            waterTiles: [:], elevationSampler: nil, sceneModelHitTester: nil
+        ) {
+            XCTAssertEqual(osmId, 800_002)
+        } else {
+            XCTFail("Expected procedural building hit")
+        }
+
+        // 3. All archive model categories (bm_, ImmersiveMap, lmk_, photo_) -> exact non-zero osmId
+        let archiveCases: [(ModelTileContents.Model, UInt64, Bool)] = [
+            (bmReplacedModel, 900_003, false),
+            (bmWayIdOnlyModel, 900_004, false),
+            (bmNumericIdOnlyModel, 900_005, false),
+            (immersiveMapWayModel, 900_006, false),
+            (immersiveMapSkipZeroReplaced, 900_007, false),
+            (lmkModel, 900_008, true),
+            (photoModel, 900_009, false),
+        ]
+        for (rawModel, expectedOsmId, expectLandmark) in archiveCases {
+            let pickables = ModelTileMesh.makePickableModels(from: [rawModel])
+            let drawn = DrawnArchiveModelTile(tileKey: "15/16382/10890",
+                                              modelMatrix: archiveMat,
+                                              inverseModelMatrix: archiveInv,
+                                              landmarksOnly: false,
+                                              pickableModels: pickables)
+            let frame = EndurePickFrameState(projectionView: pv, inverseProjectionView: pv.inverse,
+                                             cameraEyeWorld: eye, flatRenderPan: flatPan,
+                                             renderMapSize: renderMapSize, isFlatMode: true,
+                                             planningZoom: 16.0, reliefDatumMetres: 0,
+                                             reliefStrength: 0, reliefUnitsPerMetre: 0,
+                                             drawnArchiveModelTiles: [drawn])
+            if case let .proceduralBuilding(_, osmId, _, _, _, _, modelId, landmarkSlug) = EndurePickMath.pick(
+                viewPoint: centerPt, viewportSize: viewport, frameState: frame,
+                instancedBatches: [:], buildingTiles: [:], kitTiles: [:],
+                waterTiles: [:], elevationSampler: nil, sceneModelHitTester: nil
+            ) {
+                XCTAssertEqual(osmId, expectedOsmId, "Wrong osmId for model \(rawModel.id)")
+                XCTAssertGreaterThan(osmId, 0)
+                XCTAssertEqual(modelId, rawModel.id)
+                XCTAssertEqual(landmarkSlug, expectLandmark ? rawModel.id : nil)
+            } else {
+                XCTFail("Expected archive model hit for \(rawModel.id)")
+            }
+        }
+    }
 }

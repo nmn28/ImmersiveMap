@@ -37,11 +37,33 @@ final class ModelTilePipeline {
         vertexDescriptor.attributes[3].format = .ushort2Normalized
         vertexDescriptor.attributes[3].offset = ModelTileContents.textureCoordinateOffset
         vertexDescriptor.attributes[3].bufferIndex = 0
-        vertexDescriptor.attributes[4].format = .uchar2Normalized
+        // Byte 14: integer emissive class (0 = none, 1 = window*, 2 = neon*,
+        // 3 = entrance, 4 = lamp*, >4 = legacy solid).
+        vertexDescriptor.attributes[4].format = .uchar
         vertexDescriptor.attributes[4].offset = ModelTileContents.nightLightOffset
         vertexDescriptor.attributes[4].bufferIndex = 0
+        // Byte 15: unsigned normalized night floodlight intensity (0...255 -> 0...1).
+        vertexDescriptor.attributes[5].format = .ucharNormalized
+        vertexDescriptor.attributes[5].offset = ModelTileContents.nightLightOffset + 1
+        vertexDescriptor.attributes[5].bufferIndex = 0
         vertexDescriptor.layouts[0].stride = ModelTileContents.vertexStride
         vertexDescriptor.layouts[0].stepFunction = .perVertex
+
+        // Per-vertex 32-bit deterministic model ID hash (vertex buffer 6) for
+        // class-1 vertical-face window masking.
+        vertexDescriptor.attributes[6].format = .uint
+        vertexDescriptor.attributes[6].offset = 0
+        vertexDescriptor.attributes[6].bufferIndex = 6
+        vertexDescriptor.layouts[6].stride = MemoryLayout<UInt32>.stride
+        vertexDescriptor.layouts[6].stepFunction = .perVertex
+
+        // Shadow pass only reads vertex position from buffer 0.
+        let shadowVertexDescriptor = MTLVertexDescriptor()
+        shadowVertexDescriptor.attributes[0].format = .ushort3Normalized
+        shadowVertexDescriptor.attributes[0].offset = 0
+        shadowVertexDescriptor.attributes[0].bufferIndex = 0
+        shadowVertexDescriptor.layouts[0].stride = ModelTileContents.vertexStride
+        shadowVertexDescriptor.layouts[0].stepFunction = .perVertex
 
         let vertexFunction = library.makeFunction(name: "modelTileVertexShader")
 
@@ -72,7 +94,7 @@ final class ModelTilePipeline {
         let shadowDescriptor = MTLRenderPipelineDescriptor()
         shadowDescriptor.vertexFunction = library.makeFunction(name: "modelTileShadowVertexShader")
         shadowDescriptor.fragmentFunction = nil
-        shadowDescriptor.vertexDescriptor = vertexDescriptor
+        shadowDescriptor.vertexDescriptor = shadowVertexDescriptor
         shadowDescriptor.rasterSampleCount = 1
         shadowDescriptor.depthAttachmentPixelFormat = ShadowCascadeAtlas.depthPixelFormat
         shadowDescriptor.inputPrimitiveTopology = .triangle

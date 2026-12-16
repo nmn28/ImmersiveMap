@@ -34,7 +34,9 @@ struct TreeTile {
     /// What a unit of the model's height is in the model's own metres,
     /// times the tile's rise out of the ground.
     float heightScale;
-    float3 padding;
+    /// Number of flat-world XY archive model suppression boxes in buffer(5).
+    uint footprintCount;
+    float2 padding;
 };
 
 // Mirror of TreeFrameUniform in TreeDrawer.swift (vertex and fragment
@@ -71,13 +73,38 @@ static inline float2 turned(float2 point, float sinTurn, float cosTurn) {
                   point.x * sinTurn + point.y * cosTurn);
 }
 
+static inline bool isInsideArchiveFootprints(float2 worldXY,
+                                             constant float4* footprints,
+                                             uint footprintCount) {
+    for (uint i = 0u; i < footprintCount; ++i) {
+        float4 box = footprints[i];
+        if (worldXY.x >= box.x && worldXY.x <= box.z &&
+            worldXY.y >= box.y && worldXY.y <= box.w) {
+            return true;
+        }
+    }
+    return false;
+}
+
 vertex TreeVertexOut treeVertexShader(TreeVertexIn vertexIn [[stage_in]],
                                       uint instanceID [[instance_id]],
                                       constant Camera& camera [[buffer(1)]],
                                       constant TreeTile& tile [[buffer(3)]],
                                       constant TreeInstance* instances [[buffer(4)]],
+                                      constant float4* suppressionFootprints [[buffer(5)]],
                                       constant TreeFrame& frame [[buffer(7)]]) {
     TreeInstance instance = instances[instanceID];
+    if (tile.footprintCount > 0u) {
+        float2 treeWorldXY = (tile.modelMatrix * float4(instance.position, 0.0, 1.0)).xy;
+        if (isInsideArchiveFootprints(treeWorldXY, suppressionFootprints, tile.footprintCount)) {
+            TreeVertexOut culled;
+            culled.position = float4(2.0, 2.0, 2.0, 1.0);
+            culled.worldPosition = float3(0.0);
+            culled.worldNormal = half3(0.0h, 0.0h, 1.0h);
+            culled.color = half4(0.0h);
+            return culled;
+        }
+    }
     float turn = float(instance.packed & 0xFFFFu) / 65535.0 * 2.0 * M_PI_F;
     float tint = float((instance.packed >> 16) & 0xFFu) / 255.0;
     float sinTurn = sin(turn);
@@ -143,8 +170,19 @@ vertex TreeShadowVertexOut treeShadowVertexShader(uint vertexID [[vertex_id]],
                                                   constant Camera& camera [[buffer(1)]],
                                                   constant TreeTile& tile [[buffer(3)]],
                                                   constant TreeInstance* instances [[buffer(4)]],
+                                                  constant float4* suppressionFootprints [[buffer(5)]],
                                                   constant TreeFrame& frame [[buffer(7)]]) {
     TreeInstance instance = instances[instanceID];
+    if (tile.footprintCount > 0u) {
+        float2 treeWorldXY = (tile.modelMatrix * float4(instance.position, 0.0, 1.0)).xy;
+        if (isInsideArchiveFootprints(treeWorldXY, suppressionFootprints, tile.footprintCount)) {
+            TreeShadowVertexOut culled;
+            culled.position = float4(2.0, 2.0, 2.0, 1.0);
+            culled.worldPosition = float3(0.0);
+            culled.disc = float2(2.0);
+            return culled;
+        }
+    }
     float unitsPerMetre = instance.height * tile.heightScale;
     float radius = frame.crown.x * unitsPerMetre;
     float centreHeight = frame.crown.y * unitsPerMetre;

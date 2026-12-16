@@ -63,6 +63,9 @@ final class ModelTileMesh: @unchecked Sendable {
     let positionMatrix: matrix_float4x4
     let vertexBuffer: MTLBuffer
     let indexBuffer: MTLBuffer
+    /// Per-vertex 32-bit deterministic hash of each model's `id`, used in
+    /// `ModelTile.metal` for deterministic per-model window cell lighting.
+    let modelIdBuffer: MTLBuffer
     /// The array of the tile's textures, one layer per source atlas.
     let texture: MTLTexture
     /// What the tile holds on the GPU, the cost the store budgets by.
@@ -75,30 +78,75 @@ final class ModelTileMesh: @unchecked Sendable {
         id.hasPrefix("lmk_")
     }
 
+    /// Deterministic 32-bit FNV-1a hash of a model identifier string, used
+    /// for stable per-model window cell hashing in `ModelTile.metal`.
+    static func stableModelIdHash(_ id: String) -> UInt32 {
+        var hash: UInt32 = 2_166_136_261
+        for byte in id.utf8 {
+            hash ^= UInt32(byte)
+            hash &*= 16_777_619
+        }
+        return hash
+    }
+
     /// Resolves the primary raw OSM element id for a decoded archive model:
-    /// 1. First `replacedBuildings` entry at map tile zoom 15 (`element.id`).
-    /// 2. Else first `replacedBuildings` entry at any zoom (`element.id`).
-    /// 3. Else parses `photo_osm_{way|relation|node}_(\d+)` from `model.id`.
+    /// 1. First non-zero `replacedBuildings` entry at map tile zoom 15 (`element.id`).
+    /// 2. Else first non-zero `replacedBuildings` entry at any zoom (`element.id`).
+    /// 3. Else parses an embedded OSM id from `model.id` (`photo_osm_*`, `bm_*`,
+    ///    `osm_{way|relation|node}_*`, `{way|relation|node}[_/]*`).
     static func resolvePrimaryOsmId(for model: ModelTileContents.Model) -> UInt64? {
-        if let z15 = model.replacedBuildings.first(where: { $0.mapTileZoom == 15 }) {
+        if let z15 = model.replacedBuildings.first(where: { $0.mapTileZoom == 15 && $0.element.id != 0 }) {
             return z15.element.id
         }
-        if let anyZoom = model.replacedBuildings.first {
+        if let anyZoom = model.replacedBuildings.first(where: { $0.element.id != 0 }) {
             return anyZoom.element.id
         }
-        return parsePhotoOsmId(from: model.id)
+        return parseModelOsmId(from: model.id)
     }
 
     /// Parses raw numeric OSM id from `"photo_osm_{way|relation|node}_(\d+)"`.
     static func parsePhotoOsmId(from modelId: String) -> UInt64? {
         let prefixes = ["photo_osm_way_", "photo_osm_relation_", "photo_osm_node_"]
         for prefix in prefixes where modelId.hasPrefix(prefix) {
-            let suffix = modelId.dropFirst(prefix.count)
-            let digits = suffix.prefix(while: { $0 >= "0" && $0 <= "9" })
-            guard digits.isEmpty == false else { return nil }
-            return UInt64(digits)
+            return parseLeadingNonZeroUInt64(modelId.dropFirst(prefix.count))
         }
         return nil
+    }
+
+    /// Parses raw numeric OSM id from archive model IDs across photo models,
+    /// Barrelman models (`bm_*`), and ImmersiveMap OSM model IDs.
+    static func parseModelOsmId(from modelId: String) -> UInt64? {
+        if let photoId = parsePhotoOsmId(from: modelId) {
+            return photoId
+        }
+        let prefixes = [
+            "bm_osm_way_", "bm_osm_relation_", "bm_osm_node_",
+            "bm_way_", "bm_relation_", "bm_node_",
+            "osm_way_", "osm_relation_", "osm_node_",
+            "way_", "relation_", "node_",
+            "way/", "relation/", "node/",
+            "bm_",
+        ]
+        for prefix in prefixes where modelId.hasPrefix(prefix) {
+            let suffix = modelId.dropFirst(prefix.count)
+            if let value = parseLeadingNonZeroUInt64(suffix) {
+                return value
+            }
+        }
+        return nil
+    }
+
+    private static func parseLeadingNonZeroUInt64(_ suffix: Substring) -> UInt64? {
+        let digits = suffix.prefix(while: { $0 >= "0" && $0 <= "9" })
+        guard digits.isEmpty == false else { return nil }
+        // Reject partial alphanumeric prefixes like "bm_30stMary" while allowing
+        // exact ids ("bm_12345") or delimited suffixes ("bm_12345_part1").
+        let remainder = suffix.dropFirst(digits.count)
+        if let next = remainder.first, next != "_" && next != "-" && next != "/" && next != "." {
+            return nil
+        }
+        guard let value = UInt64(digits), value > 0 else { return nil }
+        return value
     }
 
     /// Builds lightweight pickable model descriptors from decoded tile models.
@@ -198,16 +246,19 @@ final class ModelTileMesh: @unchecked Sendable {
         // Shared memory is the GPU's own on the devices that have ASTC, so
         // the blocks are written once and no second copy is kept.
         descriptor.storageMode = .shared
+        let modelIdByteCount = max(contents.vertexCount, 1) * MemoryLayout<UInt32>.stride
         guard contents.vertexRange.isEmpty == false,
               contents.indexRange.isEmpty == false,
               let vertexBuffer = device.makeBuffer(length: contents.vertexRange.count, options: .storageModeShared),
               let indexBuffer = device.makeBuffer(length: contents.indexRange.count, options: .storageModeShared),
+              let modelIdBuffer = device.makeBuffer(length: modelIdByteCount, options: .storageModeShared),
               let texture = device.makeTexture(descriptor: descriptor) else {
             throw ModelTileMeshError.allocationFailed
         }
         let name = "ModelTile \(contents.tile.z)/\(contents.tile.x)/\(contents.tile.y)"
         vertexBuffer.label = "\(name) vertices"
         indexBuffer.label = "\(name) indices"
+        modelIdBuffer.label = "\(name) modelIds"
         texture.label = "\(name) textures"
 
         var isLoaded = false
@@ -231,23 +282,57 @@ final class ModelTileMesh: @unchecked Sendable {
                                                                     count: contents.vertexRange.count),
                                    indices: UnsafeRawBufferPointer(start: indexBuffer.contents(),
                                                                    count: contents.indexRange.count))
+        populateModelIdBuffer(modelIdBuffer, contents: contents, indexBuffer: indexBuffer)
         return ModelTileMesh(contents: contents,
                              vertexBuffer: vertexBuffer,
                              indexBuffer: indexBuffer,
+                             modelIdBuffer: modelIdBuffer,
                              texture: texture,
                              schema: schema)
+    }
+
+    private static func populateModelIdBuffer(_ modelIdBuffer: MTLBuffer,
+                                              contents: ModelTileContents,
+                                              indexBuffer: MTLBuffer) {
+        let vertexCount = contents.vertexCount
+        guard vertexCount > 0 else { return }
+        let dst = modelIdBuffer.contents().bindMemory(to: UInt32.self, capacity: vertexCount)
+        let defaultHash = stableModelIdHash("\(contents.zoom)/\(contents.x)/\(contents.y)")
+        for i in 0..<vertexCount {
+            dst[i] = defaultHash
+        }
+        let indexPtr = indexBuffer.contents().bindMemory(to: UInt32.self, capacity: contents.indexCount)
+        for model in contents.models {
+            let hash = stableModelIdHash(model.id)
+            if model.vertexCount > 0, model.firstVertex >= 0, model.firstVertex + model.vertexCount <= vertexCount {
+                let end = model.firstVertex + model.vertexCount
+                for v in model.firstVertex..<end {
+                    dst[v] = hash
+                }
+            } else if model.indexCount > 0, model.firstIndex >= 0, model.firstIndex + model.indexCount <= contents.indexCount {
+                let end = model.firstIndex + model.indexCount
+                for idxPos in model.firstIndex..<end {
+                    let v = Int(indexPtr[idxPos])
+                    if v < vertexCount {
+                        dst[v] = hash
+                    }
+                }
+            }
+        }
     }
 
     private init(contents: ModelTileContents,
                  vertexBuffer: MTLBuffer,
                  indexBuffer: MTLBuffer,
+                 modelIdBuffer: MTLBuffer,
                  texture: MTLTexture,
                  schema: any ImmersiveMapTileSchema) {
         self.tile = contents.tile
         self.vertexBuffer = vertexBuffer
         self.indexBuffer = indexBuffer
+        self.modelIdBuffer = modelIdBuffer
         self.texture = texture
-        self.costInBytes = contents.vertexRange.count + contents.indexRange.count + contents.textureRange.count
+        self.costInBytes = contents.vertexRange.count + contents.indexRange.count + modelIdBuffer.length + contents.textureRange.count
         self.indexCount = contents.indexCount
         let partitioned = Self.partitionIndexRanges(models: contents.models, totalIndexCount: contents.indexCount)
         self.regularIndexRanges = partitioned.regular

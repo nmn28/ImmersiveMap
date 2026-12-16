@@ -276,8 +276,8 @@ fragment float4 endureBuildingFragment(EndureBuildingVertexOut in [[stage_in]],
         // facade's light/dark detail; glass untouched. Untagged buildings unchanged.
         float3 lumW = float3(0.2126, 0.7152, 0.0722);
         float facadeLum = dot(atlasSample.rgb, lumW);
-        float palLum = max(dot(paletteColor, lumW), 0.02);
-        float3 tintedMasonry = paletteColor * mix(facadeLum / palLum, 1.0, 0.5);
+        float facadeDetail = mix(1.0, clamp(facadeLum / 0.72, 0.45, 1.35), 0.65);
+        float3 tintedMasonry = paletteColor * facadeDetail;
         float3 masonry = (isTagColour && !isGlass) ? tintedMasonry : atlasSample.rgb;
         float3 dayColor = masonry;
         if (isGlass) {

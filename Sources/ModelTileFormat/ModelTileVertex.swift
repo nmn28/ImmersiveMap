@@ -24,7 +24,8 @@ public struct ModelTileVertex: Hashable, Sendable {
     public var normal: SIMD3<Int8>
     /// The layer of the tile's texture array.
     public var layer: UInt8
-    /// Per-vertex night emissive intensity (0...255 -> 0...1; 0 on v4/upstream tiles).
+    /// Per-vertex night emissive class (0 = none, 1 = window*, 2 = neon*,
+    /// 3 = entrance, 4 = lamp*, >4 = legacy solid emissive; 0 on v4/upstream tiles).
     public var nightEmissive: UInt8
     /// Per-vertex night architectural floodlight intensity (0...255 -> 0...1; 0 on v4/upstream tiles).
     public var nightFloodlight: UInt8

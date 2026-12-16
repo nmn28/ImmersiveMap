@@ -47,24 +47,34 @@ struct ModelTileVertexIn {
     // Unsigned normalized shorts in the tile, V down: the origin is the top
     // left of the image, as Metal samples.
     float2 uv [[attribute(3)]];
-    // Per-vertex Barrelman night lighting (bytes 14 & 15, uchar2Normalized):
-    // x = nightEmissive (0...1), y = nightFloodlight (0...1); (0, 0) on v4 tiles.
-    float2 nightLight [[attribute(4)]];
+    // Per-vertex Barrelman night lighting (bytes 14 & 15):
+    // byte 14 (uchar): emissive class (0 = none, 1 = window*, 2 = neon*,
+    // 3 = entrance, 4 = lamp*, >4 = legacy solid emissive; 0 on v4 tiles).
+    uint emissiveClass [[attribute(4)]];
+    // byte 15 (ucharNormalized): night floodlight intensity (0...1; 0 on v4 tiles).
+    float nightFloodlight [[attribute(5)]];
+    // Per-vertex 32-bit deterministic model ID hash (buffer 6).
+    uint modelIdHash [[attribute(6)]];
 };
 
 struct ModelTileVertexOut {
     float4 position [[position]];
     float3 worldPosition;
     float3 worldNormal;
+    // Pan/zoom/relief-invariant tile-local metric coordinates (east_m, north_m, up_m).
+    float3 tileMetersPos;
     float2 uv;
-    float2 nightLight;
+    float nightFloodlight;
     uint layer [[flat]];
+    uint emissiveClass [[flat]];
+    uint modelIdHash [[flat]];
 };
 
 vertex ModelTileVertexOut modelTileVertexShader(ModelTileVertexIn vertexIn [[stage_in]],
                                                 constant Camera& camera [[buffer(1)]],
                                                 constant float4x4& modelMatrix [[buffer(2)]],
-                                                constant float& depthBias [[buffer(3)]]) {
+                                                constant float& depthBias [[buffer(3)]],
+                                                constant float4x4& tileMetersMatrix [[buffer(7)]]) {
     float4 worldPosition = modelMatrix * float4(vertexIn.position, 1.0);
     float3 drawnPosition = worldPosition.xyz + (camera.eye - worldPosition.xyz) * depthBias;
 
@@ -74,18 +84,36 @@ vertex ModelTileVertexOut modelTileVertexShader(ModelTileVertexIn vertexIn [[sta
     // The normal is in tile space already, apart from the position's box,
     // and a translation and a uniform scale leave a direction as it is.
     out.worldNormal = normalize(vertexIn.normal);
+    out.tileMetersPos = (tileMetersMatrix * float4(vertexIn.position, 1.0)).xyz;
     out.uv = vertexIn.uv;
-    out.nightLight = vertexIn.nightLight;
+    out.nightFloodlight = vertexIn.nightFloodlight;
     out.layer = vertexIn.layer;
+    out.emissiveClass = vertexIn.emissiveClass;
+    out.modelIdHash = vertexIn.modelIdHash;
     return out;
 }
 
 // Depth-only vertex of the shadow map pass: no fragment function, the
 // rasterizer writes bare depth.
-vertex float4 modelTileShadowVertexShader(ModelTileVertexIn vertexIn [[stage_in]],
+struct ModelTileShadowVertexIn {
+    float3 position [[attribute(0)]];
+};
+
+vertex float4 modelTileShadowVertexShader(ModelTileShadowVertexIn vertexIn [[stage_in]],
                                           constant ShadowCasterMatrices& casters [[buffer(1)]],
                                           constant float4x4& modelMatrix [[buffer(2)]]) {
     return casters.lightProjectionView * (modelMatrix * float4(vertexIn.position, 1.0));
+}
+
+// Deterministic per-cell window occupancy hash returning [0, 1).
+static inline float modelTileWindowHash(uint modelId, int floorIdx, int bayIdx) {
+    uint h = modelId ^ 0x9E3779B9u;
+    h ^= as_type<uint>(floorIdx) * 0x85EBCA6Bu;
+    h = (h ^ (h >> 16)) * 0x7FEB352Du;
+    h ^= as_type<uint>(bayIdx) * 0xC2B2AE35u;
+    h = (h ^ (h >> 15)) * 0x27D4EB2Du;
+    h ^= (h >> 16);
+    return float(h & 0x00FFFFFFu) / 16777216.0f;
 }
 
 // 16-byte per-draw lighting uniform (buffer(5)) mirroring ModelTileLightingUniform.
@@ -125,8 +153,30 @@ fragment half4 modelTileFragmentShader(ModelTileVertexOut in [[stage_in]],
     }
     if (nightFactor > 0.01h) {
         float nf = float(nightFactor);
-        float nightEmissive = clamp(in.nightLight.x, 0.0f, 1.0f) * nf;
-        float nightFlood = clamp(in.nightLight.y, 0.0f, 1.0f) * nf;
+        float nightFlood = clamp(in.nightFloodlight, 0.0f, 1.0f) * nf;
+        float nightEmissive = 0.0f;
+        uint cls = in.emissiveClass;
+        if (cls == 1u) {
+            // Class 1 (window*): near-vertical faces only (Z is vertical up),
+            // 3.5 m floor height x 3.0 m bay width projected along face tangent,
+            // ~40% of cells lit deterministically per (model_id, floor_idx, bay_idx).
+            float3 n = normalize(in.worldNormal);
+            if (abs(n.z) < 0.35f) {
+                float2 nHoriz = n.xy;
+                float hLen = length(nHoriz);
+                float2 tangent = hLen > 1.0e-4f ? float2(-nHoriz.y, nHoriz.x) / hLen : float2(1.0f, 0.0f);
+                int floorIdx = int(floor(in.tileMetersPos.z / 3.5f));
+                float horizAlongFace = dot(in.tileMetersPos.xy, tangent);
+                int bayIdx = int(floor(horizAlongFace / 3.0f));
+                if (modelTileWindowHash(in.modelIdHash, floorIdx, bayIdx) < 0.4f) {
+                    nightEmissive = nf;
+                }
+            }
+        } else if (cls >= 2u) {
+            // Classes 2 (neon*), 3 (entrance), 4 (lamp*), and unknown >4 (v4/v5 solid fallback, e.g. 255):
+            // keep solid emissive unchanged.
+            nightEmissive = nf;
+        }
         if (nightFlood > 0.005f || nightEmissive > 0.005f) {
             float3 baseRGB = float3(base.rgb);
             float3 litF = float3(lit);

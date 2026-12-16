@@ -108,8 +108,9 @@ public enum ModelTileFormatError: Error, Equatable, Sendable {
 ///     6   u16 x 2  texture coordinate, unsigned normalized, V down
 ///     10  i8 x 3   normal, signed normalized, tile space
 ///     13  u8       texture layer
-///     14  u8       night emissive, unsigned normalized (0...255 -> 0...1;
-///                  255 for emissive windows/neon/lamps, 0 on v4/upstream tiles)
+///     14  u8       night emissive class (0 = none, 1 = window* vertical-face
+///                  masked grid, 2 = neon*, 3 = entrance, 4 = lamp*,
+///                  >4 = legacy solid emissive for v4/v5 compatibility)
 ///     15  u8       night floodlight, unsigned normalized (0...255 -> 0...1;
 ///                  round(_FLOODLIGHT * 255), 0 on v4/upstream tiles)
 ///
@@ -179,6 +180,8 @@ public struct ModelTileContents: Equatable, Sendable {
         public var replacedBuildings: [ReplacedBuilding]
         public var firstIndex: Int
         public var indexCount: Int
+        public var firstVertex: Int
+        public var vertexCount: Int
         /// In tile space.
         public var boundsMinimum: SIMD3<Float>
         public var boundsMaximum: SIMD3<Float>
@@ -190,6 +193,8 @@ public struct ModelTileContents: Equatable, Sendable {
                     replacedBuildings: [ReplacedBuilding],
                     firstIndex: Int,
                     indexCount: Int,
+                    firstVertex: Int = 0,
+                    vertexCount: Int = 0,
                     boundsMinimum: SIMD3<Float>,
                     boundsMaximum: SIMD3<Float>) {
             self.id = id
@@ -199,6 +204,8 @@ public struct ModelTileContents: Equatable, Sendable {
             self.replacedBuildings = replacedBuildings
             self.firstIndex = firstIndex
             self.indexCount = indexCount
+            self.firstVertex = firstVertex
+            self.vertexCount = vertexCount
             self.boundsMinimum = boundsMinimum
             self.boundsMaximum = boundsMaximum
         }
@@ -414,6 +421,8 @@ public struct ModelTileContents: Equatable, Sendable {
                                 replacedBuildings: Array(replacedElements[firstReplaced..<(firstReplaced + replacedCount)]),
                                 firstIndex: firstIndex,
                                 indexCount: modelIndexCount,
+                                firstVertex: firstVertex,
+                                vertexCount: modelVertexCount,
                                 boundsMinimum: boundsMinimum,
                                 boundsMaximum: boundsMaximum))
         }

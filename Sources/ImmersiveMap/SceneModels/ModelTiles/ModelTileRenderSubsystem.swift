@@ -290,6 +290,15 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
 
             let worldWrap = drawnTile.worldWrap
             let placement = Self.placement(of: mesh.tile, worldWrap: worldWrap, flatRenderState: flatRenderState)
+            for model in mesh.pickableModels {
+                if landmarksOnly && model.isLandmark == false { continue }
+                state.archiveModelFootprints.append(
+                    boundsMin: model.boundsMin,
+                    boundsMax: model.boundsMax,
+                    tileOrigin: placement.origin,
+                    tileScale: placement.scale
+                )
+            }
             let midXY = (SIMD2<Float>(mesh.boundsMinimum.x, mesh.boundsMinimum.y)
                          + SIMD2<Float>(mesh.boundsMaximum.x, mesh.boundsMaximum.y)) * 0.5
             let liftWorldZ = Self.reliefLiftWorldZ(for: mesh.tile,
@@ -306,11 +315,13 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
             riseSignature += heightScale
             let depth = (1 - heightScale) * max(Float(mesh.boundsMaximum.z), 0) * placement.scale
             let tileToWorldMatrix = Matrix.translationMatrix(x: 0, y: 0, z: -depth) * liftedModelMatrix
+            let metersPerTileUnit = Self.metersPerTileUnit(for: mesh.tile)
             let item = ModelTileDrawItem(mesh: mesh,
                                          modelMatrix: tileToWorldMatrix * mesh.positionMatrix,
                                          isRising: heightScale < 1,
                                          landmarksOnly: landmarksOnly,
-                                         groundClipZ: liftWorldZ)
+                                         groundClipZ: liftWorldZ,
+                                         metersPerTileUnit: metersPerTileUnit)
             let center = placement.origin + (mesh.boundsMinimum + mesh.boundsMaximum) * 0.5 * placement.scale
                 + SIMD3<Float>(0, 0, liftWorldZ - depth)
             let radius = simd_length(mesh.boundsMaximum - mesh.boundsMinimum) * 0.5 * placement.scale
@@ -390,6 +401,17 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
     /// the height of the tiles of another it comes in over.
     private static func overlap(_ lhs: WantedTile, _ rhs: WantedTile) -> Bool {
         lhs.worldWrap == rhs.worldWrap && lhs.tile.sharesGround(with: rhs.tile)
+    }
+
+    /// Physical ground metres per tile-space unit (`0...4096`) at the centre
+    /// latitude of `tile`. Pan-, zoom-, and relief-invariant so class-1 window
+    /// cells stay locked to the facade across camera motion.
+    static func metersPerTileUnit(for tile: Tile) -> Float {
+        let side = Double(1 << tile.z)
+        let centerNormY = (Double(tile.y) + 0.5) / side
+        let centerLatRad = ImmersiveMapProjection.latitude(fromNormalizedWorldY: centerNormY)
+        let metersPerTile = (ImmersiveMapProjection.earthCircumferenceMeters * max(cos(centerLatRad), 0.01)) / side
+        return Float(metersPerTile) / ModelTileContents.tileExtent
     }
 
     /// Where a model tile stands in the frame's flat world: the tile's

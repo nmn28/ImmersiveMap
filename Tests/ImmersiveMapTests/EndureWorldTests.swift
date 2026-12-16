@@ -2200,4 +2200,250 @@ final class EndureWorldTests: XCTestCase {
         XCTAssertTrue(controller.hasKitModule(key: "mod_1"))
         XCTAssertEqual(afterNextFrame.kitCpuPackBytes, 0)
     }
+
+    // MARK: - 14. Strict 56-byte v2 Building Vertex Validation (No Legacy v1 Fallback)
+
+    @MainActor
+    func testLegacyV1BuildingVertexBufferFailsLoudlyWithoutFabricatingWallUv() throws {
+        let device = try MetalTestEnvironment.requireDevice()
+        let bundle = try ImmersiveMapResourceBundle.bundle()
+        let library = try RendererSetup.makeLibrary(metalDevice: device, bundle: bundle)
+        let build = SharedGPUResourceBuild(device: device,
+                                           library: library,
+                                           resourceBundle: bundle,
+                                           pixelFormat: .bgra8Unorm,
+                                           sampleCount: 1)
+        let resources = EndureSharedResources.make(build)
+        let depthDesc = MTLDepthStencilDescriptor()
+        depthDesc.depthCompareFunction = .always
+        depthDesc.isDepthWriteEnabled = false
+        let depthDisabled = try XCTUnwrap(device.makeDepthStencilState(descriptor: depthDesc))
+        let shadowFallback = FallbackDepthTexture.make(device: device,
+                                                       pixelFormat: ShadowCascadeAtlas.depthPixelFormat,
+                                                       arrayLength: ShadowCascadeAtlas.sliceCount,
+                                                       label: "V1RejectShadowFallback")
+
+        let controller = ImmersiveMapEndureController()
+        let subsystem = EndureWorldRenderSubsystem(device: device,
+                                                   source: EmptyEndureRenderSource(),
+                                                   resources: resources,
+                                                   depthDisabledState: depthDisabled,
+                                                   shadowMapTextureProvider: { nil },
+                                                   shadowFallbackTexture: shadowFallback)
+
+        // 1. Legacy v1 vertex buffer (4 vertices * 48 bytes = 192 bytes, NOT divisible by 56-byte v2 stride).
+        let legacyV1Data = Data(repeating: 0x3F, count: 4 * 48)
+        let indices: [UInt32] = [0, 1, 2, 0, 2, 3]
+        let indicesData = indices.withUnsafeBufferPointer { Data(buffer: $0) }
+
+        XCTAssertThrowsError(try EndureBuildingVertex.validateBuffers(vertices: legacyV1Data, opaqueIndices: indicesData)) { error in
+            XCTAssertEqual(error as? EndureBuildingBufferError,
+                           .invalidVertexStride(byteCount: 192, expectedStride: 56, looksLikeLegacyV1: true))
+            XCTAssertTrue(error.localizedDescription.contains("48-byte v1"),
+                          "Error message must explain legacy 48-byte v1 rejection: \(error.localizedDescription)")
+            XCTAssertTrue(error.localizedDescription.contains("wallUv is never fabricated"))
+        }
+
+        XCTAssertThrowsError(try controller.upsertProceduralBuildingTileValidated(
+            key: "15/100/200",
+            tileZ: 15, tileX: 100, tileY: 200,
+            tileLat: 37.42, tileLng: -122.08,
+            vertices: legacyV1Data,
+            opaqueIndices: indicesData,
+            contactIndices: Data(),
+            buildingPickSpans: []
+        )) { error in
+            XCTAssertEqual(error as? EndureBuildingBufferError,
+                           .invalidVertexStride(byteCount: 192, expectedStride: 56, looksLikeLegacyV1: true))
+        }
+        XCTAssertEqual(controller.lastBuildingBufferError,
+                       .invalidVertexStride(byteCount: 192, expectedStride: 56, looksLikeLegacyV1: true))
+        XCTAssertTrue(controller.snapshot().buildingTiles.isEmpty, "Rejected v1 buffer must never enter controller state")
+
+        // 2. Non-throwing upsertProceduralBuildingTile must also reject silently-bad v1 buffers loudly & upload 0 bytes.
+        controller.upsertProceduralBuildingTile(
+            key: "15/100/201",
+            tileZ: 15, tileX: 100, tileY: 201,
+            tileLat: 37.42, tileLng: -122.08,
+            vertices: legacyV1Data,
+            opaqueIndices: indicesData,
+            contactIndices: Data(),
+            buildingPickSpans: []
+        )
+        XCTAssertTrue(controller.snapshot().buildingTiles.isEmpty)
+        let statsAfterV1 = subsystem.syncSnapshotForTesting(controller.snapshot())
+        XCTAssertEqual(statsAfterV1.buildingAndWaterGpuBytes, 0, "Legacy v1 buffer must upload 0 GPU bytes")
+
+        // 3. LCM trap: 7 * 48 = 336 bytes == 6 * 56 bytes, but index 6 references vertex #6 -> fails loudly!
+        let lcmV1Data = Data(repeating: 0x3F, count: 7 * 48)
+        let lcmIndices: [UInt32] = [0, 1, 6]
+        let lcmIndicesData = lcmIndices.withUnsafeBufferPointer { Data(buffer: $0) }
+        XCTAssertThrowsError(try controller.upsertProceduralBuildingTileValidated(
+            key: "15/100/202",
+            tileZ: 15, tileX: 100, tileY: 202,
+            tileLat: 37.42, tileLng: -122.08,
+            vertices: lcmV1Data,
+            opaqueIndices: lcmIndicesData,
+            contactIndices: Data(),
+            buildingPickSpans: []
+        )) { error in
+            XCTAssertEqual(error as? EndureBuildingBufferError,
+                           .indexOutOfBounds(kind: "opaque", maxIndex: 6, vertexCount: 6))
+        }
+
+        // 4. Valid 56-byte v2 buffer uploads cleanly.
+        let validVerts = [EndureBuildingVertex](repeating: EndureBuildingVertex(
+            pos: SIMD3<Float>(0, 10, 0),
+            normal: SIMD3<Float>(0, 0, -1),
+            uv: SIMD2<Float>(0.5, 0.5),
+            wallUv: SIMD2<Float>(3, 10),
+            seedFacade: SIMD4<Float>(0.2, 1, 3.0, 0)
+        ), count: 4)
+        let validData = validVerts.withUnsafeBufferPointer { Data(buffer: $0) }
+        try controller.upsertProceduralBuildingTileValidated(
+            key: "15/100/203",
+            tileZ: 15, tileX: 100, tileY: 203,
+            tileLat: 37.42, tileLng: -122.08,
+            vertices: validData,
+            opaqueIndices: indicesData,
+            contactIndices: Data(),
+            buildingPickSpans: []
+        )
+        let statsAfterV2 = subsystem.syncSnapshotForTesting(controller.snapshot())
+        XCTAssertGreaterThan(statsAfterV2.buildingAndWaterGpuBytes, 0)
+    }
+
+    /// Verifies Task 2 fix in `EndureBuildings.metal`: dark `isTagColour` masonry (Row 8, e.g.
+    /// Stanford Barn dark wood/red) is NOT blown back up by `/ palLum` at night and stays
+    /// substantially darker than a bright `isTagColour` wall.
+    func testEndureBuildingsDarkTagColourStaysDarkAtNightOnMetalGPU() throws {
+        let device = try MetalTestEnvironment.requireDevice(needsReadback: true)
+        let bundle = try ImmersiveMapResourceBundle.bundle()
+        let library = try RendererSetup.makeLibrary(metalDevice: device, bundle: bundle)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let build = SharedGPUResourceBuild(device: device,
+                                           library: library,
+                                           resourceBundle: bundle,
+                                           pixelFormat: .bgra8Unorm,
+                                           sampleCount: 1)
+        let resources = EndureSharedResources.make(build)
+        let shadowFallback = FallbackDepthTexture.make(device: device,
+                                                       pixelFormat: ShadowCascadeAtlas.depthPixelFormat,
+                                                       arrayLength: ShadowCascadeAtlas.sliceCount,
+                                                       label: "DarkTagTestShadowFallback")
+
+        // 2x1 palette: left texel = dark tag wall (Row 8 ~0.14, 0.08, 0.06), right = bright tag wall (~0.85, 0.80, 0.72).
+        let paletteRGBA = Data([
+            36, 20, 15, 255,
+            217, 204, 184, 255,
+        ])
+        let paletteTex = try XCTUnwrap(EndureSharedResources.makeRGBA8Texture(
+            device: device, data: paletteRGBA, width: 2, height: 1, label: "DarkVsBrightTagPalette"
+        ))
+        // Non-glass (alpha = 0) bright masonry facade atlas texel (~0.75 lum).
+        let masonryAtlas = EndureSharedResources.makeSolidRGBA8Texture(
+            device: device, rgba: [195, 190, 185, 0], label: "TestMasonryAtlas"
+        )
+
+        // Left quad uses palette u = 0.25 (dark tag), right quad uses u = 0.75 (bright tag), both v = 8.5 / 16.0 (Row 8 isTagColour).
+        let row8V: Float = 8.5 / 16.0
+        let verts: [EndureBuildingVertex] = [
+            EndureBuildingVertex(pos: SIMD3<Float>(-8, -4, 0), normal: SIMD3<Float>(0, 0, -1), uv: SIMD2<Float>(0.25, row8V), wallUv: SIMD2<Float>(0, 5), seedFacade: SIMD4<Float>(0.2, 1, 3.0, 0)),
+            EndureBuildingVertex(pos: SIMD3<Float>(-1, -4, 0), normal: SIMD3<Float>(0, 0, -1), uv: SIMD2<Float>(0.25, row8V), wallUv: SIMD2<Float>(7, 5), seedFacade: SIMD4<Float>(0.2, 1, 3.0, 0)),
+            EndureBuildingVertex(pos: SIMD3<Float>(-1,  4, 0), normal: SIMD3<Float>(0, 0, -1), uv: SIMD2<Float>(0.25, row8V), wallUv: SIMD2<Float>(7, 13), seedFacade: SIMD4<Float>(0.2, 1, 3.0, 0)),
+            EndureBuildingVertex(pos: SIMD3<Float>(-8,  4, 0), normal: SIMD3<Float>(0, 0, -1), uv: SIMD2<Float>(0.25, row8V), wallUv: SIMD2<Float>(0, 13), seedFacade: SIMD4<Float>(0.2, 1, 3.0, 0)),
+
+            EndureBuildingVertex(pos: SIMD3<Float>( 1, -4, 0), normal: SIMD3<Float>(0, 0, -1), uv: SIMD2<Float>(0.75, row8V), wallUv: SIMD2<Float>(0, 5), seedFacade: SIMD4<Float>(0.2, 1, 3.0, 0)),
+            EndureBuildingVertex(pos: SIMD3<Float>( 8, -4, 0), normal: SIMD3<Float>(0, 0, -1), uv: SIMD2<Float>(0.75, row8V), wallUv: SIMD2<Float>(7, 5), seedFacade: SIMD4<Float>(0.2, 1, 3.0, 0)),
+            EndureBuildingVertex(pos: SIMD3<Float>( 8,  4, 0), normal: SIMD3<Float>(0, 0, -1), uv: SIMD2<Float>(0.75, row8V), wallUv: SIMD2<Float>(7, 13), seedFacade: SIMD4<Float>(0.2, 1, 3.0, 0)),
+            EndureBuildingVertex(pos: SIMD3<Float>( 1,  4, 0), normal: SIMD3<Float>(0, 0, -1), uv: SIMD2<Float>(0.75, row8V), wallUv: SIMD2<Float>(0, 13), seedFacade: SIMD4<Float>(0.2, 1, 3.0, 0)),
+        ]
+        let indices: [UInt32] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]
+        let vb = try XCTUnwrap(device.makeBuffer(bytes: verts, length: verts.count * MemoryLayout<EndureBuildingVertex>.stride))
+        let ib = try XCTUnwrap(device.makeBuffer(bytes: indices, length: indices.count * MemoryLayout<UInt32>.stride))
+
+        let width = 64
+        let height = 64
+        let colorDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+        colorDesc.usage = [.renderTarget, .shaderRead]
+        colorDesc.storageMode = .shared
+        let colorTex = try XCTUnwrap(device.makeTexture(descriptor: colorDesc))
+        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .mapDepthStencil, width: width, height: height, mipmapped: false)
+        depthDesc.usage = [.renderTarget]
+        depthDesc.storageMode = .private
+        let depthTex = try XCTUnwrap(device.makeTexture(descriptor: depthDesc))
+
+        let ortho = simd_float4x4(columns: (
+            SIMD4<Float>(0.1, 0, 0, 0),
+            SIMD4<Float>(0, 0.1, 0, 0),
+            SIMD4<Float>(0, 0, 0.05, 0),
+            SIMD4<Float>(0, 0, 0.5, 1)
+        ))
+        var tileTransform = EndureTileTransformUniforms(
+            mvp: ortho,
+            modelToWorld: matrix_identity_float4x4,
+            cameraLocalPos: SIMD4<Float>(0, 2, -20, 1),
+            tileWorldOffset: SIMD4<Float>(0, 0, 0, 0)
+        )
+        var camera = CameraUniform(matrix: ortho, eye: SIMD3<Float>(0, -20, 2), padding: 0)
+        var disabledRelief = EndureReliefLiftUniforms.disabled
+        var env = EndureEnvironmentSettings(
+            sunDirection: SIMD3<Float>(0.3, 0.6, 0.7),
+            nightFactor: 1.0,
+            sunColor: SIMD3<Float>(0.1, 0.1, 0.15),
+            ambientColor: SIMD3<Float>(0.25, 0.30, 0.42),
+            localHour: 22.0
+        ).makeUniforms(frameTimeSeconds: 0)
+        var shadowUniform = ShadowUniform.disabled
+        var groundFogUniform = GroundFogUniform.disabled
+
+        let cmdBuf = try XCTUnwrap(queue.makeCommandBuffer())
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = colorTex
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        pass.depthAttachment.texture = depthTex
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.storeAction = .dontCare
+        pass.depthAttachment.clearDepth = 1.0
+        pass.stencilAttachment.texture = depthTex
+        pass.stencilAttachment.loadAction = .clear
+        pass.stencilAttachment.storeAction = .dontCare
+        pass.stencilAttachment.clearStencil = 0
+
+        let enc = try XCTUnwrap(cmdBuf.makeRenderCommandEncoder(descriptor: pass))
+        enc.setCullMode(.none)
+        enc.setDepthStencilState(resources.surfaceMaskState)
+        enc.setStencilReferenceValue(TileSourceStencilPriority.surfaceMaskBit)
+        enc.setRenderPipelineState(resources.buildingPipeline)
+        enc.setVertexBuffer(vb, offset: 0, index: 0)
+        enc.setVertexBytes(&tileTransform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
+        enc.setVertexBytes(&camera, length: MemoryLayout<CameraUniform>.stride, index: 2)
+        enc.setVertexBytes(&disabledRelief, length: MemoryLayout<EndureReliefLiftUniforms>.stride, index: 3)
+        enc.setVertexBuffer(resources.fallbackBuildingLiftBuffer, offset: 0, index: 4)
+        enc.setVertexTexture(resources.fallbackReliefTexture, index: 0)
+        enc.setVertexSamplerState(resources.reliefSampler, index: 0)
+        enc.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
+        enc.setFragmentBytes(&tileTransform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
+        enc.setFragmentBytes(&shadowUniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
+        enc.setFragmentBytes(&groundFogUniform, length: MemoryLayout<GroundFogUniform>.stride, index: 12)
+        enc.setFragmentTexture(paletteTex, index: 0)
+        enc.setFragmentTexture(masonryAtlas, index: 1)
+        enc.setFragmentTexture(shadowFallback, index: 2)
+        enc.drawIndexedPrimitives(type: .triangle, indexCount: indices.count, indexType: .uint32, indexBuffer: ib, indexBufferOffset: 0)
+        enc.endEncoding()
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+        XCTAssertNil(cmdBuf.error)
+
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        colorTex.getBytes(&pixels, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+        let darkIdx = (32 * width + 18) * 4
+        let brightIdx = (32 * width + 46) * 4
+        let darkLum = Int(pixels[darkIdx + 2]) + Int(pixels[darkIdx + 1]) + Int(pixels[darkIdx])
+        let brightLum = Int(pixels[brightIdx + 2]) + Int(pixels[brightIdx + 1]) + Int(pixels[brightIdx])
+        XCTAssertGreaterThan(brightLum, darkLum * 2,
+                             "Dark tag wall must remain much darker than bright tag wall at night (darkLum=\(darkLum), brightLum=\(brightLum))")
+    }
 }

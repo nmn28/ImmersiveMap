@@ -160,6 +160,62 @@ struct DrawnArchiveModelTile: Equatable, Sendable {
     let pickableModels: [ModelTilePickableModel]
 }
 
+/// 2D flat-world XY footprints (`SIMD4(minX, minY, maxX, maxY)`) of all loaded
+/// and active archive models on the current frame. Shared by both
+/// `TreeRenderSubsystem` (built-in instanced trees) and `EndureWorldRenderSubsystem` /
+/// `EndurePickMath` (Endure instanced props) so any tree or prop falling inside an
+/// archive model's footprint/AABB is suppressed whenever model tiles load or unload,
+/// regardless of tile load order.
+struct ArchiveModelFootprintIndex: Equatable, Sendable {
+    static let empty = ArchiveModelFootprintIndex()
+
+    /// Each entry is `(minX, minY, maxX, maxY)` in flat render-world XY.
+    var boxes: [SIMD4<Float>] = []
+
+    var isEmpty: Bool { boxes.isEmpty }
+
+    mutating func append(boundsMin: SIMD3<Float>,
+                         boundsMax: SIMD3<Float>,
+                         tileOrigin: SIMD3<Float>,
+                         tileScale: Float) {
+        let x0 = tileOrigin.x + boundsMin.x * tileScale
+        let y0 = tileOrigin.y + boundsMin.y * tileScale
+        let x1 = tileOrigin.x + boundsMax.x * tileScale
+        let y1 = tileOrigin.y + boundsMax.y * tileScale
+        let loX = min(x0, x1)
+        let loY = min(y0, y1)
+        let hiX = max(x0, x1)
+        let hiY = max(y0, y1)
+        guard loX.isFinite, loY.isFinite, hiX.isFinite, hiY.isFinite,
+              hiX > loX, hiY > loY else {
+            return
+        }
+        boxes.append(SIMD4<Float>(loX, loY, hiX, hiY))
+    }
+
+    func contains(flatWorldXY point: SIMD2<Float>) -> Bool {
+        for box in boxes {
+            if point.x >= box.x && point.x <= box.z &&
+               point.y >= box.y && point.y <= box.w {
+                return true
+            }
+        }
+        return false
+    }
+
+    func overlapping(minXY: SIMD2<Float>, maxXY: SIMD2<Float>) -> [SIMD4<Float>] {
+        guard boxes.isEmpty == false else { return [] }
+        var result: [SIMD4<Float>] = []
+        for box in boxes {
+            if box.z >= minXY.x && box.x <= maxXY.x &&
+               box.w >= minXY.y && box.y <= maxXY.y {
+                result.append(box)
+            }
+        }
+        return result
+    }
+}
+
 struct SceneModelFrameState {
     static let empty = SceneModelFrameState(hasActiveAnimations: false,
                                             hasShadowCasters: false,
@@ -194,6 +250,9 @@ struct SceneModelFrameState {
     /// Model-archive and landmark tiles drawn in view on this frame, used for
     /// unified 3D building/landmark ray-picking.
     var drawnArchiveModelTiles: [DrawnArchiveModelTile] = []
+    /// Flat-world 2D footprints/AABBs of all active archive models on this frame,
+    /// used to suppress overlapping built-in trees and Endure instanced props.
+    var archiveModelFootprints: ArchiveModelFootprintIndex = .empty
 }
 
 extension SceneModelFrameState: FrameState {

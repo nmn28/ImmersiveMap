@@ -139,6 +139,83 @@ public struct EndureBuildingVertex: Equatable, Sendable {
     }
 
     public var position: SIMD3<Float> { SIMD3<Float>(px, py, pz) }
+
+    /// Strict 56-byte v2 vertex stride (`14 * Float`, including `wallUv`).
+    public static let v2StrideBytes = MemoryLayout<EndureBuildingVertex>.stride
+    /// Removed legacy v1 vertex stride (`12 * Float`, missing `wallUv`).
+    public static let legacyV1StrideBytes = 48
+
+    /// Validates that procedural building vertex and index buffers strictly match
+    /// the 56-byte `EndureBuildingVertex` (v2) layout. Rejects legacy 48-byte v1
+    /// or otherwise wrong-stride buffers loudly — never adapts or fabricates `wallUv`.
+    public static func validateBuffers(vertices: Data,
+                                       opaqueIndices: Data = Data(),
+                                       contactIndices: Data = Data()) throws {
+        let stride = v2StrideBytes
+        guard vertices.count % stride == 0 else {
+            let looksLikeV1 = vertices.count > 0 && vertices.count % legacyV1StrideBytes == 0
+            throw EndureBuildingBufferError.invalidVertexStride(
+                byteCount: vertices.count,
+                expectedStride: stride,
+                looksLikeLegacyV1: looksLikeV1
+            )
+        }
+        let vertexCount = vertices.count / stride
+        try validateIndexBuffer(opaqueIndices, kind: "opaque", vertexCount: vertexCount)
+        try validateIndexBuffer(contactIndices, kind: "contact", vertexCount: vertexCount)
+    }
+
+    private static func validateIndexBuffer(_ data: Data, kind: String, vertexCount: Int) throws {
+        let indexStride = MemoryLayout<UInt32>.stride
+        guard data.count % indexStride == 0 else {
+            throw EndureBuildingBufferError.invalidIndexByteCount(kind: kind, byteCount: data.count)
+        }
+        guard data.isEmpty == false else { return }
+        let count = data.count / indexStride
+        var maxIndex: UInt32 = 0
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            for i in 0..<count {
+                let idx = base.loadUnaligned(fromByteOffset: i * indexStride, as: UInt32.self)
+                if idx > maxIndex { maxIndex = idx }
+            }
+        }
+        guard Int(maxIndex) < vertexCount else {
+            throw EndureBuildingBufferError.indexOutOfBounds(
+                kind: kind,
+                maxIndex: maxIndex,
+                vertexCount: vertexCount
+            )
+        }
+    }
+}
+
+/// Validation error thrown when procedural building vertex or index buffers do
+/// not match the required 56-byte `EndureBuildingVertex` (v2) layout.
+public enum EndureBuildingBufferError: Error, Equatable, LocalizedError, Sendable {
+    /// `vertices.count` is not a multiple of `EndureBuildingVertex` stride (56 bytes).
+    /// Legacy 48-byte v1 buffers (missing `wallUv`) are rejected loudly and never
+    /// adapted or fabricated.
+    case invalidVertexStride(byteCount: Int, expectedStride: Int, looksLikeLegacyV1: Bool)
+    /// `opaqueIndices` or `contactIndices` byte count is not a multiple of 4 bytes (`UInt32`).
+    case invalidIndexByteCount(kind: String, byteCount: Int)
+    /// An index references a vertex beyond `vertices.count / 56` (also catches legacy
+    /// 48-byte v1 buffers whose byte length is a common multiple of 48 and 56).
+    case indexOutOfBounds(kind: String, maxIndex: UInt32, vertexCount: Int)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .invalidVertexStride(byteCount, expectedStride, looksLikeLegacyV1):
+            let hint = looksLikeLegacyV1
+                ? " (divisible by legacy 48-byte v1 stride; v1 fallback removed — wallUv is never fabricated)"
+                : ""
+            return "Invalid procedural building vertex buffer size \(byteCount) bytes: expected a multiple of \(expectedStride)-byte EndureBuildingVertex v2 stride\(hint)."
+        case let .invalidIndexByteCount(kind, byteCount):
+            return "Invalid procedural building \(kind) index buffer size \(byteCount) bytes: expected a multiple of 4-byte UInt32 stride."
+        case let .indexOutOfBounds(kind, maxIndex, vertexCount):
+            return "Procedural building \(kind) index \(maxIndex) out of bounds for \(vertexCount) v2 vertices (56-byte stride; possible legacy 48-byte v1 vertex buffer)."
+        }
+    }
 }
 
 /// Swift mirror of `EndureInstancedVertex` in `EndureUniforms.h` (36 bytes, 9 floats).
