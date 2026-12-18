@@ -4,18 +4,24 @@
 import ModelTileFormat
 import simd
 
-/// One model tile that casts into the frame's shadow map: the loaded tile
-/// and the copy of the world it draws in. Its models never move, so the
-/// rendered shadow map serves until the set of them changes.
+/// One model tile that casts into the frame's shadow map: the loaded tile,
+/// the copy of the world it draws in and the step of its rise it casts at.
+/// Its models never move, so the rendered shadow map serves until the set
+/// of them changes.
 struct StaticModelCasterKey: Hashable {
     let tile: ObjectIdentifier
     let worldWrap: Int8
     let landmarksOnly: Bool
+    /// The step of its rise out of the ground the tile casts at
+    /// (`ShadowMapReuseController.riseStep`), 1 at full height: a step up
+    /// changes the casters.
+    var riseStep: Float = 1
 
-    init(tile: ObjectIdentifier, worldWrap: Int8, landmarksOnly: Bool = false) {
+    init(tile: ObjectIdentifier, worldWrap: Int8, landmarksOnly: Bool = false, riseStep: Float = 1) {
         self.tile = tile
         self.worldWrap = worldWrap
         self.landmarksOnly = landmarksOnly
+        self.riseStep = riseStep
     }
 }
 
@@ -277,9 +283,6 @@ struct ModelTileFrameState: FrameState {
     /// not raised: a map tile of it stands for its ground at the finer
     /// levels' zooms too.
     var baseMapZoom: Int = .max
-    /// What changes while the models rise: the shadow map is drawn again
-    /// while it does.
-    var riseSignature: Float = 0
 
     /// Whether a model tile over a map tile's ground is still on its way:
     /// the one the map tile lies in, of any level of detail, or, for a map

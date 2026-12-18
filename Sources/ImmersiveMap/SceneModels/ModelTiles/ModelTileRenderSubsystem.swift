@@ -262,7 +262,6 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
         rise.advance(keys: allDrawn, time: time, seconds: riseSeconds, overlaps: Self.overlap)
         frameContext.state[ExtrusionRiseFrameState.self].isRising = frameContext.state[ExtrusionRiseFrameState.self].isRising || rise.isAnimating
         guard allDrawn.isEmpty == false else { return }
-        var riseSignature: Float = 0
 
         // The shadow passes cull with the light's frustum (the far window's,
         // which holds the near one): a tile outside the view still casts
@@ -308,30 +307,41 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
             var liftedModelMatrix = placement.modelMatrix
             liftedModelMatrix.columns.3.z += liftWorldZ
 
-            // Coming up out of the ground whole: the tile is lowered by
-            // what is left of its tallest model's height, so its models
-            // keep their shape and the tallest tops come out first.
+            // Coming up out of the ground whole (`drawItem`).
             let heightScale = rise.heightScale(of: drawnTile, time: time)
-            riseSignature += heightScale
-            let depth = (1 - heightScale) * max(Float(mesh.boundsMaximum.z), 0) * placement.scale
+            let depth = Self.loweredDepth(mesh: mesh, placement: placement, heightScale: heightScale)
             let tileToWorldMatrix = Matrix.translationMatrix(x: 0, y: 0, z: -depth) * liftedModelMatrix
             let metersPerTileUnit = Self.metersPerTileUnit(for: mesh.tile)
-            let item = ModelTileDrawItem(mesh: mesh,
-                                         modelMatrix: tileToWorldMatrix * mesh.positionMatrix,
-                                         isRising: heightScale < 1,
-                                         landmarksOnly: landmarksOnly,
-                                         groundClipZ: liftWorldZ,
-                                         metersPerTileUnit: metersPerTileUnit)
+            let item = Self.drawItem(mesh: mesh,
+                                     placement: placement,
+                                     liftedModelMatrix: liftedModelMatrix,
+                                     liftWorldZ: liftWorldZ,
+                                     heightScale: heightScale,
+                                     landmarksOnly: landmarksOnly,
+                                     metersPerTileUnit: metersPerTileUnit)
             let center = placement.origin + (mesh.boundsMinimum + mesh.boundsMaximum) * 0.5 * placement.scale
                 + SIMD3<Float>(0, 0, liftWorldZ - depth)
             let radius = simd_length(mesh.boundsMaximum - mesh.boundsMinimum) * 0.5 * placement.scale
             guard radius > 0 else { return }
 
+            // The shadows rise in steps (`ShadowMapReuseController.riseSteps`):
+            // the tile casts from the height of its step, the one the
+            // shadow map is keyed by.
             if let shadowFrustum, shadowFrustum.isSphereVisible(center: center, radius: radius) {
-                shadowCasterItems.append(item)
+                let riseStep = ShadowMapReuseController.riseStep(heightScale)
+                shadowCasterItems.append(riseStep == heightScale
+                    ? item
+                    : Self.drawItem(mesh: mesh,
+                                    placement: placement,
+                                    liftedModelMatrix: liftedModelMatrix,
+                                    liftWorldZ: liftWorldZ,
+                                    heightScale: riseStep,
+                                    landmarksOnly: landmarksOnly,
+                                    metersPerTileUnit: metersPerTileUnit))
                 state.staticShadowCasters.insert(StaticModelCasterKey(tile: ObjectIdentifier(mesh),
                                                                       worldWrap: worldWrap,
-                                                                      landmarksOnly: landmarksOnly))
+                                                                      landmarksOnly: landmarksOnly,
+                                                                      riseStep: riseStep))
             }
             guard frustum.isSphereVisible(center: center, radius: radius) else { return }
             drawItems.append(item)
@@ -355,7 +365,6 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
             guard let mesh = horizonMeshesByTile[drawnTile.tile] else { continue }
             emitDrawItem(for: drawnTile, mesh: mesh, landmarksOnly: true)
         }
-        frameContext.state[ModelTileFrameState.self].riseSignature = riseSignature
         state.hasShadowCasters = state.hasShadowCasters || shadowCasterItems.isEmpty == false
         state.hasDrawnModels = state.hasDrawnModels || drawItems.isEmpty == false
         if shadowCasterItems.isEmpty == false, let relief, relief.isActive, state.endureShadowSignature == nil {
@@ -394,6 +403,33 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
         }
         let liftM = ground.metres(atTileUV: uv)
         return (liftM - relief.datumMetres) * relief.strength * relief.worldUnitsPerMetre
+    }
+
+    /// A tile placed for the frame, lowered while it comes up out of the
+    /// ground whole: by what is left of its tallest model's height, so its
+    /// models keep their shape and the tallest tops come out first.
+    private static func drawItem(mesh: ModelTileMesh,
+                                 placement: (origin: SIMD3<Float>, scale: Float, modelMatrix: matrix_float4x4),
+                                 liftedModelMatrix: matrix_float4x4,
+                                 liftWorldZ: Float,
+                                 heightScale: Float,
+                                 landmarksOnly: Bool,
+                                 metersPerTileUnit: Float) -> ModelTileDrawItem {
+        let depth = loweredDepth(mesh: mesh, placement: placement, heightScale: heightScale)
+        let tileToWorldMatrix = Matrix.translationMatrix(x: 0, y: 0, z: -depth) * liftedModelMatrix
+        return ModelTileDrawItem(mesh: mesh,
+                                 modelMatrix: tileToWorldMatrix * mesh.positionMatrix,
+                                 isRising: heightScale < 1,
+                                 landmarksOnly: landmarksOnly,
+                                 groundClipZ: liftWorldZ,
+                                 metersPerTileUnit: metersPerTileUnit)
+    }
+
+    /// How far a tile risen to `heightScale` stands lowered into the ground.
+    private static func loweredDepth(mesh: ModelTileMesh,
+                                     placement: (origin: SIMD3<Float>, scale: Float, modelMatrix: matrix_float4x4),
+                                     heightScale: Float) -> Float {
+        (1 - heightScale) * max(Float(mesh.boundsMaximum.z), 0) * placement.scale
     }
 
     /// Whether two drawn tiles share ground: one of them holds the other,
