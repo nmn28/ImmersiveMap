@@ -2341,10 +2341,13 @@ public struct ImmersiveMapSettings: Equatable, Sendable {
         /// map that does not want it sets nil.
         public var archiveURL: URL?
         /// Where the tiles of the archive are by address, nil for an archive
-        /// whose tiles are read out of the file: the hosted archive's are
-        /// at addresses a CDN keeps close to whoever asks for them.
+        /// whose tiles are read out of the file: either an explicit
+        /// `modelTileURLTemplate` or the hosted archive's CDN template.
         var tileURLTemplate: String? {
-            archiveURL == ImmersiveMapTilesService.modelArchiveURL ? ImmersiveMapTilesService.modelTileURLTemplate : nil
+            if let modelTileURLTemplate, modelTileURLTemplate.isEmpty == false {
+                return modelTileURLTemplate
+            }
+            return archiveURL == ImmersiveMapTilesService.modelArchiveURL ? ImmersiveMapTilesService.modelTileURLTemplate : nil
         }
         /// HTTP header fields added to every archive request, for
         /// credentials that travel as headers.
@@ -2415,6 +2418,18 @@ public struct ImmersiveMapSettings: Equatable, Sendable {
         /// horizon requests are routed exclusively to this archive's store so
         /// the primary `archiveURL` incurs zero fetches below `minimumZoom`.
         public var landmarkArchiveURL: URL?
+        /// Optional explicit addressed tile URL template for primary models
+        /// (`{z}`, `{x}`, `{y}`, preserving any signed query string such as
+        /// CloudFront `?Policy=...&Signature=...&Key-Pair-Id=...`). When set,
+        /// primary model tiles are fetched directly by address with per-tile
+        /// ETag / HTTP 304 caching and HTTP 204 empty-tile handling without
+        /// reading a `.pmtiles` archive.
+        public var modelTileURLTemplate: String?
+        /// Optional explicit addressed tile URL template for coarsest-LOD
+        /// (`z = 14`) landmark horizon tiles (`{z}`, `{x}`, `{y}`, preserving
+        /// any signed query string). When set, horizon requests are fetched
+        /// directly by address without reading a `.pmtiles` archive.
+        public var landmarkTileURLTemplate: String?
 
         public init(archiveURL: URL?,
                     requestHeaders: [String: String],
@@ -2427,7 +2442,9 @@ public struct ImmersiveMapSettings: Equatable, Sendable {
                     detailSwitchMargin: Double,
                     landmarkMinimumZoom: Double = 12.0,
                     landmarkViewDistanceMeters: Double = 4500.0,
-                    landmarkArchiveURL: URL? = nil) {
+                    landmarkArchiveURL: URL? = nil,
+                    modelTileURLTemplate: String? = nil,
+                    landmarkTileURLTemplate: String? = nil) {
             self.archiveURL = archiveURL
             self.requestHeaders = requestHeaders
             self.memoryBudgetInBytes = memoryBudgetInBytes
@@ -2440,6 +2457,8 @@ public struct ImmersiveMapSettings: Equatable, Sendable {
             self.landmarkMinimumZoom = landmarkMinimumZoom
             self.landmarkViewDistanceMeters = landmarkViewDistanceMeters
             self.landmarkArchiveURL = landmarkArchiveURL
+            self.modelTileURLTemplate = modelTileURLTemplate
+            self.landmarkTileURLTemplate = landmarkTileURLTemplate
         }
 
         /// The bias at a camera zoom, within its range.
@@ -2913,6 +2932,23 @@ public extension ImmersiveMapSettings {
                       headers: [String: String] = [:]) -> ImmersiveMapSettings {
         var settings = self
         settings.modelArchive.archiveURL = archiveURL
+        settings.modelArchive.modelTileURLTemplate = nil
+        settings.modelArchive.requestHeaders = headers
+        return settings
+    }
+
+    /// Points the map at hosted addressed model tiles (`{z}/{x}/{y}` URL
+    /// template, preserving any signed query string such as CloudFront
+    /// `?Policy=...&Signature=...&Key-Pair-Id=...`), nil for no models,
+    /// keeping how the models load and draw as set. Tiles are read directly
+    /// by address with per-tile ETag / HTTP 304 caching and HTTP 204
+    /// empty-tile handling without reading a `.pmtiles` archive. See
+    /// `ModelArchiveSettings`.
+    func modelTileURLTemplate(_ template: String?,
+                              headers: [String: String] = [:]) -> ImmersiveMapSettings {
+        var settings = self
+        settings.modelArchive.archiveURL = nil
+        settings.modelArchive.modelTileURLTemplate = template
         settings.modelArchive.requestHeaders = headers
         return settings
     }
@@ -2923,6 +2959,18 @@ public extension ImmersiveMapSettings {
     func landmarkArchive(_ archiveURL: URL?) -> ImmersiveMapSettings {
         var settings = self
         settings.modelArchive.landmarkArchiveURL = archiveURL
+        settings.modelArchive.landmarkTileURLTemplate = nil
+        return settings
+    }
+
+    /// Points the map at hosted addressed coarsest-LOD (`z = 14`) landmark
+    /// model tiles (`{z}/{x}/{y}` URL template, preserving any signed query
+    /// string) for long-range horizon rendering, nil to fall back to the
+    /// primary model source. See `ModelArchiveSettings`.
+    func landmarkTileURLTemplate(_ template: String?) -> ImmersiveMapSettings {
+        var settings = self
+        settings.modelArchive.landmarkArchiveURL = nil
+        settings.modelArchive.landmarkTileURLTemplate = template
         return settings
     }
 

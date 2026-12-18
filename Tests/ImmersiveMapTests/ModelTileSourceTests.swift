@@ -439,4 +439,212 @@ final class ModelTileSourceTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path).count, 2,
                        "inside the quota nothing goes")
     }
+
+    // MARK: - Signed CloudFront addressed templates
+
+    func testSignedCloudFrontTemplatePreservesQueryStringOnTileSubstitution() async throws {
+        let tile = Tile(x: 5243, y: 12663, z: 15)
+        let template = "https://assets.endure.health/tiles/models/v7/{z}/{x}/{y}.tile?Policy=P1&Signature=S1&Key-Pair-Id=K1"
+        let expectedURL = "https://assets.endure.health/tiles/models/v7/15/5243/12663.tile?Policy=P1&Signature=S1&Key-Pair-Id=K1"
+
+        let host = AddressedHost()
+        let tileData = ModelTileFixture().serialized()
+        host.tile.withLock { $0 = (tileData, "\"v7-e1\"") }
+
+        let client = TileURLClient(template: template, fetch: host.fetcher)
+        XCTAssertEqual(client.url(for: tile)?.absoluteString, expectedURL)
+
+        let source = ModelTileSource(addresses: client,
+                                     diskCacheSizeInBytes: 1 << 20,
+                                     clearsDiskCache: false,
+                                     baseCachesDirectory: directory.appendingPathComponent("Caches"))
+        let outcome = try await source.tileBytes(tile)
+        XCTAssertEqual(outcome, .tile(tileData, fileURL: nil))
+        XCTAssertEqual(host.asked.withLock { $0.map(\.url) }, [expectedURL])
+
+        // CloudFront custom-policy base64 alphabet (-, _, ~) also survives intact.
+        let realistic = "https://assets.endure.health/tiles/models/v7/{z}/{x}/{y}.tile?Policy=eyJTdGF0ZW1lbnQiOlt7fV19__&Signature=aB3-cD4~eF5_&Key-Pair-Id=K2EXAMPLE123"
+        let realisticClient = TileURLClient(template: realistic, fetch: host.fetcher)
+        XCTAssertEqual(
+            realisticClient.url(for: tile)?.absoluteString,
+            "https://assets.endure.health/tiles/models/v7/15/5243/12663.tile?Policy=eyJTdGF0ZW1lbnQiOlt7fV19__&Signature=aB3-cD4~eF5_&Key-Pair-Id=K2EXAMPLE123"
+        )
+    }
+
+    func testRotatingSignedQueryStringsShareSameETagDiskCacheKeyAndHit304() async throws {
+        let tile = Tile(x: 5243, y: 12663, z: 15)
+        let signedP1 = "https://assets.endure.health/tiles/models/v7/{z}/{x}/{y}.tile?Policy=P1&Signature=S1&Key-Pair-Id=K1"
+        let signedP2 = "https://assets.endure.health/tiles/models/v7/{z}/{x}/{y}.tile?Policy=P2&Signature=S2&Key-Pair-Id=K1"
+
+        let host = AddressedHost()
+        let tileData = ModelTileFixture().serialized()
+        host.tile.withLock { $0 = (tileData, "\"v7-etag-1\"") }
+
+        let client1 = TileURLClient(template: signedP1, fetch: host.fetcher)
+        let client2 = TileURLClient(template: signedP2, fetch: host.fetcher)
+        XCTAssertEqual(client1.cacheKey(for: tile),
+                       "https://assets.endure.health/tiles/models/v7/15/5243/12663.tile")
+        XCTAssertEqual(client1.cacheKey(for: tile), client2.cacheKey(for: tile),
+                       "Rotating CloudFront signatures must map to the same ETag cache key")
+
+        let cachesDir = directory.appendingPathComponent("Caches")
+        let source1 = ModelTileSource(addresses: client1,
+                                      diskCacheSizeInBytes: 1 << 20,
+                                      clearsDiskCache: false,
+                                      baseCachesDirectory: cachesDir)
+        let source2 = ModelTileSource(addresses: client2,
+                                      diskCacheSizeInBytes: 1 << 20,
+                                      clearsDiskCache: false,
+                                      baseCachesDirectory: cachesDir)
+
+        XCTAssertEqual(source1.cacheFileURL(for: tile), source2.cacheFileURL(for: tile),
+                       "Disk cache path must strip signed query strings")
+        XCTAssertEqual(source1.etagFileURL(for: tile), source2.etagFileURL(for: tile),
+                       "ETag sidecar path must strip signed query strings")
+
+        // First fetch under Policy=P1 stores tile + ETag on disk.
+        let first = try await source1.tileBytes(tile)
+        XCTAssertEqual(first, .tile(tileData, fileURL: nil))
+        XCTAssertEqual(host.asked.withLock { $0.last?.url },
+                       "https://assets.endure.health/tiles/models/v7/15/5243/12663.tile?Policy=P1&Signature=S1&Key-Pair-Id=K1")
+        XCTAssertNil(host.asked.withLock { $0.last?.ifNoneMatch })
+
+        // Second session after CloudFront signature refresh (Policy=P2) sends
+        // the cached ETag via If-None-Match and serves the disk copy on HTTP 304.
+        let second = try await source2.tileBytes(tile)
+        XCTAssertEqual(second, .tile(tileData, fileURL: source2.cacheFileURL(for: tile)))
+        XCTAssertEqual(host.asked.withLock { $0.last?.url },
+                       "https://assets.endure.health/tiles/models/v7/15/5243/12663.tile?Policy=P2&Signature=S2&Key-Pair-Id=K1")
+        XCTAssertEqual(host.asked.withLock { $0.last?.ifNoneMatch }, "\"v7-etag-1\"")
+    }
+
+    func testSignedAddressedSourceHandles200And204And304AndFailsLoudlyOnErrors() async throws {
+        let tile = Tile(x: 5243, y: 12663, z: 15)
+        let emptyTile = Tile(x: 5244, y: 12663, z: 15)
+        let template = "https://assets.endure.health/tiles/models/v7/{z}/{x}/{y}.tile?Policy=P1&Signature=S1&Key-Pair-Id=K1"
+        let cachesDir = directory.appendingPathComponent("Caches")
+
+        let host = AddressedHost()
+        let tileData = ModelTileFixture().serialized()
+        host.tile.withLock { $0 = (tileData, "\"t-200\"") }
+
+        let source200 = ModelTileSource(addresses: TileURLClient(template: template, fetch: host.fetcher),
+                                        diskCacheSizeInBytes: 1 << 20,
+                                        clearsDiskCache: false,
+                                        baseCachesDirectory: cachesDir)
+        let outcome200 = try await source200.tileBytes(tile)
+        XCTAssertEqual(outcome200, .tile(tileData, fileURL: nil))
+
+        // 304 on new source serves cached tile from disk.
+        let source304 = ModelTileSource(addresses: TileURLClient(template: template, fetch: host.fetcher),
+                                        diskCacheSizeInBytes: 1 << 20,
+                                        clearsDiskCache: false,
+                                        baseCachesDirectory: cachesDir)
+        let outcome304 = try await source304.tileBytes(tile)
+        XCTAssertEqual(outcome304, .tile(tileData, fileURL: source304.cacheFileURL(for: tile)))
+
+        // 204 returns .missing.
+        host.tile.withLock { $0 = nil }
+        let outcome204 = try await source304.tileBytes(emptyTile)
+        XCTAssertEqual(outcome204, .missing)
+
+        // HTTP 403 (expired signature) and HTTP 500 on an uncached tile MUST fail loudly.
+        for statusCode in [403, 500] {
+            let failingSource = ModelTileSource(
+                addresses: TileURLClient(template: template) { _, _ in
+                    .init(statusCode: statusCode, body: Data("denied".utf8))
+                },
+                diskCacheSizeInBytes: 1 << 20,
+                clearsDiskCache: false,
+                baseCachesDirectory: directory.appendingPathComponent("Failing-\(statusCode)")
+            )
+            do {
+                _ = try await failingSource.tileBytes(tile)
+                XCTFail("HTTP \(statusCode) must throw loudly, not silently fall back")
+            } catch let failure as PMTilesArchiveClient.Failure {
+                XCTAssertEqual(failure, .http(statusCode: statusCode, body: Data("denied".utf8), retryAfter: nil))
+            }
+        }
+
+        // Network failure on an uncached tile MUST fail loudly.
+        let offlineSource = ModelTileSource(
+            addresses: TileURLClient(template: template) { _, _ in
+                throw PMTilesArchiveClient.Failure.network("offline")
+            },
+            diskCacheSizeInBytes: 1 << 20,
+            clearsDiskCache: false,
+            baseCachesDirectory: directory.appendingPathComponent("OfflineUncached")
+        )
+        do {
+            _ = try await offlineSource.tileBytes(tile)
+            XCTFail("network error on an uncached tile must throw loudly")
+        } catch let failure as PMTilesArchiveClient.Failure {
+            XCTAssertEqual(failure, .network("offline"))
+        }
+
+        // Malformed URL template MUST fail loudly before issuing any request.
+        let badTemplateSource = ModelTileSource(
+            addresses: TileURLClient(template: "not a valid url {z}/{x}/{y}") { _, _ in
+                XCTFail("invalid template must fail before issuing a request")
+                return .init(statusCode: 200)
+            },
+            diskCacheSizeInBytes: 1 << 20,
+            clearsDiskCache: false,
+            baseCachesDirectory: directory.appendingPathComponent("BadTemplate")
+        )
+        do {
+            _ = try await badTemplateSource.tileBytes(tile)
+            XCTFail("invalid URL template must throw loudly")
+        } catch let failure as PMTilesArchiveClient.Failure {
+            guard case .archiveUnreadable = failure else {
+                return XCTFail("expected archiveUnreadable, got \(failure)")
+            }
+        }
+    }
+
+    func testAddressedModelAndLandmarkTemplatesSettingsAndCacheIsolation() {
+        let modelsP1 = "https://assets.endure.health/tiles/models/v7/{z}/{x}/{y}.tile?Policy=P1&Signature=S1&Key-Pair-Id=K1"
+        let modelsP2 = "https://assets.endure.health/tiles/models/v7/{z}/{x}/{y}.tile?Policy=P2&Signature=S2&Key-Pair-Id=K1"
+        let landmarksP1 = "https://assets.endure.health/tiles/landmarks/v7/{z}/{x}/{y}.tile?Policy=P1&Signature=S1&Key-Pair-Id=K1"
+
+        let configured = ImmersiveMapSettings.day
+            .modelTileURLTemplate(modelsP1, headers: ["X-Test": "1"])
+            .landmarkTileURLTemplate(landmarksP1)
+
+        XCTAssertNil(configured.modelArchive.archiveURL)
+        XCTAssertNil(configured.modelArchive.landmarkArchiveURL)
+        XCTAssertEqual(configured.modelArchive.modelTileURLTemplate, modelsP1)
+        XCTAssertEqual(configured.modelArchive.tileURLTemplate, modelsP1)
+        XCTAssertEqual(configured.modelArchive.landmarkTileURLTemplate, landmarksP1)
+        XCTAssertEqual(configured.modelArchive.requestHeaders, ["X-Test": "1"])
+
+        // Rotating a signed template stays out of withDrawing(of:) so RenderPersistentContext recreates the store.
+        let rotated = configured.modelTileURLTemplate(modelsP2, headers: ["X-Test": "1"])
+        XCTAssertNotEqual(configured.modelArchive.withDrawing(of: rotated.modelArchive), rotated.modelArchive)
+
+        // Switching back to PMTiles archives clears the explicit templates cleanly.
+        let pmtilesURL = URL(string: "https://assets.endure.health/tiles/models/v6/models.pmtiles")!
+        let landmarkPMTilesURL = URL(string: "https://assets.endure.health/tiles/landmarks/v6/landmarks.pmtiles")!
+        let backToPMTiles = configured
+            .modelArchive(pmtilesURL)
+            .landmarkArchive(landmarkPMTilesURL)
+        XCTAssertEqual(backToPMTiles.modelArchive.archiveURL, pmtilesURL)
+        XCTAssertNil(backToPMTiles.modelArchive.modelTileURLTemplate)
+        XCTAssertNil(backToPMTiles.modelArchive.tileURLTemplate)
+        XCTAssertEqual(backToPMTiles.modelArchive.landmarkArchiveURL, landmarkPMTilesURL)
+        XCTAssertNil(backToPMTiles.modelArchive.landmarkTileURLTemplate)
+
+        // Models v7 and landmarks v7 use isolated disk cache directories.
+        let cachesDir = directory.appendingPathComponent("Caches")
+        let modelsSource = ModelTileSource(addresses: TileURLClient(template: modelsP1) { _, _ in .init(statusCode: 204) },
+                                           diskCacheSizeInBytes: 1 << 20,
+                                           clearsDiskCache: false,
+                                           baseCachesDirectory: cachesDir)
+        let landmarksSource = ModelTileSource(addresses: TileURLClient(template: landmarksP1) { _, _ in .init(statusCode: 204) },
+                                              diskCacheSizeInBytes: 1 << 20,
+                                              clearsDiskCache: false,
+                                              baseCachesDirectory: cachesDir)
+        XCTAssertNotEqual(modelsSource.cacheFileURL(for: Self.tile), landmarksSource.cacheFileURL(for: Self.tile),
+                          "Models and landmarks templates must keep isolated disk caches")
+    }
 }

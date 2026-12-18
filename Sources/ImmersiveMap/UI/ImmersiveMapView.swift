@@ -1266,6 +1266,17 @@ public extension ImmersiveMapView {
         return view
     }
 
+    /// Points the map at hosted addressed model tiles (`{z}/{x}/{y}` URL
+    /// template, preserving any signed query string such as CloudFront
+    /// `?Policy=...&Signature=...&Key-Pair-Id=...`), nil for no models. See
+    /// ``ImmersiveMapSettings/ModelArchiveSettings``.
+    func modelTileURLTemplate(_ template: String?,
+                              headers: [String: String] = [:]) -> ImmersiveMapView {
+        var view = self
+        view.settings = view.settings?.modelTileURLTemplate(template, headers: headers)
+        return view
+    }
+
     /// Points the map at a separate archive of coarsest-LOD (`z = 14`)
     /// landmark model tiles for long-range horizon rendering, nil to fall back
     /// to the primary `modelArchive`. See
@@ -1273,6 +1284,16 @@ public extension ImmersiveMapView {
     func landmarkArchive(_ archiveURL: URL?) -> ImmersiveMapView {
         var view = self
         view.settings = view.settings?.landmarkArchive(archiveURL)
+        return view
+    }
+
+    /// Points the map at hosted addressed coarsest-LOD (`z = 14`) landmark
+    /// model tiles (`{z}/{x}/{y}` URL template, preserving any signed query
+    /// string) for long-range horizon rendering, nil to fall back to the
+    /// primary model source. See ``ImmersiveMapSettings/ModelArchiveSettings``.
+    func landmarkTileURLTemplate(_ template: String?) -> ImmersiveMapView {
+        var view = self
+        view.settings = view.settings?.landmarkTileURLTemplate(template)
         return view
     }
 

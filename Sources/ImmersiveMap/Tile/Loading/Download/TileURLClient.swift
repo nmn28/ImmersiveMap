@@ -30,7 +30,7 @@ final class TileURLClient: Sendable {
     /// Fetches a URL with the header fields given added to the client's own.
     typealias Fetcher = @Sendable (URL, [String: String]) async throws -> PMTilesArchiveClient.RangeResponse
 
-    private let template: String
+    let template: String
     private let fetch: Fetcher
 
     init(template: String, requestHeaders: [String: String], session: URLSession) {
@@ -51,9 +51,27 @@ final class TileURLClient: Sendable {
         self.fetch = fetch
     }
 
-    /// The address of a tile, nil for a template that makes no URL.
+    /// The address of a tile, nil for a template that makes no valid URL with a scheme.
     func url(for tile: Tile) -> URL? {
-        tile.url(template: template)
+        guard let url = tile.url(template: template), url.scheme?.isEmpty == false else {
+            return nil
+        }
+        return url
+    }
+
+    /// Strips any query string or fragment from a URL or URL template so rotating
+    /// signed query parameters (such as CloudFront `?Policy=...&Signature=...&Key-Pair-Id=...`)
+    /// map to the same stable disk-cache identity across signature refreshes.
+    static func cacheIdentityKey(for urlOrTemplate: String) -> String {
+        let endIndex = urlOrTemplate.firstIndex(where: { $0 == "?" || $0 == "#" }) ?? urlOrTemplate.endIndex
+        return String(urlOrTemplate[..<endIndex])
+    }
+
+    /// The stable cache key for `tile` with any query string and fragment stripped
+    /// (for example `https://assets.endure.health/tiles/models/v7/15/5243/12663.tile`),
+    /// nil when the template makes no URL.
+    func cacheKey(for tile: Tile) -> String? {
+        url(for: tile).map { Self.cacheIdentityKey(for: $0.absoluteString) }
     }
 
     /// The tile's bytes. Throws `PMTilesArchiveClient.Failure` when the host

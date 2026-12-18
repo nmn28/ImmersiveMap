@@ -71,9 +71,9 @@ final class ModelTileSource: @unchecked Sendable {
     /// The extension of the file that keeps a tile's ETag, beside the tile.
     static let etagPathExtension = "etag"
 
-    private let archive: PMTilesArchiveClient
-    /// Where the tiles the archive lists are read by address, nil for an
-    /// archive they are read out of.
+    private let archive: PMTilesArchiveClient?
+    /// Where the tiles are read by address, nil for an archive they are read
+    /// out of.
     private let addresses: TileURLClient?
     /// The directory of this archive's URL. The tiles of each upload of
     /// the archive are in a directory of their own under it.
@@ -90,7 +90,7 @@ final class ModelTileSource: @unchecked Sendable {
     private static let maintenanceQueue = DispatchQueue(label: "ImmersiveMap.ModelTileSource.maintenance",
                                                         qos: .utility)
 
-    convenience init(archiveURL: URL, settings: ImmersiveMapSettings.ModelArchiveSettings, clearsDiskCache: Bool) {
+    private static func makeSession() -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         // A model tile that stops arriving for 30 s has failed for the
         // frame's purposes: the map's building stands meanwhile, and the
@@ -99,7 +99,11 @@ final class ModelTileSource: @unchecked Sendable {
         configuration.timeoutIntervalForResource = 120
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.urlCache = nil
-        let session = URLSession(configuration: configuration)
+        return URLSession(configuration: configuration)
+    }
+
+    convenience init(archiveURL: URL, settings: ImmersiveMapSettings.ModelArchiveSettings, clearsDiskCache: Bool) {
+        let session = Self.makeSession()
         let tileURLTemplate = (archiveURL == settings.archiveURL) ? settings.tileURLTemplate : nil
         self.init(archive: PMTilesArchiveClient(archiveURL: archiveURL,
                                                 requestHeaders: settings.requestHeaders,
@@ -112,13 +116,56 @@ final class ModelTileSource: @unchecked Sendable {
                   clearsDiskCache: clearsDiskCache)
     }
 
+    /// Reads tiles directly by addressed URL template (for example a signed
+    /// CloudFront `{z}/{x}/{y}.tile?Policy=...&Signature=...&Key-Pair-Id=...`
+    /// template) without creating or touching any `.pmtiles` archive client.
+    convenience init(tileURLTemplate: String,
+                     settings: ImmersiveMapSettings.ModelArchiveSettings,
+                     clearsDiskCache: Bool) {
+        let session = Self.makeSession()
+        self.init(addresses: TileURLClient(template: tileURLTemplate,
+                                           requestHeaders: settings.requestHeaders,
+                                           session: session),
+                  diskCacheSizeInBytes: settings.diskCacheSizeInBytes,
+                  clearsDiskCache: clearsDiskCache)
+    }
+
+    /// The test seam for addressed-only sources: a `TileURLClient` over
+    /// whatever fetcher the test wants, keyed by the template with any
+    /// rotating query string stripped.
+    convenience init(addresses: TileURLClient,
+                     diskCacheSizeInBytes: Int,
+                     clearsDiskCache: Bool,
+                     baseCachesDirectory: URL? = nil) {
+        self.init(archive: nil,
+                  addresses: addresses,
+                  cacheIdentity: TileURLClient.cacheIdentityKey(for: addresses.template),
+                  diskCacheSizeInBytes: diskCacheSizeInBytes,
+                  clearsDiskCache: clearsDiskCache,
+                  baseCachesDirectory: baseCachesDirectory)
+    }
+
     /// The test seam: a client over whatever fetcher the test wants, and a
     /// cache root of the test's own.
-    init(archive: PMTilesArchiveClient,
-         addresses: TileURLClient? = nil,
-         diskCacheSizeInBytes: Int,
-         clearsDiskCache: Bool,
-         baseCachesDirectory: URL? = nil) {
+    convenience init(archive: PMTilesArchiveClient,
+                     addresses: TileURLClient? = nil,
+                     diskCacheSizeInBytes: Int,
+                     clearsDiskCache: Bool,
+                     baseCachesDirectory: URL? = nil) {
+        self.init(archive: archive,
+                  addresses: addresses,
+                  cacheIdentity: TileURLClient.cacheIdentityKey(for: archive.archiveURL.absoluteString),
+                  diskCacheSizeInBytes: diskCacheSizeInBytes,
+                  clearsDiskCache: clearsDiskCache,
+                  baseCachesDirectory: baseCachesDirectory)
+    }
+
+    private init(archive: PMTilesArchiveClient?,
+                 addresses: TileURLClient?,
+                 cacheIdentity: String,
+                 diskCacheSizeInBytes: Int,
+                 clearsDiskCache: Bool,
+                 baseCachesDirectory: URL?) {
         self.archive = archive
         self.addresses = addresses
         self.diskCacheSizeInBytes = max(0, diskCacheSizeInBytes)
@@ -126,7 +173,7 @@ final class ModelTileSource: @unchecked Sendable {
             ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
         let rootDirectory = cachesDirectory.appendingPathComponent(Self.rootDirectoryName)
         var hasher = StableFNV1aHasher()
-        hasher.combine(archive.archiveURL.absoluteString)
+        hasher.combine(cacheIdentity)
         self.archiveDirectory = rootDirectory
             .appendingPathComponent("v\(Self.diskCacheVersion)")
             .appendingPathComponent(String(hasher.finalize(), radix: 16))
@@ -163,6 +210,9 @@ final class ModelTileSource: @unchecked Sendable {
     func tileBytes(_ tile: Tile) async throws -> Outcome {
         if let addresses {
             return try await addressedTile(tile, addresses: addresses)
+        }
+        guard let archive else {
+            throw PMTilesArchiveClient.Failure.archiveUnreadable("model tile source has neither an archive nor a tile URL template")
         }
         // The archive's ETag first: it says which upload the tiles on disk
         // must be of. The client reads the header once and answers from
@@ -265,6 +315,11 @@ final class ModelTileSource: @unchecked Sendable {
     /// use.
     func cacheFileURL(for tile: Tile) -> URL {
         cacheDirectory.appendingPathComponent("\(tile.z)-\(tile.x)-\(tile.y).immt")
+    }
+
+    /// Where an addressed tile's ETag sidecar is kept on disk, beside the tile.
+    func etagFileURL(for tile: Tile) -> URL {
+        cacheFileURL(for: tile).deletingPathExtension().appendingPathExtension(Self.etagPathExtension)
     }
 
     private var cacheDirectory: URL {

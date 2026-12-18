@@ -176,6 +176,7 @@ final class RenderPersistentContext {
             let eventSink = modelTileStore?.eventSink ?? horizonModelTileStore?.eventSink ?? tileRenderStore.eventSink
             var prevForPrimary = appliedSettings.modelArchive.withDrawing(of: archive)
             prevForPrimary.landmarkArchiveURL = archive.landmarkArchiveURL
+            prevForPrimary.landmarkTileURLTemplate = archive.landmarkTileURLTemplate
             if prevForPrimary != archive {
                 modelTileStore = ModelTileStore.make(settings: settings,
                                                      device: metalContext.device,
@@ -184,6 +185,7 @@ final class RenderPersistentContext {
             }
             var prevForHorizon = appliedSettings.modelArchive.withDrawing(of: archive)
             prevForHorizon.archiveURL = archive.archiveURL
+            prevForHorizon.modelTileURLTemplate = archive.modelTileURLTemplate
             if prevForHorizon != archive {
                 horizonModelTileStore = ModelTileStore.makeHorizon(settings: settings,
                                                                    device: metalContext.device,

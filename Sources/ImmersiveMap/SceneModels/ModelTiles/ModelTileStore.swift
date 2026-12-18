@@ -85,13 +85,15 @@ final class ModelTileStore: @unchecked Sendable {
     }
 
     /// The store of a map's settings: nil for a map without a model
-    /// archive, and for a device whose GPU does not sample the textures a
-    /// model tile carries, where the map keeps its own buildings.
+    /// archive or addressed model tile URL template, and for a device whose
+    /// GPU does not sample the textures a model tile carries, where the map
+    /// keeps its own buildings.
     static func make(settings: ImmersiveMapSettings,
                      device: MTLDevice,
                      schema: any ImmersiveMapTileSchema) -> ModelTileStore? {
         let archive = settings.modelArchive
-        guard let archiveURL = archive.archiveURL else {
+        let explicitTemplate = archive.modelTileURLTemplate.flatMap { $0.isEmpty ? nil : $0 }
+        guard explicitTemplate != nil || archive.archiveURL != nil else {
             return nil
         }
         guard ModelTileMesh.isSupported(device: device) else {
@@ -100,21 +102,33 @@ final class ModelTileStore: @unchecked Sendable {
             }
             return nil
         }
+        let source: ModelTileSource
+        if let explicitTemplate {
+            source = ModelTileSource(tileURLTemplate: explicitTemplate,
+                                     settings: archive,
+                                     clearsDiskCache: settings.tiles.cache.clearDiskCachesOnLaunch)
+        } else if let archiveURL = archive.archiveURL {
+            source = ModelTileSource(archiveURL: archiveURL,
+                                     settings: archive,
+                                     clearsDiskCache: settings.tiles.cache.clearDiskCachesOnLaunch)
+        } else {
+            return nil
+        }
         return ModelTileStore(device: device,
                               schema: schema,
-                              source: ModelTileSource(archiveURL: archiveURL,
-                                                      settings: archive,
-                                                      clearsDiskCache: settings.tiles.cache.clearDiskCachesOnLaunch),
+                              source: source,
                               costLimitBytes: archive.memoryBudgetInBytes)
     }
 
-    /// Separate horizon landmark store backed by `landmarkArchiveURL`, with a
-    /// compact GPU budget (`<= 32 MB`) and isolated disk cache.
+    /// Separate horizon landmark store backed by `landmarkTileURLTemplate` or
+    /// `landmarkArchiveURL`, with a compact GPU budget (`<= 32 MB`) and
+    /// isolated disk cache.
     static func makeHorizon(settings: ImmersiveMapSettings,
                             device: MTLDevice,
                             schema: any ImmersiveMapTileSchema) -> ModelTileStore? {
         let archive = settings.modelArchive
-        guard let landmarkArchiveURL = archive.landmarkArchiveURL else {
+        let explicitTemplate = archive.landmarkTileURLTemplate.flatMap { $0.isEmpty ? nil : $0 }
+        guard explicitTemplate != nil || archive.landmarkArchiveURL != nil else {
             return nil
         }
         guard ModelTileMesh.isSupported(device: device) else {
@@ -124,11 +138,21 @@ final class ModelTileStore: @unchecked Sendable {
             return nil
         }
         let budget = min(archive.memoryBudgetInBytes, 32 * 1024 * 1024)
+        let source: ModelTileSource
+        if let explicitTemplate {
+            source = ModelTileSource(tileURLTemplate: explicitTemplate,
+                                     settings: archive,
+                                     clearsDiskCache: false)
+        } else if let landmarkArchiveURL = archive.landmarkArchiveURL {
+            source = ModelTileSource(archiveURL: landmarkArchiveURL,
+                                     settings: archive,
+                                     clearsDiskCache: false)
+        } else {
+            return nil
+        }
         return ModelTileStore(device: device,
                               schema: schema,
-                              source: ModelTileSource(archiveURL: landmarkArchiveURL,
-                                                      settings: archive,
-                                                      clearsDiskCache: false),
+                              source: source,
                               costLimitBytes: budget)
     }
 
