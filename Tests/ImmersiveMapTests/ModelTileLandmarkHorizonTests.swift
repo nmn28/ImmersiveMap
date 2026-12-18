@@ -291,19 +291,16 @@ final class ModelTileLandmarkHorizonTests: XCTestCase {
             throw XCTSkip("Compiled Metal library is unavailable")
         }
 
-        let schema = ImmersiveMapSettings.day.mapStyle.schema
         let primaryRequested = Locked<[Tile]>([])
         let horizonRequested = Locked<[Tile]>([])
 
         let primaryStore = ModelTileStore(device: device,
-                                          schema: schema,
                                           costLimitBytes: 1 << 20,
                                           loadTile: { tile in
                                               primaryRequested.withLock { $0.append(tile) }
                                               return .missing
                                           })
         let horizonStore = ModelTileStore(device: device,
-                                          schema: schema,
                                           costLimitBytes: 1 << 20,
                                           loadTile: { tile in
                                               horizonRequested.withLock { $0.append(tile) }

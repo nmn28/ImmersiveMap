@@ -64,8 +64,7 @@ enum RenderGraphFactory {
         let labelPipelines = shared.get(LabelPipelines.self)
         let tileWorkingSetSubsystem = TileWorkingSetSubsystem(tileRenderStore: context.tileRenderStore,
                                                               tileTraceRecorder: context.tileTraceRecorder,
-                                                              terrainDemand: context.groundRelief?.store,
-                                                              buildingsMinimumTileZoom: BuildingCoveragePlanner.minimumDrawZoom(settings: settings))
+                                                              terrainDemand: context.groundRelief?.store)
         let tileProjectionIndexSubsystem = TileProjectionIndexSubsystem(flatTileOriginCalculator: context.flatTileOriginCalculator)
         let baseLabelSubsystem = BaseLabelPrepareSubsystem(baseLabelCache: context.baseLabelCache,
                                                            roadLabelCache: context.roadLabelCache,
@@ -153,18 +152,16 @@ enum RenderGraphFactory {
                                                             shadowMapTextureProvider: shadowMapTextureProvider,
                                                             shadowFallbackTexture: shadows.shadowFallbackTexture,
                                                             groundFlattening: settings.tiles.groundFlattening)
-        let buildingExtrusionSubsystem = BuildingExtrusionRenderSubsystem(extrudedTilePipeline: shared.get(ExtrudedTilePipeline.self),
+        let buildingExtrusionSubsystem = BuildingExtrusionRenderSubsystem(store: context.buildingTileStore,
+                                                                          extrudedTilePipeline: shared.get(ExtrudedTilePipeline.self),
                                                                           extrudedDepthState: depth.scene,
                                                                           extrudedStencilTestState: tileDepth.extrudedSurfaceMask,
                                                                           depthDisabledState: depth.disabled,
                                                                           shadowMapTextureProvider: shadowMapTextureProvider,
-                                                                          shadowFallbackTexture: shadows.shadowFallbackTexture,
-                                                                          extrusion: settings.scene.extrusion,
-                                                                          debugOverlayControls: debugOverlayControls)
+                                                                          shadowFallbackTexture: shadows.shadowFallbackTexture)
         let treeSubsystem = TreeRenderSubsystem(modelStore: context.treeModelStore,
                                                 pipeline: shared.get(TreePipeline.self),
                                                 stencilTestState: tileDepth.extrudedSurfaceMask,
-                                                groundDepthState: depth.ground,
                                                 depthDisabledState: depth.disabled,
                                                 settings: settings.scene.trees,
                                                 riseSeconds: settings.scene.extrusion.riseSeconds)
@@ -217,13 +214,13 @@ enum RenderGraphFactory {
             tileWorkingSetSubsystem,
             tileProjectionIndexSubsystem,
             sceneModelSubsystem,
+            // Before the model tiles, whose models take the height of the
+            // buildings they come in over, and before the labels, which
+            // stand on the roofs (`BuildingFrameState`).
+            buildingExtrusionSubsystem,
             modelTileSubsystem,
             endureRasterOverlaySubsystem,
             endureWorldSubsystem,
-            // Before the labels: the buildings' rise this frame
-            // (`BuildingFrameState.rise`) is the height
-            // of the roofs the labels stand on.
-            buildingExtrusionSubsystem,
             baseLabelSubsystem,
             baseLabelDrawSubsystem,
             roadLabelDrawSubsystem,
@@ -240,9 +237,9 @@ enum RenderGraphFactory {
             // depth wants.
             flatMapSurfaceSubsystem,
             rasterTileSubsystem,
-            // The trees draw in the buildings' layer, from the buildings'
-            // coverage, and their shadow discs in the roads' layer after
-            // the ground's subsystems have drawn the roads.
+            // The trees draw in the buildings' layer, off the buildings'
+            // ground, and their shadows into the ground shadow mask, after
+            // the mask's own subsystem has filled it.
             treeSubsystem,
             // The mountains into the shadow map, beside the buildings.
             reliefShadowCasterSubsystem,

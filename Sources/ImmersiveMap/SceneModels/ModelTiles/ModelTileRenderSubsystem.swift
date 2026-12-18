@@ -32,13 +32,14 @@ import simd
 /// those are wanted too: a model reaches over its tile's edge, and its
 /// shadow further still.
 ///
-/// A drawn tile names the map buildings its models stand in for
-/// (`SceneModelFrameState.replacedBuildings`), and the buildings' drawer
-/// leaves those out of the same frame. A tile not yet loaded names nothing,
-/// and the buildings stand.
+/// The ids of the models of a drawn tile go into the frame
+/// (`SceneModelFrameState.drawnModelIDs`), and the buildings' drawer leaves
+/// out the buildings that name them, in the same frame. The models of a tile
+/// not yet loaded are not there, and their buildings stand.
 ///
 /// Runs after the scene models' subsystem, which starts the frame's scene
-/// model state over. The labels know nothing of the models.
+/// model state over, and after the buildings', whose height the models
+/// coming in over them take. The labels know nothing of the models.
 final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityProvider {
     /// A model tile a frame wants, in one copy of the world: the flat map
     /// repeats in x, and a tile draws in the copy the view is over.
@@ -71,7 +72,8 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
     /// coming up out of the ground (`ExtrusionRise`) over `riseSeconds`
     /// from the frame it is first drawn in: when the camera reaches the
     /// zoom, and when the tile loads later. A tile taking over the ground
-    /// of standing models, another level's, keeps their height.
+    /// of standing models, another level's, or of standing buildings keeps
+    /// their height.
     private var riseSeconds: TimeInterval
     private var rise = ExtrusionRise<WantedTile>()
     /// The level of detail the last frame showed
@@ -80,6 +82,8 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
     /// The tiles the last frame drew, which stay on screen while the
     /// tiles of another level load (`ModelTilePlanner.plan`).
     private var shownTiles: Set<WantedTile> = []
+    /// The models' ids of the meshes last drawn (`modelIDs(of:)`).
+    private var drawnModelIDs: (meshes: Set<ObjectIdentifier>, ids: Set<String>) = ([], [])
 
     /// `store` is nil for a map without a model archive; `horizonStore` is an
     /// optional separate store for long-range `z = 14` landmark tiles.
@@ -121,7 +125,6 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
         // Below the models' zoom the map's base tiles are coarser than
         // every level and want none: nothing is loaded ahead.
         let baseMapZoom = isNearRaised ? frameContext.visibleContent.tileZoomLevel : Int.max
-        frameContext.state[ModelTileFrameState.self].baseMapZoom = baseMapZoom
         let nearWanted: [WantedTile]
         if isNearRaised, let store {
             nearWanted = ModelTilePlanner.tileZoom(of: detail, missingZooms: store.missingZooms).map { zoom in
@@ -187,8 +190,8 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
                 horizonTiles.append(wantedTile.tile)
             }
 
-            let nearResult = store?.meshes(for: nearTiles) ?? (ready: [], pending: [])
-            let horizonResult = horizonStore.meshes(for: horizonTiles)
+            let nearResult = store?.contents(for: nearTiles) ?? (ready: [], pending: [])
+            let horizonResult = horizonStore.contents(for: horizonTiles)
 
             // Counted apart from the scene models' own meshes: a capture
             // waits for both, and an app tells the city's tiles from its own
@@ -215,7 +218,7 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
             for wantedTile in visibleHorizonWanted where seenTiles.insert(wantedTile.tile).inserted {
                 tiles.append(wantedTile.tile)
             }
-            let (ready, pending) = store.meshes(for: tiles)
+            let (ready, pending) = store.contents(for: tiles)
             frameContext.services.diagnostics.setCounter(.modelTiles, value: tiles.count)
             frameContext.services.diagnostics.setCounter(.pendingModelTiles, value: pending.count)
 
@@ -235,14 +238,11 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
                                              return nearPendingTiles.contains(tile) ? .pending : .absent
                                          },
                                          holdIfLoaded: { tile in
-                                             guard let mesh = store?.heldMesh(of: tile) else { return false }
+                                             guard let mesh = store?.heldContents(of: tile) else { return false }
                                              nearMeshesByTile[tile] = mesh
                                              return true
                                          },
                                          shown: shownTiles)
-        // The buildings of these tiles wait for them: a model may stand in
-        // for some of them, and they are left out from their first frame.
-        frameContext.state[ModelTileFrameState.self].pendingTiles = plan.waiting
         // The tiles are in the flat map's space and draw there alone, as
         // the map's buildings do. Below their zoom they draw nothing and
         // stand in for no building: the buildings, if they draw there,
@@ -259,7 +259,14 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
         }
 
         let allDrawn = nearDrawn + horizonDrawn
-        rise.advance(keys: allDrawn, time: time, seconds: riseSeconds, overlaps: Self.overlap)
+        // A model coming in over standing buildings replaces them at their
+        // height, at once.
+        let buildings = frameContext.state[BuildingFrameState.self].standing
+        rise.advance(keys: allDrawn, time: time, seconds: riseSeconds, overlaps: Self.overlap, standingSince: { tile in
+            buildings.lazy
+                .filter { $0.square.worldWrap == tile.worldWrap && $0.square.tile.sharesGround(with: tile.tile) }
+                .map(\.since).min()
+        })
         frameContext.state[ExtrusionRiseFrameState.self].isRising = frameContext.state[ExtrusionRiseFrameState.self].isRising || rise.isAnimating
         guard allDrawn.isEmpty == false else { return }
 
@@ -273,16 +280,20 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
         var state = frameContext.state[SceneModelFrameState.self]
         var namedNearTiles = Set<Tile>()
         var namedLandmarkTiles = Set<Tile>()
+        var drawnMeshesForIDs: [ModelTileMesh] = []
+        var drawnLandmarkOnlyMeshes: [ModelTileMesh] = []
 
         func emitDrawItem(for drawnTile: WantedTile, mesh: ModelTileMesh, landmarksOnly: Bool) {
             if landmarksOnly {
                 guard mesh.landmarkIndexRanges.isEmpty == false else { return }
                 if namedLandmarkTiles.insert(mesh.tile).inserted {
+                    drawnLandmarkOnlyMeshes.append(mesh)
                     state.replacedBuildings.formUnion(byMapTileZoom: mesh.landmarkReplacedBuildingIDs)
                 }
             } else {
                 // Drawn, in view or not: its buildings go.
                 if namedNearTiles.insert(mesh.tile).inserted {
+                    drawnMeshesForIDs.append(mesh)
                     state.replacedBuildings.formUnion(byMapTileZoom: mesh.replacedBuildingIDs)
                 }
             }
@@ -365,6 +376,11 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
             guard let mesh = horizonMeshesByTile[drawnTile.tile] else { continue }
             emitDrawItem(for: drawnTile, mesh: mesh, landmarksOnly: true)
         }
+        var activeModelIDs = modelIDs(of: drawnMeshesForIDs)
+        for mesh in drawnLandmarkOnlyMeshes {
+            activeModelIDs.formUnion(mesh.landmarkModelIDs)
+        }
+        state.drawnModelIDs = activeModelIDs
         state.hasShadowCasters = state.hasShadowCasters || shadowCasterItems.isEmpty == false
         state.hasDrawnModels = state.hasDrawnModels || drawItems.isEmpty == false
         if shadowCasterItems.isEmpty == false, let relief, relief.isActive, state.endureShadowSignature == nil {
@@ -403,6 +419,16 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
         }
         let liftM = ground.metres(atTileUV: uv)
         return (liftM - relief.datumMetres) * relief.strength * relief.worldUnitsPerMetre
+    }
+
+    /// The ids of every model in `meshes`, joined once and kept while the
+    /// same tiles draw.
+    private func modelIDs(of meshes: [ModelTileMesh]) -> Set<String> {
+        let identities = Set(meshes.map(ObjectIdentifier.init))
+        if identities != drawnModelIDs.meshes {
+            drawnModelIDs = (identities, meshes.reduce(into: []) { $0.formUnion($1.modelIDs) })
+        }
+        return drawnModelIDs.ids
     }
 
     /// A tile placed for the frame, lowered while it comes up out of the

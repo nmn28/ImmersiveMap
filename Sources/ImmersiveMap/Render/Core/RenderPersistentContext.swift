@@ -42,8 +42,12 @@ final class RenderPersistentContext {
     /// The models of the model archive, nil for a map without one.
     private(set) var modelTileStore: ModelTileStore?
     /// Separate coarsest-LOD landmark archive store for horizon rendering,
-    /// nil when `ModelArchiveSettings.landmarkArchiveURL` is unset.
+    /// nil when `ModelArchiveSettings.landmarkArchiveURL` and
+    /// `ModelArchiveSettings.landmarkTileURLTemplate` are unset.
     private(set) var horizonModelTileStore: ModelTileStore?
+    /// The map's buildings from zoom 13 on, nil for a map without a source
+    /// of them.
+    private(set) var buildingTileStore: BuildingTileStore?
     /// The ground relief: the terrain the flattened ground rises by and
     /// the state the frames draw it by, nil while the relief is off
     /// (`TileSettings.GroundReliefSettings`).
@@ -129,14 +133,12 @@ final class RenderPersistentContext {
         self.sceneModelSource = sceneModelSource
         self.sceneModelMeshStore = SceneModelMeshStore(device: metal.device)
         self.sceneModelMeshStore.eventSink = eventSink
-        self.modelTileStore = ModelTileStore.make(settings: config,
-                                                  device: metal.device,
-                                                  schema: styleRuntime.schema)
+        self.modelTileStore = ModelTileStore.make(settings: config, device: metal.device)
         self.modelTileStore?.eventSink = eventSink
-        self.horizonModelTileStore = ModelTileStore.makeHorizon(settings: config,
-                                                                device: metal.device,
-                                                                schema: styleRuntime.schema)
+        self.horizonModelTileStore = ModelTileStore.makeHorizon(settings: config, device: metal.device)
         self.horizonModelTileStore?.eventSink = eventSink
+        self.buildingTileStore = BuildingTileStore.make(settings: config, device: metal.device)
+        self.buildingTileStore?.eventSink = eventSink
         self.groundRelief = GroundReliefFrameState.make(settings: config,
                                                         hillshade: config.mapStyle.frameLook.hillshade,
                                                         occlusion: config.mapStyle.frameLook.terrainOcclusion,
@@ -178,20 +180,27 @@ final class RenderPersistentContext {
             prevForPrimary.landmarkArchiveURL = archive.landmarkArchiveURL
             prevForPrimary.landmarkTileURLTemplate = archive.landmarkTileURLTemplate
             if prevForPrimary != archive {
-                modelTileStore = ModelTileStore.make(settings: settings,
-                                                     device: metalContext.device,
-                                                     schema: settings.mapStyle.schema)
+                modelTileStore = ModelTileStore.make(settings: settings, device: metalContext.device)
                 modelTileStore?.eventSink = eventSink
             }
             var prevForHorizon = appliedSettings.modelArchive.withDrawing(of: archive)
             prevForHorizon.archiveURL = archive.archiveURL
             prevForHorizon.modelTileURLTemplate = archive.modelTileURLTemplate
             if prevForHorizon != archive {
-                horizonModelTileStore = ModelTileStore.makeHorizon(settings: settings,
-                                                                   device: metalContext.device,
-                                                                   schema: settings.mapStyle.schema)
+                horizonModelTileStore = ModelTileStore.makeHorizon(settings: settings, device: metalContext.device)
                 horizonModelTileStore?.eventSink = eventSink
             }
+        }
+        // So is another source of the buildings, and another style for
+        // them. Of the same source, the buildings on screen stand until the
+        // new ones are in.
+        if BuildingTileStore.servesAlike(appliedSettings, settings) == false {
+            let eventSink = tileRenderStore.eventSink
+            let keepsSource = appliedSettings.buildingTiles.source == settings.buildingTiles.source
+            buildingTileStore = BuildingTileStore.make(settings: settings,
+                                                       device: metalContext.device,
+                                                       predecessor: keepsSource ? buildingTileStore : nil)
+            buildingTileStore?.eventSink = eventSink
         }
         if Self.preparesTilesAlike(appliedSettings, settings) == false {
             tileRenderStore.reconfigure(styleRuntime: MapStyleRuntime(settings: settings), config: settings)
@@ -202,14 +211,14 @@ final class RenderPersistentContext {
     /// Whether two settings give the tile store the same parser and the
     /// same loader: the style's rules (never its colours), the tiles'
     /// settings, what of the labels the parser bakes, and the scene's
-    /// settings the parser reads (the buildings' zoom, the trees).
+    /// settings the parser reads (the trees', and the zoom they start at).
     static func preparesTilesAlike(_ lhs: ImmersiveMapSettings, _ rhs: ImmersiveMapSettings) -> Bool {
         lhs.mapStyle.preparesTilesAlike(rhs.mapStyle)
             && lhs.tiles == rhs.tiles
             && lhs.labels.language == rhs.labels.language
             && lhs.labels.fallbackPolicy == rhs.labels.fallbackPolicy
             && lhs.labels.isPrepared == rhs.labels.isPrepared
-            && lhs.scene.extrusion == rhs.scene.extrusion
+            && TreeCoveragePlanner.minimumSourceZoom(settings: lhs) == TreeCoveragePlanner.minimumSourceZoom(settings: rhs)
             && lhs.scene.trees == rhs.scene.trees
     }
 

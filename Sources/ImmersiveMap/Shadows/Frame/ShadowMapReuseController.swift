@@ -61,7 +61,7 @@ final class ShadowMapReuseController {
         let tile: ObjectIdentifier
         let placeIn: Tile
         let worldWrap: Int8
-        /// The quarters the tile casts from (`PlaceTile.quarters`): a
+        /// The quarters the tile casts from (`BuildingPlacement.quarters`): a
         /// quarter handed to its child changes the casters.
         var quarters: UInt8 = TileQuarters.all
         /// The step of its rise the tile casts at (`riseStep`), 1 at full
@@ -76,7 +76,7 @@ final class ShadowMapReuseController {
         let textureIdentity: ObjectIdentifier
         let casterKeys: Set<CasterKey>
         let staticModelCasters: Set<StaticModelCasterKey>
-        let hiddenBuildings: ReplacedBuildings
+        let drawnModelIDs: Set<String>
         /// The mountains the window holds (`GroundReliefFrame.shadowSignature`).
         let terrain: GroundReliefFrame.ShadowSignature?
         /// Endure & lifted-caster terrain + caster signature (`SceneModelFrameState.endureShadowSignature`).
@@ -182,11 +182,11 @@ final class ShadowMapReuseController {
                           mayDeferCasterChange: Bool = false) -> Bool {
         let sceneModelState = frameContext.state[SceneModelFrameState.self]
         let buildings = frameContext.state[BuildingFrameState.self]
-        return planShadowRender(casterKeys: Self.casterKeys(drawnPlacements: buildings.drawnPlacements,
-                                                            riseSteps: buildings.drawnRiseSteps),
+        return planShadowRender(casterKeys: Self.casterKeys(standingPlacements: buildings.standingPlacements,
+                                                            riseSteps: buildings.standingRiseSteps),
                                 hasModelCasters: sceneModelState.hasMovingShadowCasters,
                                 staticModelCasters: sceneModelState.staticShadowCasters,
-                                hiddenBuildings: sceneModelState.replacedBuildings,
+                                drawnModelIDs: sceneModelState.drawnModelIDs,
                                 terrain: frameContext.services.groundRelief?.shadowSignature,
                                 endureSignature: sceneModelState.endureShadowSignature,
                                 texture: texture,
@@ -205,7 +205,7 @@ final class ShadowMapReuseController {
     func planShadowRender(casterKeys: Set<CasterKey>,
                           hasModelCasters: Bool,
                           staticModelCasters: Set<StaticModelCasterKey> = [],
-                          hiddenBuildings: ReplacedBuildings = .none,
+                          drawnModelIDs: Set<String> = [],
                           terrain: GroundReliefFrame.ShadowSignature? = nil,
                           endureSignature: EndureShadowSignature? = nil,
                           texture: MTLTexture,
@@ -215,7 +215,7 @@ final class ShadowMapReuseController {
                                     textureIdentity: ObjectIdentifier(texture),
                                     casterKeys: casterKeys,
                                     staticModelCasters: staticModelCasters,
-                                    hiddenBuildings: hiddenBuildings,
+                                    drawnModelIDs: drawnModelIDs,
                                     terrain: terrain,
                                     endureSignature: endureSignature)
         let previous = rendered[slot]
@@ -254,15 +254,15 @@ final class ShadowMapReuseController {
         return true
     }
 
-    /// Every building caster the frame rasterizes: the placements it draws
-    /// buildings for (`BuildingFrameState.drawnPlacements`), each at the
+    /// Every building caster the frame rasterizes: the placements whose
+    /// buildings stand (`BuildingFrameState.standingPlacements`), each at the
     /// step of its rise in `riseSteps`, index-aligned with them (1, full
     /// height, past their end).
     /// The rendered map is reused only while this set is unchanged.
-    static func casterKeys(drawnPlacements: [PlaceTile], riseSteps: [Float] = []) -> Set<CasterKey> {
+    static func casterKeys(standingPlacements: [BuildingPlacement], riseSteps: [Float] = []) -> Set<CasterKey> {
         var keys = Set<CasterKey>()
-        for (index, placement) in drawnPlacements.enumerated() {
-            keys.insert(CasterKey(tile: ObjectIdentifier(placement.metalTile),
+        for (index, placement) in standingPlacements.enumerated() {
+            keys.insert(CasterKey(tile: ObjectIdentifier(placement.buildingTile),
                                   placeIn: placement.placeIn.tile,
                                   worldWrap: placement.placeIn.worldWrap,
                                   quarters: placement.quarters,

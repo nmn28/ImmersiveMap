@@ -241,11 +241,12 @@ struct SceneModelFrameState {
     var staticShadowCasters: Set<StaticModelCasterKey> = []
     /// Endure & lifted-caster shadow reuse signature (`relief.version + datumMetres + strength`).
     var endureShadowSignature: EndureShadowSignature? = nil
-    /// The map's own buildings this frame leaves out (`TileBuildingRange`):
-    /// a model drawn this frame stands in for each, and lists its
-    /// building's outline and parts one by one. A building is named only
-    /// once its model is loaded and shown, so there is never a frame with
-    /// neither.
+    /// The ids of the models of the model archive the frame draws. A
+    /// building that names one (`BuildingTile.modelRanges`) is left out of
+    /// the same frame, its shadow too. A model is here only once it is
+    /// loaded and shown, so there is never a frame with neither.
+    var drawnModelIDs: Set<String> = []
+    /// App-hidden OSM IDs, procedural covered tiles, and archive-replaced OSM IDs.
     var replacedBuildings = ReplacedBuildings.none
     /// At least one model draws in the world pass this frame.
     var hasDrawnModels: Bool
@@ -264,40 +265,5 @@ struct SceneModelFrameState {
 extension SceneModelFrameState: FrameState {
     init() {
         self = .empty
-    }
-}
-
-/// What the model tiles tell the frame (`FrameStateBoard`), set in `update`
-/// by `ModelTileRenderSubsystem`.
-struct ModelTileFrameState: FrameState {
-    /// The model tiles still on their way this frame with nothing drawn in
-    /// their place, each of the zoom of its level of detail
-    /// (`ModelTileDetail.tileZoom`): the buildings under them wait, so the
-    /// ones a model stands in for are left out from their first frame
-    /// instead of standing until the model comes. A tile whose ground
-    /// another level's tiles draw meanwhile is not here: those models have
-    /// the buildings out already.
-    var pendingTiles: Set<Tile> = []
-    /// The zoom of the frame's finest map tiles
-    /// (`VisibleContentState.tileZoomLevel`), `Int.max` while the models are
-    /// not raised: a map tile of it stands for its ground at the finer
-    /// levels' zooms too.
-    var baseMapZoom: Int = .max
-
-    /// Whether a model tile over a map tile's ground is still on its way:
-    /// the one the map tile lies in, of any level of detail, or, for a map
-    /// tile of the frame's base zoom, one of the finer model tiles
-    /// under it, which that map tile asked for (`wantedTiles`). Any other
-    /// map tile coarser than the model tile does not wait for it, as a map
-    /// tile coarser than every level never did.
-    func isPending(over mapTile: Tile) -> Bool {
-        guard pendingTiles.isEmpty == false else { return false }
-        if mapTile.z >= baseMapZoom,
-           pendingTiles.contains(where: { $0.z > mapTile.z && $0.findParentTile(atZoom: mapTile.z) == mapTile }) {
-            return true
-        }
-        return ModelTileDetail.allCases.contains { detail in
-            mapTile.findParentTile(atZoom: detail.tileZoom).map(pendingTiles.contains) ?? false
-        }
     }
 }

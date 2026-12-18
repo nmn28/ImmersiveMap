@@ -44,9 +44,13 @@ final class ModelTileMesh: @unchecked Sendable {
     /// Coalesced index ranges of Endure landmark models (`id.hasPrefix("lmk_")`)
     /// in `indexBuffer`.
     let landmarkIndexRanges: [Range<Int>]
-    /// The tile feature ids of the map buildings the tile's models stand
-    /// in for, the ones the map's schema can name, by the zoom of the map
-    /// tiles each list is for.
+    /// The ids of the tile's models: a building tile names the model that
+    /// stands in for a building by its id.
+    let modelIDs: Set<String>
+    /// The ids of landmark models (`id.hasPrefix("lmk_")`) in this tile.
+    let landmarkModelIDs: Set<String>
+    /// The tile feature ids (or raw OSM ids when no schema is supplied) of the
+    /// map buildings the tile's models stand in for, by map tile zoom.
     let replacedBuildingIDs: [Int: Set<UInt64>]
     /// The tile feature ids replaced exclusively by landmark models in this
     /// tile, keyed by map tile zoom (used when the tile draws in
@@ -215,8 +219,7 @@ final class ModelTileMesh: @unchecked Sendable {
     static let fileLoadTimeout: TimeInterval = 15
 
     /// Puts a decoded tile on the GPU and checks its geometry there.
-    /// `data` is the bytes `contents` was decoded from. `schema` names the
-    /// tile features of the replaced buildings.
+    /// `data` is the bytes `contents` was decoded from.
     ///
     /// A tile from the disk cache comes with its file (`fileURL`): the
     /// vertex, index and texture blocks lie in it uncompressed and aligned,
@@ -231,7 +234,7 @@ final class ModelTileMesh: @unchecked Sendable {
                      data: Data,
                      fileURL: URL?,
                      device: MTLDevice,
-                     schema: any ImmersiveMapTileSchema) async throws -> ModelTileMesh {
+                     schema: (any ImmersiveMapTileSchema)? = nil) async throws -> ModelTileMesh {
         guard let pixelFormat = Self.pixelFormat(blockEdge: contents.texture.blockEdge) else {
             throw ModelTileFormatError.malformed("the engine has no pixel format for ASTC \(contents.texture.blockEdge)x\(contents.texture.blockEdge)")
         }
@@ -326,7 +329,7 @@ final class ModelTileMesh: @unchecked Sendable {
                  indexBuffer: MTLBuffer,
                  modelIdBuffer: MTLBuffer,
                  texture: MTLTexture,
-                 schema: any ImmersiveMapTileSchema) {
+                 schema: (any ImmersiveMapTileSchema)?) {
         self.tile = contents.tile
         self.vertexBuffer = vertexBuffer
         self.indexBuffer = indexBuffer
@@ -341,15 +344,29 @@ final class ModelTileMesh: @unchecked Sendable {
         self.boundsMaximum = contents.boundsMaximum
         self.pickableModels = Self.makePickableModels(from: contents.models)
         self.positionMatrix = contents.positionMatrix
+        self.modelIDs = Set(contents.models.map(\.id))
+        self.landmarkModelIDs = Set(contents.models.filter { Self.isLandmarkModelID($0.id) }.map(\.id))
         var replaced: [Int: Set<UInt64>] = [:]
         var landmarkReplaced: [Int: Set<UInt64>] = [:]
         for model in contents.models {
             let isLandmark = Self.isLandmarkModelID(model.id)
             for entry in model.replacedBuildings {
-                if let featureID = schema.tileFeatureID(of: ImmersiveMapOSMElement(entry.element)) {
-                    replaced[entry.mapTileZoom, default: []].insert(featureID)
+                let idValue: UInt64?
+                if let schema {
+                    let osmElement: ImmersiveMapOSMElement
+                    switch entry.element {
+                    case .node(let id): osmElement = .node(id)
+                    case .way(let id): osmElement = .way(id)
+                    case .relation(let id): osmElement = .relation(id)
+                    }
+                    idValue = schema.tileFeatureID(of: osmElement)
+                } else {
+                    idValue = entry.element.id != 0 ? entry.element.id : nil
+                }
+                if let idValue {
+                    replaced[entry.mapTileZoom, default: []].insert(idValue)
                     if isLandmark {
-                        landmarkReplaced[entry.mapTileZoom, default: []].insert(featureID)
+                        landmarkReplaced[entry.mapTileZoom, default: []].insert(idValue)
                     }
                 }
             }

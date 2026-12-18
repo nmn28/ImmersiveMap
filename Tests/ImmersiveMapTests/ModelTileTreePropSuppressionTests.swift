@@ -161,7 +161,7 @@ final class ModelTileTreePropSuppressionTests: XCTestCase {
         let queue = try XCTUnwrap(device.makeCommandQueue())
 
         // Load real built-in broadleaf tree mesh from package resources.
-        let treeURL = try XCTUnwrap(bundle.url(forResource: TreeModelStore.resourceName,
+        let treeURL = try XCTUnwrap(bundle.url(forResource: ImmersiveMapTreeKind.broadleaf.resourceName,
                                                withExtension: TreeModelStore.resourceExtension))
         let treeData = try Data(contentsOf: treeURL)
         let treeContents = try TreeModelContents.read(treeData)
@@ -209,10 +209,15 @@ final class ModelTileTreePropSuppressionTests: XCTestCase {
             options: .storageModeShared
         ))
         var tileBuffers = try TileBuffersFixtures.makeEmptyTileBuffers()
-        tileBuffers.trees = TileBufferView(buffer: instBuffer, offset: 0, count: instances.count)
+        let treeView = TileBufferView(buffer: instBuffer, offset: 0, count: instances.count)
+        tileBuffers.trees = treeView
         let metalTile = MetalTile(tile: tile, tileBuffers: tileBuffers)
         let placeTile = PlaceTile(metalTile: metalTile, placeIn: VisibleTile(tile: tile, worldWrap: 0))
-        let drawItem = TreeDrawer.Item(placement: placeTile, instanceRanges: [0..<instances.count], riseScale: 1.0)
+        let drawItem = TreeDrawer.Item(placement: placeTile,
+                                       stands: [TreeZones.Stand(kind: .broadleaf, share: .all)],
+                                       instances: treeView,
+                                       instanceRanges: [0..<instances.count],
+                                       riseScale: 1.0)
 
         // Archive model footprint covering Tree 0 (1400..2200, 1600..2400) and excluding Tree 1 (2700, 2000).
         var footprints = ArchiveModelFootprintIndex.empty
@@ -258,7 +263,8 @@ final class ModelTileTreePropSuppressionTests: XCTestCase {
         depthTexDesc.storageMode = .private
         let depthTex = try XCTUnwrap(device.makeTexture(descriptor: depthTexDesc))
 
-        let palette = ImmersiveMapSettings.day.mapStyle.frameLook.treePalette
+        let palette = ImmersiveMapSettings.day.mapStyle.frameLook.treePalettes[ImmersiveMapTreeKind.broadleaf.rawValue]
+        let species = [TreeDrawer.Species(kind: .broadleaf, mesh: treeMesh, palette: palette)]
 
         func renderTrees(suppressionFootprints: ArchiveModelFootprintIndex) throws -> [UInt8] {
             let cmdBuf = try XCTUnwrap(queue.makeCommandBuffer())
@@ -281,9 +287,8 @@ final class ModelTileTreePropSuppressionTests: XCTestCase {
             TreeDrawer.draw(renderEncoder: enc,
                             cameraUniform: cameraUniform,
                             items: [drawItem],
-                            mesh: treeMesh,
+                            species: species,
                             level: 0,
-                            palette: palette,
                             zoom: 16.0,
                             flatRenderState: flatState,
                             lightDirection: SIMD3<Float>(0.3, 0.4, 0.85),
