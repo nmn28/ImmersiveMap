@@ -347,11 +347,13 @@ final class Endure2DTests: XCTestCase {
         assertColor(lightTheme.layers.roads.motorway, hex: 0xffffff)
         assertColor(lightTheme.layers.roads.minor, hex: 0xebebeb)
 
-        // Dark exact hex verification: earth #1f1f1f, water #31353f, park #192a24, buildings #111111, roads #474747/#3d3d3d
+        // Dark exact hex verification: earth #1a1d24, water #243447, grass/park #223b2c, buildings #111111, roads #474747/#3d3d3d
         let darkTheme = try XCTUnwrap(try EndureMapStylePreset.dark.makeSettings().mapStyle.basemapTheme)
-        assertColor(darkTheme.layers.land, hex: 0x1f1f1f)
-        assertColor(darkTheme.layers.water, hex: 0x31353f)
-        assertColor(darkTheme.layers.grass, hex: 0x192a24)
+        assertColor(darkTheme.layers.land, hex: 0x1a1d24)
+        assertColor(darkTheme.layers.water, hex: 0x243447)
+        assertColor(darkTheme.layers.grass, hex: 0x223b2c)
+        assertColor(darkTheme.layers.roads.marking, hex: 0x7c8290)
+        assertColor(darkTheme.layers.roads.rail, hex: 0x525866)
         assertColor(darkTheme.features.buildingFillColor, hex: 0x111111)
         assertColor(darkTheme.layers.roads.motorway, hex: 0x474747)
         assertColor(darkTheme.layers.roads.minor, hex: 0x3d3d3d)

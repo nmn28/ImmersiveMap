@@ -110,9 +110,10 @@ vertex EndureWaterVertexOut endureWaterVertex(EndureWaterVertexIn in [[stage_in]
         float2 texUV = relief.subrect.xy + tileUV * relief.subrect.z;
         float rawM = reliefHeights.sample(reliefSampler, texUV, level(0.0)).r;
         int wMat = int(in.materialId + 0.5);
+        bool isWaterOrPoolTrim = (wMat == 16 || wMat == 17 || wMat == 39 || wMat == 40 || wMat == 41 || wMat == 43 || wMat == 44);
         bool isOcean = (wMat == 40 || wMat == 41);
         float groundM = isOcean ? max(rawM, 0.0) : rawM;
-        float clearanceM = isOcean ? 0.58 : 0.30;
+        float clearanceM = isWaterOrPoolTrim ? (isOcean ? 0.58 : 0.30) : 0.04;
         float tileU = relief.frame.w > 0.0 ? relief.frame.w : tile.modelToWorld[0].x;
         liftWorldZ = (groundM - relief.frame.y) * relief.frame.z * relief.frame.x + clearanceM * tileU;
         wp.z += liftWorldZ;
@@ -150,22 +151,74 @@ fragment float4 endureWaterFragment(EndureWaterVertexOut in [[stage_in]],
     bool isRiver = (wMat == 39);
     bool isOcean = (wMat == 40 || wMat == 41);
     bool isDynamic = (wMat == 41);
+    bool isWater = (wMat == 16 || isPool || isRiver || isOcean);
 
-    // PoolCoping (43): matte architectural stone; PoolTile (44): matte ceramic tile.
-    // Rendered as solid matte surfaces without wave ripples, refraction, Fresnel reflection, or ice.
-    if (wMat == 43 || wMat == 44) {
+    // Non-water matte surfaces: PoolCoping (43), PoolTile (44), Grass (8), Park (9),
+    // Scrub (12), Sidewalk (18), Kerb (19), MarkingWhite (21), MarkingYellow (22),
+    // Garden (45), Flowerbed (46), Plaza (47).
+    if (!isWater) {
         float3 n = normalize(in.baseNormal);
         float ndotl = max(dot(n, sDir), 0.0);
         float hemi = 0.5 + 0.5 * n.y;
         float sunVis = smoothstep(-0.05, 0.08, sDir.y) * (1.0 - uNight);
+        float snowDepthMat = clamp(env.fogParams.y, 0.0, 1.0);
+        float wetnessMat = clamp(env.fogParams.z, 0.0, 1.0);
 
         float3 ambient = env.ambientColorAndHour.rgb * mix(0.78, 1.05, hemi);
         float3 direct = env.sunColorAndDusk.rgb * ndotl * sunVis * 0.72;
-        float3 dayLit = in.baseColor * (ambient + direct);
-        float3 nightAmbient = max(ambient * 0.65,
-                                  mix(float3(0.18, 0.22, 0.32), float3(0.28, 0.34, 0.46), hemi));
-        float3 nightLit = in.baseColor * nightAmbient;
-        float3 lit = mix(dayLit, nightLit, uNight);
+        float3 lit;
+
+        if (wMat == 43 || wMat == 44) {
+            // PoolCoping (43) & PoolTile (44): unchanged architectural pool trim shading.
+            float3 dayLit = in.baseColor * (ambient + direct);
+            float3 nightAmbient = max(ambient * 0.65,
+                                      mix(float3(0.18, 0.22, 0.32), float3(0.28, 0.34, 0.46), hemi));
+            float3 nightLit = in.baseColor * nightAmbient;
+            lit = mix(dayLit, nightLit, uNight);
+        } else if (wMat == 21 || wMat == 22) {
+            // Crisp road paint markings: MarkingWhite (21) & MarkingYellow (22).
+            float3 albedo = in.baseColor * (1.0 - 0.08 * wetnessMat);
+            float3 dayLit = albedo * (ambient + direct);
+            float3 nightTint = (wMat == 21) ? float3(0.46, 0.48, 0.54) : float3(0.50, 0.46, 0.34);
+            float3 nightLit = albedo * nightTint;
+            lit = mix(dayLit, nightLit, uNight);
+        } else if (wMat == 18 || wMat == 19) {
+            // Sidewalk (18) & 15cm Kerb (19): warm stone by day, distinct readable slate-stone at night.
+            float upMask = smoothstep(0.45, 0.85, n.y);
+            float snowFactor = clamp(snowDepthMat * upMask * 0.75, 0.0, 0.70);
+            float3 albedo = mix(in.baseColor, float3(0.92, 0.95, 0.98), snowFactor)
+                * (1.0 - 0.14 * wetnessMat * (1.0 - snowFactor));
+            float3 dayLit = albedo * (ambient + direct);
+            float kerbLift = (wMat == 19) ? 1.12 : 1.0;
+            float3 nightLit = albedo * float3(0.24, 0.26, 0.30) * kerbLift * (0.88 + 0.12 * max(n.y, 0.0));
+            lit = mix(dayLit, nightLit, uNight);
+        } else {
+            // Ground-detail landcover fills: Grass (8), Park (9), Scrub (12),
+            // Garden (45), Flowerbed (46), Plaza (47).
+            float upMask = smoothstep(0.45, 0.85, n.y);
+            float snowFactor = clamp(snowDepthMat * upMask * 0.85, 0.0, 0.80);
+            float3 dayAlbedo = mix(in.baseColor, float3(0.92, 0.95, 0.98), snowFactor)
+                * (1.0 - 0.12 * wetnessMat * (1.0 - snowFactor));
+            float3 dayLit = dayAlbedo * (ambient + direct);
+
+            float3 nightTarget = float3(42.0, 45.0, 53.0) / 255.0; // Plaza (47) #2a2d35 default
+            if (wMat == 8) {
+                nightTarget = float3(31.0, 58.0, 42.0) / 255.0; // Grass #1f3a2a
+            } else if (wMat == 9) {
+                nightTarget = float3(28.0, 52.0, 38.0) / 255.0; // Park #1c3426
+            } else if (wMat == 12) {
+                nightTarget = float3(33.0, 51.0, 37.0) / 255.0; // Scrub #213325
+            } else if (wMat == 45) {
+                nightTarget = float3(34.0, 66.0, 45.0) / 255.0; // Garden #22422d
+            } else if (wMat == 46) {
+                nightTarget = float3(60.0, 43.0, 44.0) / 255.0; // Flowerbed #3c2b2c
+            } else if (wMat == 47) {
+                nightTarget = float3(42.0, 45.0, 53.0) / 255.0; // Plaza #2a2d35
+            }
+            float3 nightLit = nightTarget * (0.92 + 0.08 * hemi);
+            nightLit = mix(nightLit, float3(0.24, 0.29, 0.38), snowFactor * 0.65);
+            lit = mix(dayLit, nightLit, uNight);
+        }
 
         float shadowFactor = sampleShadowFactor(shadow, shadowMap, in.worldPos, float3(0.0, 0.0, 1.0));
         float3 shadowTint = shadowColorMultiplier(shadow, shadowFactor);

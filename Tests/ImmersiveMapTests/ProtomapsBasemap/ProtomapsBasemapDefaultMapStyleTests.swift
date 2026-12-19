@@ -165,7 +165,7 @@ final class ProtomapsBasemapDefaultMapStyleTests: XCTestCase {
                 return XCTFail("\(kind) is a fill")
             }
             XCTAssertTrue(fill.drawsAmongGroundLines, "\(kind) draws with the lines it covers")
-            XCTAssertEqual(deck.color(in: style), style.theme.layers.land.streets, "\(kind)")
+            XCTAssertEqual(deck.color(in: style), ProtomapsBasemapColor.plazaTone(style.theme.layers.land.streets), "\(kind)")
             XCTAssertEqual(makeStyle(style, layerName: "landuse", kind: kind, zoom: 10).key, deck.key,
                            "\(kind) draws on the coarser tiles too")
         }

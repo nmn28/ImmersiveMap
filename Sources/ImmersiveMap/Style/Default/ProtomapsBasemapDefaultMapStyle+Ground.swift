@@ -316,11 +316,10 @@ extension ProtomapsBasemapDefaultMapStyle {
             // The basemap ships a bridge's deck (`man_made=bridge`) as a
             // `pedestrian` area, the same kind as a paved square. The deck
             // lies over the river, so it draws above the water, its
-            // waterway lines and the ferry routes, in the land tone, under
-            // the roads it carries. A square on land in the land tone reads
-            // as the ground it is.
+            // waterway lines and the ferry routes, in a subtle paved plaza
+            // tone distinct from bare land, under the roads it carries.
             return .fill(FillStyle(key: Self.bridgeDeckKey,
-                                   color: color(.land),
+                                   color: color(.pedestrian),
                                    drawsAmongGroundLines: true))
         default:
             // Everything else the basemap ships (retail, construction, a

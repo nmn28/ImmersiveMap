@@ -29,6 +29,8 @@ enum ProtomapsBasemapColor: Hashable, Sendable {
     case aeroway
     /// The faint green of a protected area over the land.
     case protectedArea
+    /// A paved pedestrian plaza, square, or bridge deck distinct from raw land.
+    case pedestrian
     /// A class of the raster-derived land cover, blended toward the grass
     /// by a step of `vegetationBlendAmounts`.
     case vegetation(Vegetation, step: Int)
@@ -246,7 +248,7 @@ enum ProtomapsBasemapColor: Hashable, Sendable {
     static let all: [ProtomapsBasemapColor] = {
         var colors: [ProtomapsBasemapColor] = [
             .land, .water, .waterTunnel, .sand, .ice, .residential, .industrial,
-            .wood, .grass, .farmland, .wetland, .aeroway, .protectedArea
+            .wood, .grass, .farmland, .wetland, .aeroway, .protectedArea, .pedestrian
         ]
         for vegetation in Vegetation.allCases {
             for step in vegetationBlendAmounts.indices {
@@ -338,6 +340,7 @@ enum ProtomapsBasemapColor: Hashable, Sendable {
         case .wetland: return plain(layers.wetland)
         case .aeroway: return plain(layers.aeroway)
         case .protectedArea: return blended(layers.land, 0.25)
+        case .pedestrian: return plain(layers.land.map(Self.plazaTone))
         case .vegetation(let vegetation, let step):
             let amount = Self.vegetationBlendAmounts[min(max(step, 0), Self.vegetationBlendAmounts.count - 1)]
             switch vegetation {
@@ -399,6 +402,23 @@ enum ProtomapsBasemapColor: Hashable, Sendable {
     /// `color` at the tunnel opacity, under its own alpha.
     static func tunnelTone(_ color: SIMD4<Float>) -> SIMD4<Float> {
         SIMD4<Float>(color.x, color.y, color.z, color.w * ProtomapsBasemapDefaultMapStyle.tunnelFillOpacity)
+    }
+
+    /// Subtle paved plaza tone derived from `land` so pedestrian squares read distinctly
+    /// from bare land in both light and dark themes.
+    static func plazaTone(_ land: SIMD4<Float>) -> SIMD4<Float> {
+        let luma = 0.2126 * land.x + 0.7152 * land.y + 0.0722 * land.z
+        if luma < 0.35 {
+            return SIMD4<Float>(min(land.x + 0.058, 1.0),
+                                min(land.y + 0.058, 1.0),
+                                min(land.z + 0.066, 1.0),
+                                land.w)
+        } else {
+            return SIMD4<Float>(max(land.x - 0.045, 0.0),
+                                max(land.y - 0.048, 0.0),
+                                max(land.z - 0.055, 0.0),
+                                land.w)
+        }
     }
 
     /// The border tone softened toward white by `amount`, at `alpha` of

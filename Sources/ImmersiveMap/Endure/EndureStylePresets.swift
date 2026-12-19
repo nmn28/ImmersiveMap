@@ -227,7 +227,7 @@ private struct EndureStylePalette {
                 roadMinor: rgba(0xebebeb),
                 roadPath: rgba(0xd8d5cf),
                 rail: rgba(0xb5b2ac),
-                roadMarking: rgba(0xd0cdc7),
+                roadMarking: rgba(0xc6ccd6),
                 labelPrimary: rgb(0x2b2b2b),
                 labelSecondary: rgb(0x555555),
                 labelHalo: rgb(0xfaf8f5),
@@ -237,27 +237,27 @@ private struct EndureStylePalette {
             )
 
         case .dark:
-            // Verified MapLibre Protomaps dark palette:
-            // earth #1f1f1f, water #31353f, park #192a24, buildings #111111, roads #474747/#3d3d3d
+            // Verified MapLibre Protomaps dark palette with distinct nocturnal landcover & markings:
+            // earth #1a1d24, water #243447, park/grass #223b2c, wood #1b3025, markings #7c8290
             return EndureStylePalette(
-                earth: rgba(0x1f1f1f),
-                water: rgba(0x31353f),
-                park: rgba(0x192a24),
-                wood: rgba(0x16241f),
-                farmland: rgba(0x1e2620),
+                earth: rgba(0x1a1d24),
+                water: rgba(0x243447),
+                park: rgba(0x223b2c),
+                wood: rgba(0x1b3025),
+                farmland: rgba(0x233426),
                 ice: rgba(0x2c323b),
-                sand: rgba(0x292620),
-                wetland: rgba(0x1c2b29),
-                residential: rgba(0x232323),
-                industrial: rgba(0x252525),
-                boundary: rgba(0x525252),
+                sand: rgba(0x32302a),
+                wetland: rgba(0x1c3631),
+                residential: rgba(0x1f222a),
+                industrial: rgba(0x23262f),
+                boundary: rgba(0x5b6374),
                 aeroway: rgba(0x2a2a2a),
                 buildings: rgba(0x111111),
                 roadMajor: rgba(0x474747),
                 roadMinor: rgba(0x3d3d3d),
                 roadPath: rgba(0x303030),
-                rail: rgba(0x555555),
-                roadMarking: rgba(0x5a5a5a),
+                rail: rgba(0x525866),
+                roadMarking: rgba(0x7c8290),
                 labelPrimary: rgb(0xe5e5e5),
                 labelSecondary: rgb(0xa8a8a8),
                 labelHalo: rgb(0x141414),

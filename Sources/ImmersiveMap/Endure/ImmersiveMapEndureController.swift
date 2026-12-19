@@ -50,7 +50,45 @@ struct EndureWaterTilePayload: Sendable {
     let indices: Data
     let bodyTypes: [String]
     let isDynamic: Bool
+    let hasAnimatedWater: Bool
     let revision: UInt64
+
+    init(key: String,
+         originLat: Double,
+         originLng: Double,
+         vertices: Data,
+         indices: Data,
+         bodyTypes: [String],
+         isDynamic: Bool,
+         hasAnimatedWater: Bool = true,
+         revision: UInt64) {
+        self.key = key
+        self.originLat = originLat
+        self.originLng = originLng
+        self.vertices = vertices
+        self.indices = indices
+        self.bodyTypes = bodyTypes
+        self.isDynamic = isDynamic
+        self.hasAnimatedWater = hasAnimatedWater
+        self.revision = revision
+    }
+}
+
+private func endureWaterTileHasAnimatedWater(vertices: Data, isDynamic: Bool) -> Bool {
+    if isDynamic { return true }
+    let stride = MemoryLayout<Float>.stride * 10
+    guard vertices.count >= stride else { return false }
+    return vertices.withUnsafeBytes { raw in
+        let count = raw.count / stride
+        for i in 0 ..< count {
+            let matFloat = raw.loadUnaligned(fromByteOffset: i * stride + 36, as: Float.self)
+            let matId = Int(max(matFloat, 0.0) + 0.5)
+            if matId == 16 || matId == 17 || matId == 39 || matId == 40 || matId == 41 {
+                return true
+            }
+        }
+        return false
+    }
 }
 
 struct EndureInstancedAssetPayload: Sendable {
@@ -188,7 +226,7 @@ struct EndureWorldSnapshot: Sendable {
     var hasAmbientAnimatedEffects: Bool {
         weather.needsContinuousRendering
             || environment.cloudCover > 0.01
-            || waterTiles.isEmpty == false
+            || waterTiles.values.contains(where: \.hasAnimatedWater)
             || instancedBatches.values.contains(where: { $0.instances.contains(where: \.hasWindFlex) })
     }
 
@@ -351,7 +389,7 @@ private final class EndureControllerStateBox: @unchecked Sendable {
     }
 
     private var hasAmbientEffectsLocked: Bool {
-        waterTiles.isEmpty == false
+        waterTiles.values.contains(where: \.hasAnimatedWater)
             || weather.needsContinuousRendering
             || environment.cloudCover > 0.01
             || hasWindBatchesLocked
@@ -367,7 +405,7 @@ private final class EndureControllerStateBox: @unchecked Sendable {
     func setEnvironment(_ settings: EndureEnvironmentSettings) -> EndureRenderPacingDemand {
         lock.withLock {
             environment = settings
-            if settings.highlightSeed >= 0 {
+            if settings.highlightSeed >= 0 || settings.highlightSeed < -1.5 {
                 highlightedBuildingSeed = settings.highlightSeed
             }
             snapshotVersion &+= 1
@@ -476,6 +514,7 @@ private final class EndureControllerStateBox: @unchecked Sendable {
                     indices: indices,
                     bodyTypes: bodyTypes,
                     isDynamic: isDynamic,
+                    hasAnimatedWater: endureWaterTileHasAnimatedWater(vertices: vertices, isDynamic: isDynamic),
                     revision: revisionCounter
                 )
             }

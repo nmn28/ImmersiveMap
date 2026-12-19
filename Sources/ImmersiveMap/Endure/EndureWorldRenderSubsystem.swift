@@ -384,7 +384,9 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
 
         currentEnvUniforms = snapshot.environment.makeUniforms(
             frameTimeSeconds: Float(frameContext.time),
-            highlightSeedOverride: snapshot.highlightedBuildingSeed >= 0 ? snapshot.highlightedBuildingSeed : nil,
+            highlightSeedOverride: (snapshot.highlightedBuildingSeed >= 0 || snapshot.highlightedBuildingSeed < -1.5)
+                ? snapshot.highlightedBuildingSeed
+                : nil,
             weatherOverride: snapshot.weather
         )
 
