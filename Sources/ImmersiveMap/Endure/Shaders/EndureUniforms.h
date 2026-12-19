@@ -150,34 +150,51 @@ static inline bool checkAvatarCutout(float4 fragPos, float4 avatarCutout) {
     return false;
 }
 
-/// Deterministic 2D -> 1D hash for procedural window lighting and micro-variation.
+/// Deterministic 2D -> 1D hash for procedural window lighting and micro-variation
+/// (matches `endure-common.wgsl` `facadeHash21` 1:1).
 static inline float facadeHash21(float2 p) {
-    p = fract(p * float2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
+    float3 p3 = fract(float3(p.x, p.y, p.x) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
 }
 
-/// Evaluates analytic physical sky color along view/reflection direction `dir` (+Y up).
+/// Evaluates analytic physical sky color along view/reflection direction `dir` (+Y up),
+/// matching `endure-common.wgsl` `evalPhysicalSky`.
 static inline float3 evalPhysicalSky(float3 dir, float3 sunDir, float night, float dusk) {
     float3 d = normalize(dir);
     float3 s = normalize(sunDir);
-    float up = clamp(d.y, 0.0, 1.0);
-    float hPow = pow(1.0 - up, 3.0);
+    float elev = clamp(d.y, 0.0, 1.0);
+    float sunDot = max(dot(d, s), 0.0);
 
-    float sunset = clamp(max(dusk, (1.0 - smoothstep(-0.04, 0.28, s.y)) * smoothstep(-0.18, 0.02, s.y)), 0.0, 1.0);
-    float3 dayZen = mix(float3(0.16, 0.42, 0.84), float3(0.16, 0.25, 0.50), sunset * 0.75);
-    float3 dayHor = mix(float3(0.72, 0.85, 0.96), float3(0.98, 0.52, 0.24), sunset * 0.85);
-    float3 daySky = mix(dayZen, dayHor, hPow);
-    float3 nightSky = mix(float3(0.02, 0.04, 0.09), float3(0.06, 0.09, 0.16), hPow);
-    float3 sky = mix(daySky, nightSky, clamp(night, 0.0, 1.0));
+    // Day sky: crisp Rayleigh zenith to pale horizon.
+    float3 dayZenith = float3(0.18, 0.42, 0.78);
+    float3 dayHorizon = float3(0.68, 0.80, 0.92);
+    float3 daySky = mix(dayHorizon, dayZenith, pow(elev, 0.55));
 
-    // Henyey-Greenstein Mie forward scatter around the sun
-    float cosT = clamp(dot(d, s), -1.0, 1.0);
-    float g = 0.78;
-    float mie = (1.0 - g * g) / (4.0 * 3.14159265 * pow(max(1.0 + g * g - 2.0 * g * cosT, 0.001), 1.5));
-    float sunVis = smoothstep(-0.05, 0.08, s.y) * (1.0 - clamp(night, 0.0, 1.0));
-    float3 sunTint = mix(float3(1.0, 0.96, 0.88), float3(1.0, 0.58, 0.28), sunset);
-    sky += sunTint * (mie * 0.065) * sunVis;
+    // Golden-hour / dusk sky: warm amber band along horizon & sun azimuth.
+    float3 duskZenith = float3(0.14, 0.19, 0.38);
+    float3 duskHorizon = float3(0.95, 0.52, 0.28);
+    float3 duskSky = mix(duskHorizon, duskZenith, pow(elev, 0.48));
+
+    // Night sky: deep navy zenith to slate-blue horizon.
+    float3 nightZenith = float3(0.015, 0.025, 0.065);
+    float3 nightHorizon = float3(0.06, 0.09, 0.16);
+    float3 nightSky = mix(nightHorizon, nightZenith, pow(elev, 0.60));
+
+    float3 sky = mix(daySky, duskSky, clamp(dusk, 0.0, 1.0));
+    sky = mix(sky, nightSky, clamp(night, 0.0, 1.0));
+
+    // Mie forward scattering halo & solar disc (suppressed at night).
+    float dayMask = 1.0 - clamp(night, 0.0, 1.0);
+    float3 haloColor = mix(float3(1.0, 0.94, 0.82), float3(1.0, 0.56, 0.24), clamp(dusk, 0.0, 1.0));
+    float mieHalo = pow(sunDot, 12.0) * 0.35 + pow(sunDot, 128.0) * 1.4;
+    sky += haloColor * mieHalo * dayMask;
+
+    // Subtle moon glow when night.
+    float3 moonDir = normalize(float3(-s.x, max(abs(s.y), 0.35), -s.z));
+    float moonGlow = pow(max(dot(d, moonDir), 0.0), 48.0);
+    sky += float3(0.32, 0.42, 0.60) * moonGlow * 0.25 * clamp(night, 0.0, 1.0);
+
     return sky;
 }
 

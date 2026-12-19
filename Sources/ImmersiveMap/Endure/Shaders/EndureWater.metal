@@ -156,74 +156,87 @@ fragment float4 endureWaterFragment(EndureWaterVertexOut in [[stage_in]],
     // Non-water matte surfaces: PoolCoping (43), PoolTile (44), Grass (8), Park (9),
     // Scrub (12), Sidewalk (18), Kerb (19), MarkingWhite (21), MarkingYellow (22),
     // Garden (45), Flowerbed (46), Plaza (47).
+    // Matches `endure-water.wgsl:180-266` in linear space (vertex `baseColor` is linear RGB)
+    // followed by `endureLinearToSRGB` and fog.
     if (!isWater) {
         float3 n = normalize(in.baseNormal);
+        float3 albedo = in.baseColor;
         float ndotl = max(dot(n, sDir), 0.0);
-        float hemi = 0.5 + 0.5 * n.y;
-        float sunVis = smoothstep(-0.05, 0.08, sDir.y) * (1.0 - uNight);
+        float hemi = 0.55 + 0.45 * n.y;
         float snowDepthMat = clamp(env.fogParams.y, 0.0, 1.0);
         float wetnessMat = clamp(env.fogParams.z, 0.0, 1.0);
+        float lightningFlash = max(env.fxParams.z, 0.0);
 
-        float3 ambient = env.ambientColorAndHour.rgb * mix(0.78, 1.05, hemi);
-        float3 direct = env.sunColorAndDusk.rgb * ndotl * sunVis * 0.72;
-        float3 lit;
+        float shadowFactor = sampleShadowFactor(shadow, shadowMap, in.worldPos, float3(0.0, 0.0, 1.0));
+        float3 shadowTint = shadowColorMultiplier(shadow, shadowFactor);
+        float3 dayShadowMod = mix(float3(1.0), shadowTint, 1.0 - uNight);
+
+        float3 ambient = env.ambientColorAndHour.rgb * hemi;
+        float3 direct = env.sunColorAndDusk.rgb * ndotl * mix(shadowFactor, 1.0, uNight);
+        float3 flash = float3(0.82, 0.88, 1.0) * lightningFlash * (0.35 + 0.65 * max(n.y, 0.0));
+        float3 litLinear = float3(0.0);
 
         if (wMat == 43 || wMat == 44) {
             // PoolCoping (43) & PoolTile (44): unchanged architectural pool trim shading.
-            float3 dayLit = in.baseColor * (ambient + direct);
-            float3 nightAmbient = max(ambient * 0.65,
-                                      mix(float3(0.18, 0.22, 0.32), float3(0.28, 0.34, 0.46), hemi));
-            float3 nightLit = in.baseColor * nightAmbient;
-            lit = mix(dayLit, nightLit, uNight);
+            float upMask = smoothstep(0.45, 0.85, n.y);
+            float snowFactor = (wMat == 43) ? clamp(snowDepthMat * upMask * 0.90, 0.0, 0.85) : 0.0;
+            albedo = mix(albedo, float3(0.92, 0.95, 0.98), snowFactor);
+            albedo *= (1.0 - 0.14 * wetnessMat * (1.0 - snowFactor));
+
+            float3 dayLit = albedo * (ambient + direct + flash) * dayShadowMod;
+            float3 nightFill = mix(float3(0.48, 0.55, 0.68), float3(0.76, 0.82, 0.92), hemi * 0.65 + ndotl * 0.35);
+            float3 nightLight = max(ambient + direct, nightFill * 0.65) + flash;
+            float3 nightAlbedo = mix(albedo * float3(0.28, 0.33, 0.44), float3(0.08, 0.11, 0.17), 0.20);
+            float3 nightLit = nightAlbedo * nightLight;
+            litLinear = mix(dayLit, nightLit, uNight);
         } else if (wMat == 21 || wMat == 22) {
             // Crisp road paint markings: MarkingWhite (21) & MarkingYellow (22).
-            float3 albedo = in.baseColor * (1.0 - 0.08 * wetnessMat);
-            float3 dayLit = albedo * (ambient + direct);
-            float3 nightTint = (wMat == 21) ? float3(0.46, 0.48, 0.54) : float3(0.50, 0.46, 0.34);
-            float3 nightLit = albedo * nightTint;
-            lit = mix(dayLit, nightLit, uNight);
+            // Dimmed (not removed) at night so markings read clearly against dark asphalt without bloom.
+            albedo *= (1.0 - 0.08 * wetnessMat);
+            float3 dayLit = albedo * (ambient + direct + flash) * dayShadowMod;
+            float3 nightTintSrgb = (wMat == 21) ? float3(0.46, 0.48, 0.54) : float3(0.50, 0.46, 0.34);
+            float3 nightLit = albedo * endureSRGBToLinear(nightTintSrgb) + albedo * flash;
+            litLinear = mix(dayLit, nightLit, uNight);
         } else if (wMat == 18 || wMat == 19) {
             // Sidewalk (18) & 15cm Kerb (19): warm stone by day, distinct readable slate-stone at night.
             float upMask = smoothstep(0.45, 0.85, n.y);
             float snowFactor = clamp(snowDepthMat * upMask * 0.75, 0.0, 0.70);
-            float3 albedo = mix(in.baseColor, float3(0.92, 0.95, 0.98), snowFactor)
-                * (1.0 - 0.14 * wetnessMat * (1.0 - snowFactor));
-            float3 dayLit = albedo * (ambient + direct);
+            albedo = mix(albedo, float3(0.92, 0.95, 0.98), snowFactor);
+            albedo *= (1.0 - 0.14 * wetnessMat * (1.0 - snowFactor));
+            float3 dayLit = albedo * (ambient + direct + flash) * dayShadowMod;
             float kerbLift = (wMat == 19) ? 1.12 : 1.0;
-            float3 nightLit = albedo * float3(0.24, 0.26, 0.30) * kerbLift * (0.88 + 0.12 * max(n.y, 0.0));
-            lit = mix(dayLit, nightLit, uNight);
+            float3 nightLit = albedo * endureSRGBToLinear(float3(0.24, 0.26, 0.30)) * kerbLift * (0.88 + 0.12 * max(n.y, 0.0)) + albedo * flash;
+            litLinear = mix(dayLit, nightLit, uNight);
         } else {
             // Ground-detail landcover fills: Grass (8), Park (9), Scrub (12),
             // Garden (45), Flowerbed (46), Plaza (47).
             float upMask = smoothstep(0.45, 0.85, n.y);
             float snowFactor = clamp(snowDepthMat * upMask * 0.85, 0.0, 0.80);
-            float3 dayAlbedo = mix(in.baseColor, float3(0.92, 0.95, 0.98), snowFactor)
+            float3 dayAlbedo = mix(albedo, float3(0.92, 0.95, 0.98), snowFactor)
                 * (1.0 - 0.12 * wetnessMat * (1.0 - snowFactor));
-            float3 dayLit = dayAlbedo * (ambient + direct);
+            float3 dayLit = dayAlbedo * (ambient + direct + flash) * dayShadowMod;
 
-            float3 nightTarget = float3(42.0, 45.0, 53.0) / 255.0; // Plaza (47) #2a2d35 default
+            float3 nightTargetSrgb = float3(42.0, 45.0, 53.0) / 255.0; // Plaza (47) #2a2d35 default
             if (wMat == 8) {
-                nightTarget = float3(31.0, 58.0, 42.0) / 255.0; // Grass #1f3a2a
+                nightTargetSrgb = float3(31.0, 58.0, 42.0) / 255.0; // Grass #1f3a2a
             } else if (wMat == 9) {
-                nightTarget = float3(28.0, 52.0, 38.0) / 255.0; // Park #1c3426
+                nightTargetSrgb = float3(28.0, 52.0, 38.0) / 255.0; // Park #1c3426
             } else if (wMat == 12) {
-                nightTarget = float3(33.0, 51.0, 37.0) / 255.0; // Scrub #213325
+                nightTargetSrgb = float3(33.0, 51.0, 37.0) / 255.0; // Scrub #213325
             } else if (wMat == 45) {
-                nightTarget = float3(34.0, 66.0, 45.0) / 255.0; // Garden #22422d
+                nightTargetSrgb = float3(34.0, 66.0, 45.0) / 255.0; // Garden #22422d
             } else if (wMat == 46) {
-                nightTarget = float3(60.0, 43.0, 44.0) / 255.0; // Flowerbed #3c2b2c
+                nightTargetSrgb = float3(60.0, 43.0, 44.0) / 255.0; // Flowerbed #3c2b2c
             } else if (wMat == 47) {
-                nightTarget = float3(42.0, 45.0, 53.0) / 255.0; // Plaza #2a2d35
+                nightTargetSrgb = float3(42.0, 45.0, 53.0) / 255.0; // Plaza #2a2d35
             }
-            float3 nightLit = nightTarget * (0.92 + 0.08 * hemi);
-            nightLit = mix(nightLit, float3(0.24, 0.29, 0.38), snowFactor * 0.65);
-            lit = mix(dayLit, nightLit, uNight);
+            float3 nightLinear = endureSRGBToLinear(nightTargetSrgb) * (0.92 + 0.08 * hemi);
+            nightLinear = mix(nightLinear, endureSRGBToLinear(float3(0.24, 0.29, 0.38)), snowFactor * 0.65);
+            float3 nightLit = nightLinear + dayAlbedo * flash;
+            litLinear = mix(dayLit, nightLit, uNight);
         }
 
-        float shadowFactor = sampleShadowFactor(shadow, shadowMap, in.worldPos, float3(0.0, 0.0, 1.0));
-        float3 shadowTint = shadowColorMultiplier(shadow, shadowFactor);
-
-        float3 outRGB = lit * shadowTint;
+        float3 outRGB = endureLinearToSRGB(litLinear);
         outRGB = endureApplyDistanceFog(outRGB, in.camDistM, env);
         outRGB = float3(applyGroundFog(half3(outRGB), in.worldPos, groundFog));
         return float4(outRGB, feather);

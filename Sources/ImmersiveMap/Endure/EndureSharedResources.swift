@@ -209,7 +209,11 @@ struct EndureSharedResources: SharedGPUResources {
         let shadowDepthState = device.makeDepthStencilState(descriptor: CommonDepthStates.sceneDescriptor())!
 
         let fallbackWhiteTexture = makeSolidRGBA8Texture(device: device, rgba: [255, 255, 255, 255], label: "EndureFallbackWhite")
-        let fallbackFacadeTexture = makeSolidRGBA8Texture(device: device, rgba: [200, 196, 188, 0], label: "EndureFallbackFacade")
+        let fallbackFacadeTexture = makeSRGBRGBA8Texture(device: device,
+                                                         data: Data([200, 196, 188, 0]),
+                                                         width: 1,
+                                                         height: 1,
+                                                         label: "EndureFallbackFacade")!
         let fallbackKitPaletteTexture = makeSRGBRGBA8Texture(device: device,
                                                              data: Data([255, 255, 255, 255]),
                                                              width: 1,
@@ -327,6 +331,100 @@ struct EndureSharedResources: SharedGPUResources {
                         bytesPerRow: width * 4)
         }
         return tex
+    }
+
+    /// Creates an sRGB RGBA8 texture with a full CPU-generated straight-alpha linear
+    /// mipmap chain (matching Core `create_srgb_straight_alpha_mipmapped_texture`) so
+    /// `alpha == 0` masonry RGB is never premultiplied or darkened during downsampling,
+    /// while straight alpha averages cleanly across distant small windows.
+    static func makeSRGBStraightAlphaMipmappedTexture(device: MTLDevice,
+                                                       data: Data,
+                                                       width: Int,
+                                                       height: Int,
+                                                       label: String) -> (texture: MTLTexture, byteSize: Int)? {
+        guard width > 0, height > 0, data.count >= width * height * 4 else { return nil }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm_srgb,
+                                                            width: width,
+                                                            height: height,
+                                                            mipmapped: true)
+        desc.usage = [.shaderRead]
+        desc.storageMode = .shared
+        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+        tex.label = label
+
+        @inline(__always)
+        func srgbToLinear(_ u: UInt8) -> Float {
+            let x = Float(u) / 255.0
+            return x <= 0.04045 ? (x / 12.92) : pow((x + 0.055) / 1.055, 2.4)
+        }
+        @inline(__always)
+        func linearToSrgb(_ lin: Float) -> UInt8 {
+            let x = max(0.0, min(lin, 1.0))
+            let s = x <= 0.0031308 ? (x * 12.92) : (1.055 * pow(x, 1.0 / 2.4) - 0.055)
+            return UInt8(max(0, min(255, Int((s * 255.0).rounded()))))
+        }
+
+        let level0Count = width * height * 4
+        var current = [UInt8](repeating: 0, count: level0Count)
+        data.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                current.withUnsafeMutableBytes { dst in
+                    dst.baseAddress?.copyMemory(from: base, byteCount: level0Count)
+                }
+            }
+        }
+
+        var curW = width
+        var curH = height
+        var level = 0
+        var totalBytes = 0
+
+        while true {
+            current.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                tex.replace(region: MTLRegionMake2D(0, 0, curW, curH),
+                            mipmapLevel: level,
+                            withBytes: base,
+                            bytesPerRow: curW * 4)
+            }
+            totalBytes += curW * curH * 4
+            if curW == 1 && curH == 1 {
+                break
+            }
+            let nextW = max(curW / 2, 1)
+            let nextH = max(curH / 2, 1)
+            var next = [UInt8](repeating: 0, count: nextW * nextH * 4)
+            for y in 0..<nextH {
+                let sy0 = min(y * 2, curH - 1)
+                let sy1 = min(y * 2 + 1, curH - 1)
+                for x in 0..<nextW {
+                    let sx0 = min(x * 2, curW - 1)
+                    let sx1 = min(x * 2 + 1, curW - 1)
+                    let i00 = (sy0 * curW + sx0) * 4
+                    let i10 = (sy0 * curW + sx1) * 4
+                    let i01 = (sy1 * curW + sx0) * 4
+                    let i11 = (sy1 * curW + sx1) * 4
+                    let r = (srgbToLinear(current[i00]) + srgbToLinear(current[i10])
+                             + srgbToLinear(current[i01]) + srgbToLinear(current[i11])) * 0.25
+                    let g = (srgbToLinear(current[i00 + 1]) + srgbToLinear(current[i10 + 1])
+                             + srgbToLinear(current[i01 + 1]) + srgbToLinear(current[i11 + 1])) * 0.25
+                    let b = (srgbToLinear(current[i00 + 2]) + srgbToLinear(current[i10 + 2])
+                             + srgbToLinear(current[i01 + 2]) + srgbToLinear(current[i11 + 2])) * 0.25
+                    let a = (Float(current[i00 + 3]) + Float(current[i10 + 3])
+                             + Float(current[i01 + 3]) + Float(current[i11 + 3])) * 0.25
+                    let dst = (y * nextW + x) * 4
+                    next[dst] = linearToSrgb(r)
+                    next[dst + 1] = linearToSrgb(g)
+                    next[dst + 2] = linearToSrgb(b)
+                    next[dst + 3] = UInt8(max(0, min(255, Int(a.rounded()))))
+                }
+            }
+            current = next
+            curW = nextW
+            curH = nextH
+            level += 1
+        }
+        return (tex, totalBytes)
     }
 
     static func makeZeroR16FloatTexture(device: MTLDevice, label: String) -> MTLTexture {

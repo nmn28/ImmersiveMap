@@ -630,11 +630,10 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 frame: relief,
                 aux: waterTileU
             )
-            let flatFallbackOffset: Double = waterReliefUniforms.frame.z > 0.0001 ? 0.0 : 0.02
             let transform = EndurePickMath.makeFlatTransform(
                 originLat: waterGPU.originLat,
                 originLng: waterGPU.originLng,
-                originElevationMeters: flatFallbackOffset,
+                originElevationMeters: 0.0,
                 cameraUniform: cameraUniform,
                 flatRenderPan: flatState.pan,
                 renderMapSize: flatState.renderMapSize
@@ -645,7 +644,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 reliefUniforms: waterReliefUniforms,
                 reliefTexture: waterGround?.texture ?? resources.fallbackReliefTexture
             ))
-            needsSceneModelsLayer = true
+            needsAppLayersLayer = true
         }
 
         // 4. Prepare draped routes (CPU vertices hold absolute terrain elevation in py).
@@ -1140,19 +1139,15 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         encoder.setDepthStencilState(depthDisabledState)
     }
 
-    // MARK: - World Pass: Contact AO, Water, Draped Routes, Overlay Volumes, Weather
+    // MARK: - World Pass: Contact AO, Draped Routes, Overlay Volumes, Weather
 
     private func encodeTranslucentAndOverlayGeometry(encoder: MTLRenderCommandEncoder,
                                                      frameContext: FrameContext) {
         guard needsSceneModelsLayer else { return }
 
-        let shadowBinding = ShadowReceiverBinding.resolve(frameContext: frameContext,
-                                                          shadowMapTexture: shadowMapTextureProvider(),
-                                                          fallbackTexture: shadowFallbackTexture)
         GroundFogUniform.bind(GroundFogUniform.resolveForBuildings(frameContext: frameContext), encoder: encoder)
 
         var env = currentEnvUniforms
-        var shadowUniform = shadowBinding.uniform
 
         encoder.setCullMode(.none)
         encoder.setDepthStencilState(resources.depthReadOnlyState)
@@ -1181,33 +1176,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             }
         }
 
-        // 2. 4-regime water + seasonal ice (ground water tiles + T7 dynamic meshes).
-        if preparedWaterDraws.isEmpty == false {
-            encoder.setRenderPipelineState(resources.waterPipeline)
-            var cameraUniform = frameContext.cameraUniform
-            encoder.setVertexBytes(&cameraUniform, length: MemoryLayout<CameraUniform>.stride, index: 2)
-            encoder.setVertexSamplerState(resources.reliefSampler, index: 0)
-            encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
-            encoder.setFragmentBytes(&shadowUniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
-            encoder.setFragmentTexture(shadowBinding.texture, index: 0)
-
-            for item in preparedWaterDraws {
-                var transform = item.transform
-                var reliefUniforms = item.reliefUniforms
-                encoder.setVertexBuffer(item.water.vertexBuffer, offset: 0, index: 0)
-                encoder.setVertexBytes(&transform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
-                encoder.setVertexBytes(&reliefUniforms, length: MemoryLayout<EndureWaterReliefUniforms>.stride, index: 3)
-                encoder.setVertexTexture(item.reliefTexture, index: 0)
-                encoder.setFragmentBytes(&transform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
-                encoder.drawIndexedPrimitives(type: .triangle,
-                                              indexCount: item.water.indexCount,
-                                              indexType: .uint32,
-                                              indexBuffer: item.water.indexBuffer,
-                                              indexBufferOffset: 0)
-            }
-        }
-
-        // 3. Terrain-draped 3D route ribbons.
+        // 2. Terrain-draped 3D route ribbons.
         if preparedRouteDraws.isEmpty == false {
             encoder.setRenderPipelineState(resources.routePipeline)
             encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
@@ -1276,16 +1245,56 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         encoder.setDepthStencilState(depthDisabledState)
     }
 
-    // MARK: - World Pass (.appLayers): Secondary MVT Routes & Apple-Maps User Location Puck
+    // MARK: - World Pass (.appLayers): Ground/Water Detail, Secondary MVT Routes & User Location Puck
 
     private func encodeAppLayerOverlays(encoder: MTLRenderCommandEncoder,
                                         frameContext: FrameContext) {
         guard needsAppLayersLayer else { return }
 
         encoder.setCullMode(.none)
+
+        // 1. 4-regime water + ground-detail fills/sidewalks/kerbs/road markings.
+        // Rendered in `.appLayers` (after `.flatMapRoads`) with negative depth bias matching
+        // Core `subsystem.rs:1702 & 4944`, so basemap road ribbons never occlude markings in
+        // flat mode while buildings & scene models still occlude ground behind them.
+        if preparedWaterDraws.isEmpty == false {
+            let shadowBinding = ShadowReceiverBinding.resolve(frameContext: frameContext,
+                                                              shadowMapTexture: shadowMapTextureProvider(),
+                                                              fallbackTexture: shadowFallbackTexture)
+            GroundFogUniform.bind(GroundFogUniform.resolveForBuildings(frameContext: frameContext), encoder: encoder)
+            var env = currentEnvUniforms
+            var shadowUniform = shadowBinding.uniform
+            var cameraUniform = frameContext.cameraUniform
+
+            encoder.setDepthStencilState(resources.depthReadOnlyState)
+            encoder.setDepthBias(-1, slopeScale: -1, clamp: 0)
+            encoder.setRenderPipelineState(resources.waterPipeline)
+            encoder.setVertexBytes(&cameraUniform, length: MemoryLayout<CameraUniform>.stride, index: 2)
+            encoder.setVertexSamplerState(resources.reliefSampler, index: 0)
+            encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
+            encoder.setFragmentBytes(&shadowUniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
+            encoder.setFragmentTexture(shadowBinding.texture, index: 0)
+
+            for item in preparedWaterDraws {
+                var transform = item.transform
+                var reliefUniforms = item.reliefUniforms
+                encoder.setVertexBuffer(item.water.vertexBuffer, offset: 0, index: 0)
+                encoder.setVertexBytes(&transform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
+                encoder.setVertexBytes(&reliefUniforms, length: MemoryLayout<EndureWaterReliefUniforms>.stride, index: 3)
+                encoder.setVertexTexture(item.reliefTexture, index: 0)
+                encoder.setFragmentBytes(&transform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
+                encoder.drawIndexedPrimitives(type: .triangle,
+                                              indexCount: item.water.indexCount,
+                                              indexType: .uint32,
+                                              indexBuffer: item.water.indexBuffer,
+                                              indexBufferOffset: 0)
+            }
+            encoder.setDepthBias(0, slopeScale: 0, clamp: 0)
+        }
+
         encoder.setDepthStencilState(depthDisabledState)
 
-        // 1. Secondary MVT route polylines + white selection glow underlays.
+        // 2. Secondary MVT route polylines + white selection glow underlays.
         if preparedMvtRouteDraws.isEmpty == false {
             GroundFogUniform.bind(GroundFogUniform.resolveForBuildings(frameContext: frameContext), encoder: encoder)
             var env = currentEnvUniforms
@@ -1337,22 +1346,23 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         }
         guard payload.revision != texturesRevision else { return }
         texturesRevision = payload.revision
-        paletteTexture = EndureSharedResources.makeRGBA8Texture(
+        paletteTexture = EndureSharedResources.makeSRGBRGBA8Texture(
             device: device,
             data: payload.paletteRGBA,
             width: payload.paletteSize.0,
             height: payload.paletteSize.1,
             label: "EndurePaletteTexture"
         )
-        facadeAtlasTexture = EndureSharedResources.makeRGBA8Texture(
+        let facadeMip = EndureSharedResources.makeSRGBStraightAlphaMipmappedTexture(
             device: device,
             data: payload.facadeAtlasRGBA,
             width: payload.facadeSize.0,
             height: payload.facadeSize.1,
             label: "EndureFacadeAtlasTexture"
         )
+        facadeAtlasTexture = facadeMip?.texture
         texturesGpuBytes = (paletteTexture != nil ? payload.paletteSize.0 * payload.paletteSize.1 * 4 : 0)
-            + (facadeAtlasTexture != nil ? payload.facadeSize.0 * payload.facadeSize.1 * 4 : 0)
+            + (facadeMip?.byteSize ?? 0)
     }
 
     private func syncBuildingTiles(_ payloads: [String: EndureProceduralBuildingTilePayload]) {
