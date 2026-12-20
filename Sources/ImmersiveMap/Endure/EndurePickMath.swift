@@ -298,10 +298,21 @@ enum EndurePickMath {
             }
         }
 
-        // 1a. Instanced props / scatter / landmarks.
+        // 1a. Instanced props / scatter / landmarks (respecting zoom prefix-thinning).
         for (batchKey, batch) in instancedBatches {
+            guard batch.instances.isEmpty == false else { continue }
+            var batchMaxDist: Double = 0.0
+            for inst in batch.instances {
+                batchMaxDist = max(batchMaxDist, EndureWorldRenderSubsystem.resolvePropMaxDistanceMeters(inst))
+            }
+            let share = EndureWorldRenderSubsystem.propDensityShare(maxDrawDistanceMeters: batchMaxDist,
+                                                                    zoom: frameState.planningZoom)
+            let prefixCount = EndureWorldRenderSubsystem.propThinnedCount(instanceCount: batch.instances.count,
+                                                                          share: share)
+            guard prefixCount > 0 else { continue }
             let cachedGrounds = frameState.propGroundMetersByBatch[batchKey]
-            for (instanceIndex, instance) in batch.instances.enumerated() {
+            for instanceIndex in 0..<prefixCount {
+                let instance = batch.instances[instanceIndex]
                 let latRad = instance.latitude * .pi / 180.0
                 let lngRad = instance.longitude * .pi / 180.0
                 let xy = ImmersiveMapProjection.flatWorldPosition(

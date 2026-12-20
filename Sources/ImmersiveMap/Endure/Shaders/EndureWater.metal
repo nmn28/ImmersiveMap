@@ -155,8 +155,8 @@ fragment float4 endureWaterFragment(EndureWaterVertexOut in [[stage_in]],
 
     // Non-water matte surfaces: PoolCoping (43), PoolTile (44), Grass (8), Park (9),
     // Scrub (12), Sidewalk (18), Kerb (19), MarkingWhite (21), MarkingYellow (22),
-    // Garden (45), Flowerbed (46), Plaza (47).
-    // Matches `endure-water.wgsl:180-266` in linear space (vertex `baseColor` is linear RGB)
+    // Garden (45), Flowerbed (46), Plaza (47), Playground (48).
+    // Matches `endure-water.wgsl:180-272` in linear space (vertex `baseColor` is linear RGB)
     // followed by `endureLinearToSRGB` and fog.
     if (!isWater) {
         float3 n = normalize(in.baseNormal);
@@ -209,7 +209,7 @@ fragment float4 endureWaterFragment(EndureWaterVertexOut in [[stage_in]],
             litLinear = mix(dayLit, nightLit, uNight);
         } else {
             // Ground-detail landcover fills: Grass (8), Park (9), Scrub (12),
-            // Garden (45), Flowerbed (46), Plaza (47).
+            // Garden (45), Flowerbed (46), Plaza (47), Playground (48).
             float upMask = smoothstep(0.45, 0.85, n.y);
             float snowFactor = clamp(snowDepthMat * upMask * 0.85, 0.0, 0.80);
             float3 dayAlbedo = mix(albedo, float3(0.92, 0.95, 0.98), snowFactor)
@@ -229,6 +229,8 @@ fragment float4 endureWaterFragment(EndureWaterVertexOut in [[stage_in]],
                 nightTargetSrgb = float3(60.0, 43.0, 44.0) / 255.0; // Flowerbed #3c2b2c
             } else if (wMat == 47) {
                 nightTargetSrgb = float3(42.0, 45.0, 53.0) / 255.0; // Plaza #2a2d35
+            } else if (wMat == 48) {
+                nightTargetSrgb = float3(0.22, 0.19, 0.16); // Playground warm muted tan/slate
             }
             float3 nightLinear = endureSRGBToLinear(nightTargetSrgb) * (0.92 + 0.08 * hemi);
             nightLinear = mix(nightLinear, endureSRGBToLinear(float3(0.24, 0.29, 0.38)), snowFactor * 0.65);

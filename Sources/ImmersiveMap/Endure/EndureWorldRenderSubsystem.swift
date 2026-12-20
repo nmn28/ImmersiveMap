@@ -78,6 +78,161 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         let transform: EndureTileTransformUniforms
     }
 
+    /// Triple-buffered growable `MTLBuffer` pool + cached geographic bounding sphere per
+    /// instanced batch so per-tile instanced batches perform ZERO per-frame `device.makeBuffer`
+    /// allocations once warmed up, while staying race-free across up to 3 in-flight frames.
+    private final class InstancedBatchBufferPool {
+        static let ringCount = 3
+        var buffers: [MTLBuffer?] = Array(repeating: nil, count: ringCount)
+        var capacities: [Int] = Array(repeating: 0, count: ringCount)
+        var cachedRevision: UInt64 = 0
+        var centerLat: Double = 0
+        var centerLng: Double = 0
+        var centerElevM: Double = 0
+        var boundingRadiusMeters: Double = 0
+        var halfElevSpanM: Double = 0
+        var maxDrawDistanceMeters: Double = 600.0
+        var hasRelativeToGround: Bool = false
+
+        var totalBytes: Int {
+            buffers.reduce(0) { $0 + ($1?.length ?? 0) }
+        }
+
+        var bufferCount: Int {
+            buffers.reduce(0) { $0 + ($1 != nil ? 1 : 0) }
+        }
+
+        func updateBoundsIfNeeded(batch: EndureInstancedBatchPayload) {
+            guard cachedRevision != batch.revision else { return }
+            cachedRevision = batch.revision
+            var minLng = Double.infinity
+            var maxLng = -Double.infinity
+            var minLat = Double.infinity
+            var maxLat = -Double.infinity
+            var minElev = Double.infinity
+            var maxElev = -Double.infinity
+            var maxRadiusM: Double = 8.0
+            var maxDistM: Double = 0.0
+            var relGround = false
+
+            for inst in batch.instances {
+                minLng = min(minLng, inst.longitude)
+                maxLng = max(maxLng, inst.longitude)
+                minLat = min(minLat, inst.latitude)
+                maxLat = max(maxLat, inst.latitude)
+                minElev = min(minElev, inst.elevationMeters)
+                maxElev = max(maxElev, inst.elevationMeters)
+                let scaleMax = Double(max(abs(inst.scale.x), max(abs(inst.scale.y), abs(inst.scale.z))))
+                maxRadiusM = max(maxRadiusM, Double(max(inst.boundingRadiusMeters, 0.5)) * scaleMax)
+                maxDistM = max(maxDistM, EndureWorldRenderSubsystem.resolvePropMaxDistanceMeters(inst))
+                if inst.relativeToGround {
+                    relGround = true
+                }
+            }
+
+            if !minLng.isFinite {
+                centerLat = 0
+                centerLng = 0
+                centerElevM = 0
+                boundingRadiusMeters = 0
+                halfElevSpanM = 0
+                maxDrawDistanceMeters = 600.0
+                hasRelativeToGround = false
+                return
+            }
+            centerLng = 0.5 * (minLng + maxLng)
+            centerLat = 0.5 * (minLat + maxLat)
+            centerElevM = 0.5 * (minElev + maxElev)
+            let padM = max(25.0, maxRadiusM)
+            halfElevSpanM = 0.5 * (maxElev - minElev) + padM
+            maxDrawDistanceMeters = maxDistM
+            hasRelativeToGround = relGround
+            if (maxLng - minLng) > 180.0 {
+                boundingRadiusMeters = .infinity
+            } else {
+                let cosLat = max(abs(cos(centerLat * .pi / 180.0)), 0.05)
+                let halfEM = 0.5 * (maxLng - minLng) * 111_320.0 * cosLat
+                let halfNM = 0.5 * (maxLat - minLat) * 111_320.0
+                boundingRadiusMeters = hypot(halfEM, halfNM) * 1.02 + padM
+            }
+        }
+
+        func acquireBuffer(device: MTLDevice,
+                           slot: Int,
+                           requiredCount: Int,
+                           label: String,
+                           onAllocate: () -> Void) -> MTLBuffer? {
+            let idx = ((slot % Self.ringCount) + Self.ringCount) % Self.ringCount
+            if let existing = buffers[idx], capacities[idx] >= requiredCount {
+                return existing
+            }
+            var nextCap = max(16, capacities[idx] > 0 ? capacities[idx] : 16)
+            while nextCap < requiredCount {
+                nextCap *= 2
+            }
+            let byteLength = nextCap * MemoryLayout<EndureInstanceRecord>.stride
+            guard let buf = device.makeBuffer(length: byteLength, options: .storageModeShared) else {
+                return nil
+            }
+            buf.label = "\(label)[\(idx)]"
+            buffers[idx] = buf
+            capacities[idx] = nextCap
+            onAllocate()
+            return buf
+        }
+    }
+
+    /// Resolves an instance's effective max draw distance in metres for distance LOD &
+    /// zoom prefix-thinning (`isLandmark` always resolves to `>= 4500 m`, never thinned).
+    static func resolvePropMaxDistanceMeters(_ input: EndureInstanceInput) -> Double {
+        if input.isLandmark {
+            return max(Double(input.maxDistanceMeters), 4500.0)
+        }
+        if input.maxDistanceMeters > 0 {
+            return Double(input.maxDistanceMeters)
+        }
+        return 600.0
+    }
+
+    /// Computes the zoom prefix-thinning density share in `[0, 1]` for an instanced prop
+    /// batch from its `maxDrawDistanceMeters` tier (matching `instance_ranges` semantics):
+    /// - Small ground scatter (`<= 160 m`): `z15.2..16.8` linearly ramps `0.30 -> 1.0` (`0` below `15.2`)
+    /// - Medium props (`160..=320 m`): `z14.5..16.2` linearly ramps `0.35 -> 1.0` (`0` below `14.5`)
+    /// - Trees / large props (`320..=700 m`): `z13.5..15.5` linearly ramps `0.40 -> 1.0` (`0` below `13.5`)
+    /// - Landmarks (`> 700 m`): `1.0` at all zooms (never thinned).
+    static func propDensityShare(maxDrawDistanceMeters: Double, zoom: Double) -> Float {
+        if maxDrawDistanceMeters > 700.0 {
+            return 1.0
+        }
+        let minZoom: Double
+        let fullZoom: Double
+        let minShare: Double
+        if maxDrawDistanceMeters <= 160.0 {
+            minZoom = 15.2
+            fullZoom = 16.8
+            minShare = 0.30
+        } else if maxDrawDistanceMeters <= 320.0 {
+            minZoom = 14.5
+            fullZoom = 16.2
+            minShare = 0.35
+        } else {
+            minZoom = 13.5
+            fullZoom = 15.5
+            minShare = 0.40
+        }
+        guard zoom >= minZoom else { return 0.0 }
+        let t = min(max((zoom - minZoom) / (fullZoom - minZoom), 0.0), 1.0)
+        return Float(minShare + (1.0 - minShare) * t)
+    }
+
+    /// Prefix-slices a priority-ordered instanced batch (`ceil(count * share).clamped(1...count)`).
+    static func propThinnedCount(instanceCount: Int, share: Float) -> Int {
+        guard instanceCount > 0, share > 0.0 else { return 0 }
+        if share >= 1.0 { return instanceCount }
+        let raw = Int(ceil(Double(instanceCount) * Double(share) - 1e-5))
+        return min(max(raw, 1), instanceCount)
+    }
+
     struct SharedKitPalette {
         let id: String
         let texture: MTLTexture
@@ -207,6 +362,11 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     private var buildingTilesGPU: [String: BuildingTileGPU] = [:]
     private var waterTilesGPU: [String: WaterTileGPU] = [:]
     private var instancedAssetsGPU: [String: InstancedAssetGPU] = [:]
+    private var instancedBatchPools: [String: InstancedBatchBufferPool] = [:]
+    private var instancedRecordsScratch: [EndureInstanceRecord] = []
+    private(set) var instancedBufferAllocationsTotal: UInt64 = 0
+    var preparedInstancedDrawCount: Int { preparedInstancedDraws.count }
+    var preparedInstancedInstanceCount: Int { preparedInstancedDraws.reduce(0) { $0 + $1.instanceCount } }
 
     // Tree-pattern pack-building kit GPU caches (separate 48 MiB module LRU budget).
     static let defaultKitMeshBudgetBytes: Int = 48 * 1024 * 1024
@@ -432,32 +592,103 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             }
         }
 
-        // 2. Prepare instanced batches (camera-relative float64->float32 matrices + distance culling + displacement grounding).
+        // 2. Prepare instanced batches:
+        //    - Zoom prefix-thinning by maxDrawDistanceMeters tier (priority-ordered blue-noise prefix slice)
+        //    - Fast per-tile bounding-sphere distance & frustum early-out (skips distant/off-screen tiles in O(1))
+        //    - Triple-buffered growable MTLBuffer pool per batch (ZERO per-frame MTLBuffer allocations once warm)
+        //    - 1 GPU instanced draw call per model per tile
         let centerMerc = frameContext.mapCameraState.centerWorldMercator
         let cameraLat = ImmersiveMapProjection.latitude(fromNormalizedWorldY: centerMerc.y) * 180.0 / .pi
         let cameraLng = ImmersiveMapProjection.longitude(fromNormalizedWorldX: centerMerc.x) * 180.0 / .pi
+        let viewFrustum = Frustum(pv: frameContext.cameraMatrices.projectionView)
+        let shadowFrustum = frameContext.shadowFrameState.map { Frustum(pv: $0.casterCullingProjectionView) }
+        let ringSlot = Int(frameCounter % UInt64(InstancedBatchBufferPool.ringCount))
+
+        // Prune buffer pools for removed instanced batches.
+        for key in Array(instancedBatchPools.keys) where snapshot.instancedBatches[key] == nil {
+            instancedBatchPools.removeValue(forKey: key)
+        }
 
         propGroundCache.beginFrame(isReliefActive: reliefActive)
         var propGroundMetersByBatch: [String: [Float]] = [:]
+
+        let anchorLat = cameraLat
+        let anchorLng = cameraLng
+        let anchorElev: Double = 0
+        let batchTileU = Float(ImmersiveMapProjection.worldUnitsPerMeter(
+            latitudeRadians: anchorLat * .pi / 180.0,
+            renderMapSize: flatState.renderMapSize
+        ))
+        let safeBatchTileU = Double(max(batchTileU, 1e-9))
 
         for batch in snapshot.instancedBatches.values {
             guard let asset = instancedAssetsGPU[batch.assetId], batch.instances.isEmpty == false else {
                 continue
             }
-            let anchorLat = cameraLat
-            let anchorLng = cameraLng
-            let anchorElev: Double = 0
-            let batchTileU = Float(ImmersiveMapProjection.worldUnitsPerMeter(
-                latitudeRadians: anchorLat * .pi / 180.0,
-                renderMapSize: flatState.renderMapSize
-            ))
-            let safeBatchTileU = Double(max(batchTileU, 1e-9))
+            let pool: InstancedBatchBufferPool
+            if let existing = instancedBatchPools[batch.batchKey] {
+                pool = existing
+            } else {
+                pool = InstancedBatchBufferPool()
+                instancedBatchPools[batch.batchKey] = pool
+            }
+            pool.updateBoundsIfNeeded(batch: batch)
 
-            var records: [EndureInstanceRecord] = []
-            records.reserveCapacity(batch.instances.count)
+            // 2a. Zoom prefix-thinning early-out.
+            let share = Self.propDensityShare(maxDrawDistanceMeters: pool.maxDrawDistanceMeters,
+                                              zoom: frameContext.planningZoom)
+            let prefixCount = Self.propThinnedCount(instanceCount: batch.instances.count, share: share)
+            guard prefixCount > 0 else { continue }
+
+            // 2b. Fast per-tile bounding-sphere horizontal distance & frustum early-out.
+            if pool.boundingRadiusMeters.isFinite {
+                let centerXY = ImmersiveMapProjection.flatWorldPosition(
+                    latitude: pool.centerLat * .pi / 180.0,
+                    longitude: pool.centerLng * .pi / 180.0,
+                    flatRenderPan: flatState.pan,
+                    renderMapSize: flatState.renderMapSize
+                )
+                let horizDistM = hypot(Double(centerXY.x) - Double(cameraUniform.eye.x),
+                                       Double(centerXY.y) - Double(cameraUniform.eye.y)) / safeBatchTileU
+                if horizDistM - pool.boundingRadiusMeters > pool.maxDrawDistanceMeters {
+                    continue
+                }
+                let centerUpm = ImmersiveMapProjection.worldUnitsPerMeter(
+                    latitudeRadians: pool.centerLat * .pi / 180.0,
+                    renderMapSize: flatState.renderMapSize
+                )
+                let centerZ: Float
+                if pool.hasRelativeToGround, let relief, relief.isActive, reliefStrength > 0.001, reliefUnits > 0 {
+                    let gM = propGroundCache.sample(
+                        latitude: pool.centerLat,
+                        longitude: pool.centerLng,
+                        placements: groundPlacements,
+                        relief: relief
+                    ) ?? reliefDatum
+                    centerZ = (gM - reliefDatum) * reliefStrength * reliefUnits + Float(pool.centerElevM * centerUpm)
+                } else if reliefActive, reliefStrength > 0.001, reliefUnits > 0 {
+                    centerZ = (Float(pool.centerElevM) - reliefDatum) * reliefStrength * reliefUnits
+                } else {
+                    centerZ = Float(pool.centerElevM * centerUpm)
+                }
+                let reliefPadM: Double = (reliefActive && pool.hasRelativeToGround) ? 250.0 : 0.0
+                let sphereCenter = SIMD3<Float>(centerXY.x, centerXY.y, centerZ)
+                let sphereRadiusWorld = Float((pool.boundingRadiusMeters + pool.halfElevSpanM + reliefPadM) * centerUpm)
+                let inView = viewFrustum.isSphereVisible(center: sphereCenter, radius: sphereRadiusWorld)
+                let inShadow = shadowFrustum?.isSphereVisible(center: sphereCenter, radius: sphereRadiusWorld) ?? false
+                if !inView && !inShadow {
+                    continue
+                }
+            }
+
+            instancedRecordsScratch.removeAll(keepingCapacity: true)
+            if instancedRecordsScratch.capacity < prefixCount {
+                instancedRecordsScratch.reserveCapacity(prefixCount)
+            }
             var sampledGrounds: [Float]? = nil
 
-            for (idx, input) in batch.instances.enumerated() {
+            for idx in 0..<prefixCount {
+                let input = batch.instances[idx]
                 if Self.shouldSuppressInstancedProp(latitude: input.latitude,
                                                     longitude: input.longitude,
                                                     flatRenderPan: flatState.pan,
@@ -517,15 +748,26 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 if input.hasWindFlex { flags |= EndureInstanceRecord.flagWindFlex }
                 if asset.texture != nil { flags |= EndureInstanceRecord.flagHasTexture }
 
-                records.append(EndureInstanceRecord(model: model, tint: input.tint, flags: flags))
+                instancedRecordsScratch.append(EndureInstanceRecord(model: model, tint: input.tint, flags: flags))
             }
             if let sampledGrounds {
                 propGroundMetersByBatch[batch.batchKey] = sampledGrounds
             }
-            guard records.isEmpty == false else { continue }
-            let byteCount = records.count * MemoryLayout<EndureInstanceRecord>.stride
-            guard let instBuffer = device.makeBuffer(bytes: records, length: byteCount, options: .storageModeShared) else {
+            guard instancedRecordsScratch.isEmpty == false else { continue }
+            guard let instBuffer = pool.acquireBuffer(
+                device: device,
+                slot: ringSlot,
+                requiredCount: instancedRecordsScratch.count,
+                label: "EndureInstBatch \(batch.batchKey)",
+                onAllocate: { self.instancedBufferAllocationsTotal &+= 1 }
+            ) else {
                 continue
+            }
+            let byteCount = instancedRecordsScratch.count * MemoryLayout<EndureInstanceRecord>.stride
+            instancedRecordsScratch.withUnsafeBytes { src in
+                if let base = src.baseAddress, byteCount > 0 {
+                    memcpy(instBuffer.contents(), base, byteCount)
+                }
             }
             let transform = EndurePickMath.makeFlatTransform(
                 originLat: anchorLat,
@@ -538,7 +780,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             preparedInstancedDraws.append(PreparedInstancedBatch(
                 asset: asset,
                 instanceBuffer: instBuffer,
-                instanceCount: records.count,
+                instanceCount: instancedRecordsScratch.count,
                 transform: transform
             ))
         }
@@ -2050,6 +2292,12 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 textureBytes += a.textureBytes
             }
         }
+        for pool in instancedBatchPools.values {
+            let poolBytes = pool.totalBytes
+            buildingAndWater += poolBytes
+            bufferCount += pool.bufferCount
+            bufferBytes += poolBytes
+        }
         for r in routeMeshesGPU {
             buildingAndWater += r.gpuBytes
             bufferCount += 2
@@ -2122,6 +2370,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             || buildingTilesGPU.isEmpty == false
             || waterTilesGPU.isEmpty == false
             || instancedAssetsGPU.isEmpty == false
+            || instancedBatchPools.isEmpty == false
             || kitPalettes.isEmpty == false
             || kitModules.isEmpty == false
             || kitTiles.isEmpty == false
@@ -2139,6 +2388,8 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         buildingTilesGPU.removeAll()
         waterTilesGPU.removeAll()
         instancedAssetsGPU.removeAll()
+        instancedBatchPools.removeAll()
+        instancedRecordsScratch.removeAll()
 
         kitPalettes.removeAll()
         kitModules.removeAll()
