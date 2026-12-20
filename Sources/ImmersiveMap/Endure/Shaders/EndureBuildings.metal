@@ -204,7 +204,6 @@ fragment float4 endureBuildingFragment(EndureBuildingVertexOut in [[stage_in]],
     float floorIdx = floor(wallY / floorH);
     bool isGroundFloor = floorIdx < 1.0;
     float storeyV = fract(wallY / floorH);
-    float effectiveSpanY = isGroundFloor ? 1.0 : span.y;
     float3 dp1 = dfdx(in.localPos);
     float3 dp2 = dfdy(in.localPos);
     float2 du1 = dfdx(wallUv);
@@ -274,14 +273,15 @@ fragment float4 endureBuildingFragment(EndureBuildingVertexOut in [[stage_in]],
         litColor = mix(dayRoof, nightRoof, uNight);
     } else {
         // Habitable facade wall: atlas v2 (ground vs upper cell), 0.18m recessed window parallax.
-        // On ground floor (floorIdx < 1), sample full-height [0..1] even when span.y > 1.
+        // On ground floor (floorIdx < 1), sample ONLY the bottom storey [1 - 1/span.y .. 1]
+        // so multi-storey ground cells (ft=1/2/8/10) render 1 storey instead of squashing all span.y rows.
         float gridU = wallUv.x / (bayW * span.x);
-        float gridV = wallY / (floorH * effectiveSpanY);
-        float2 local = float2(fract(gridU), isGroundFloor ? (1.0 - storeyV) : (1.0 - fract(gridV)));
+        float gridV = wallY / (floorH * span.y);
+        float2 local = float2(fract(gridU), isGroundFloor ? (1.0 - storeyV / span.y) : (1.0 - fract(gridV)));
 
         float4 rect = endureFacadeTileRect(ft, isGroundFloor ? 0 : 1);
         float2 atlasUv = mix(rect.xy, rect.zw, local);
-        float2 atlasScale = float2(1.0 / (bayW * span.x), -1.0 / (floorH * effectiveSpanY)) * (rect.zw - rect.xy);
+        float2 atlasScale = float2(1.0 / (bayW * span.x), -1.0 / (floorH * span.y)) * (rect.zw - rect.xy);
         float2 atlasDFdx = du1 * atlasScale;
         float2 atlasDFdy = du2 * atlasScale;
 
@@ -318,13 +318,13 @@ fragment float4 endureBuildingFragment(EndureBuildingVertexOut in [[stage_in]],
             B *= im;
             float3 vts = float3(dot(vL, T), dot(vL, B), max(dot(vL, fN), 0.15));
             float2 shiftM = -vts.xy / vts.z * 0.18;
-            float2 shiftL = float2(shiftM.x / (bayW * span.x), -shiftM.y / (floorH * effectiveSpanY));
+            float2 shiftL = float2(shiftM.x / (bayW * span.x), -shiftM.y / (floorH * span.y));
             float sideA = facadeAtlasTex.sample(
                 atlasSampler,
                 mix(rect.xy, rect.zw, fract(local + shiftL)),
                 gradient2d(atlasDFdx, atlasDFdy)
             ).a;
-            float2 shadowLocal = fract(local + float2(-0.06 / span.x, -0.09 / effectiveSpanY));
+            float2 shadowLocal = fract(local + float2(-0.06 / span.x, -0.09 / span.y));
             float shadowA = facadeAtlasTex.sample(
                 atlasSampler,
                 mix(rect.xy, rect.zw, shadowLocal),
