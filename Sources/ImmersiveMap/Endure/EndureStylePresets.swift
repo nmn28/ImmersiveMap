@@ -81,9 +81,9 @@ public enum EndureMapStylePreset: String, CaseIterable, Sendable {
             theme.features.buildingFillColor = palette.buildings
             theme.layers.roads.motorway = palette.roadMajor
             theme.layers.roads.trunk = palette.roadMajor
-            theme.layers.roads.primary = palette.roadMajor
-            theme.layers.roads.secondary = palette.roadMajor
-            theme.layers.roads.tertiary = palette.roadMinor
+            theme.layers.roads.primary = palette.roadArterial
+            theme.layers.roads.secondary = palette.roadArterial
+            theme.layers.roads.tertiary = palette.roadArterial
             theme.layers.roads.minor = palette.roadMinor
             theme.layers.roads.service = palette.roadMinor
             theme.layers.roads.path = palette.roadPath
@@ -179,6 +179,7 @@ private struct EndureStylePalette {
     let aeroway: ImmersiveMapRGBACurve
     let buildings: ImmersiveMapRGBACurve
     let roadMajor: ImmersiveMapRGBACurve
+    let roadArterial: ImmersiveMapRGBACurve
     let roadMinor: ImmersiveMapRGBACurve
     let roadPath: ImmersiveMapRGBACurve
     let rail: ImmersiveMapRGBACurve
@@ -212,21 +213,22 @@ private struct EndureStylePalette {
             return EndureStylePalette(
                 earth: rgba(0xe2dfda),
                 water: rgba(0x80deea),
-                park: rgba(0x9cd3b4),
-                wood: rgba(0x8ec9a8),
-                farmland: rgba(0xd8e2c5),
+                park: rgba(0x99d2bb),
+                wood: rgba(0xa0d9a0),
+                farmland: rgba(0x9cd3b4),
                 ice: rgba(0xf0f4f7),
-                sand: rgba(0xebe3cd),
-                wetland: rgba(0xa9d7c5),
-                residential: rgba(0xdad6d0),
-                industrial: rgba(0xd4d0ca),
-                boundary: rgba(0x9e9a93),
+                sand: rgba(0xe8e4d0),
+                wetland: rgba(0x9cd3b4),
+                residential: rgba(0xe2dfda),
+                industrial: rgba(0xd1dde1),
+                boundary: rgba(0xadadad, alpha: 0.9),
                 aeroway: rgba(0xd5d1cb),
                 buildings: rgba(0xcccccc),
                 roadMajor: rgba(0xffffff),
+                roadArterial: rgba(0xffffff),
                 roadMinor: rgba(0xebebeb),
-                roadPath: rgba(0xd8d5cf),
-                rail: rgba(0xb5b2ac),
+                roadPath: rgba(0xebebeb),
+                rail: rgba(0xa7b1b3),
                 roadMarking: rgba(0xc6ccd6),
                 labelPrimary: rgb(0x2b2b2b),
                 labelSecondary: rgb(0x555555),
@@ -252,10 +254,11 @@ private struct EndureStylePalette {
                 industrial: rgba(0x23262f),
                 boundary: rgba(0x5b6374),
                 aeroway: rgba(0x2a2a2a),
-                buildings: rgba(0x111111),
+                buildings: rgba(0x262b36),
                 roadMajor: rgba(0x474747),
-                roadMinor: rgba(0x3d3d3d),
-                roadPath: rgba(0x303030),
+                roadArterial: rgba(0x3d3d3d),
+                roadMinor: rgba(0x333333),
+                roadPath: rgba(0x333333),
                 rail: rgba(0x525866),
                 roadMarking: rgba(0x7c8290),
                 labelPrimary: rgb(0xe5e5e5),
@@ -282,6 +285,7 @@ private struct EndureStylePalette {
                 aeroway: rgba(0xefefef),
                 buildings: rgba(0xe4e6ea),
                 roadMajor: rgba(0xd5d9e0),
+                roadArterial: rgba(0xd5d9e0),
                 roadMinor: rgba(0xe6e9ee),
                 roadPath: rgba(0xedeff2),
                 rail: rgba(0xc7cbd1),
@@ -310,6 +314,7 @@ private struct EndureStylePalette {
                 aeroway: rgba(0x111111),
                 buildings: rgba(0x161616),
                 roadMajor: rgba(0x2c2c2c),
+                roadArterial: rgba(0x2c2c2c),
                 roadMinor: rgba(0x1f1f1f),
                 roadPath: rgba(0x171717),
                 rail: rgba(0x303030),
@@ -338,6 +343,7 @@ private struct EndureStylePalette {
                 aeroway: rgba(0xd4d4d4),
                 buildings: rgba(0xc2c2c2),
                 roadMajor: rgba(0xffffff),
+                roadArterial: rgba(0xffffff),
                 roadMinor: rgba(0xeeeeee),
                 roadPath: rgba(0xd6d6d6),
                 rail: rgba(0xa8a8a8),
@@ -367,6 +373,7 @@ private struct EndureStylePalette {
                 aeroway: rgba(0xefe5d2),
                 buildings: rgba(0x000000, alpha: 0.0),
                 roadMajor: rgba(0x000000, alpha: 0.0),
+                roadArterial: rgba(0x000000, alpha: 0.0),
                 roadMinor: rgba(0x000000, alpha: 0.0),
                 roadPath: rgba(0x000000, alpha: 0.0),
                 rail: rgba(0x000000, alpha: 0.0),
@@ -396,6 +403,7 @@ private struct EndureStylePalette {
                 aeroway: rgba(0x12151b),
                 buildings: rgba(0x000000, alpha: 0.0),
                 roadMajor: rgba(0x000000, alpha: 0.0),
+                roadArterial: rgba(0x000000, alpha: 0.0),
                 roadMinor: rgba(0x000000, alpha: 0.0),
                 roadPath: rgba(0x000000, alpha: 0.0),
                 rail: rgba(0x000000, alpha: 0.0),

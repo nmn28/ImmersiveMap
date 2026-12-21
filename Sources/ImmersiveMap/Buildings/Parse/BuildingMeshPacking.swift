@@ -16,6 +16,7 @@ enum BuildingMeshPacking {
         var unifiedExtrudedVertices: [ExtrudedVertexIn] = []
         var unifiedExtrudedIndices: [UInt32] = []
         var modelRanges: [String: [Range<Int>]] = [:]
+        var featureRanges: [UInt64: [Range<Int>]] = [:]
         var buildingAnchors: [SIMD2<Float>] = []
         var extrudedVertexMerger = ExtrudedVertexMerger()
         let totalExtrudedIndexCount = meshesByStyle.values.reduce(0) { partial, meshes in
@@ -90,8 +91,14 @@ enum BuildingMeshPacking {
                                                     buildingOrdinal: ordinal,
                                                     vertices: &unifiedExtrudedVertices,
                                                     indices: &unifiedExtrudedIndices)
-                        if let modelID = extrudedMesh.modelID, extrudedMesh.indices.isEmpty == false {
-                            modelRanges[modelID, default: []].append(Int(indexStart)..<Int(indexStart) + extrudedMesh.indices.count)
+                        if extrudedMesh.indices.isEmpty == false {
+                            let range = Int(indexStart)..<Int(indexStart) + extrudedMesh.indices.count
+                            if let modelID = extrudedMesh.modelID {
+                                modelRanges[modelID, default: []].append(range)
+                            }
+                            if extrudedMesh.buildingId != 0 {
+                                featureRanges[extrudedMesh.buildingId, default: []].append(range)
+                            }
                         }
                     }
                 }
@@ -105,6 +112,7 @@ enum BuildingMeshPacking {
                                     indices: unifiedExtrudedIndices,
                                     styles: extrudedStyles,
                                     modelRanges: modelRanges,
+                                    featureRanges: featureRanges,
                                     buildingAnchors: buildingAnchors,
                                     quarterIndexStarts: quarterIndexStarts)
     }

@@ -78,9 +78,18 @@ enum EndurePickMath {
         )
     }
 
-    /// Builds the 80-byte `EndureKitTileUniform` mapping ground-relative tile-local Z-up
-    /// metres (`+X east, +Y north, +Z up`) uniformly by `tile_u` (`unitsPerMeter`) with
-    /// `originZ = 0`; terrain lift is applied in world Z by `EndureKitTiles.metal`.
+    /// Involution swapping Y and Z axes (`S * S = I`, `det(S) = -1`) for converting
+    /// Y-up local matrices into Z-up local matrices via conjugation `S * M * S`.
+    static let swapYZMatrix = simd_float4x4(columns: (
+        SIMD4<Float>(1, 0, 0, 0),
+        SIMD4<Float>(0, 0, 1, 0),
+        SIMD4<Float>(0, 1, 0, 0),
+        SIMD4<Float>(0, 0, 0, 1)
+    ))
+
+    /// Builds the 80-byte pure Z-up `EndureBuildingTile` / `EndureKitTileUniform` mapping
+    /// ground-relative tile-local Z-up metres (`+X east, +Y north, +Z up`) uniformly by
+    /// `tile_u` (`unitsPerMeter`) with `originZ = 0`; terrain lift is applied in world Z.
     static func makeKitTileUniform(originLat: Double,
                                    originLng: Double,
                                    flatRenderPan: SIMD2<Double>,
@@ -107,6 +116,79 @@ enum EndurePickMath {
         return EndureKitTileUniform(
             model: model,
             originAndScale: SIMD4<Float>(originXY.x, originXY.y, 0, unitsPerMeter)
+        )
+    }
+
+    /// Builds the 80-byte pure Z-up `EndureWaterTile` for `endure_water.metal`
+    /// (`originMetres.xy` = continuous world-relative metre offset, `originMetres.z` = `tileU`).
+    static func makeWaterTileUniform(originLat: Double,
+                                     originLng: Double,
+                                     flatRenderPan: SIMD2<Double>,
+                                     renderMapSize: Double) -> EndureWaterTile {
+        let tile = makeKitTileUniform(
+            originLat: originLat,
+            originLng: originLng,
+            flatRenderPan: flatRenderPan,
+            renderMapSize: renderMapSize
+        )
+        let safeScale = max(tile.originAndScale.w, 1e-9)
+        return EndureWaterTile(
+            model: tile.model,
+            originMetres: SIMD4<Float>(
+                tile.originAndScale.x / safeScale,
+                tile.originAndScale.y / safeScale,
+                tile.originAndScale.w,
+                0
+            )
+        )
+    }
+
+    /// Builds the 96-byte Z-up `EndureOverlayCamera` for CPU-draped routes and overlay volumes
+    /// whose vertices are stored in local Z-up metres relative to `(originLat, originLng)`.
+    static func makeOverlayCamera(originLat: Double,
+                                  originLng: Double,
+                                  cameraUniform: CameraUniform,
+                                  flatRenderPan: SIMD2<Double>,
+                                  renderMapSize: Double,
+                                  reliefDatumMetres: Float = 0,
+                                  reliefStrength: Float = 0,
+                                  reliefUnitsPerMetre: Float = 0,
+                                  applyReliefToLocalZ: Bool = true,
+                                  overlayParams: SIMD4<Float> = .zero) -> EndureOverlayCamera {
+        let latRad = originLat * .pi / 180.0
+        let lngRad = originLng * .pi / 180.0
+        let originXY = ImmersiveMapProjection.flatWorldPosition(
+            latitude: latRad,
+            longitude: lngRad,
+            flatRenderPan: flatRenderPan,
+            renderMapSize: renderMapSize
+        )
+        let unitsPerMeter = Float(ImmersiveMapProjection.worldUnitsPerMeter(
+            latitudeRadians: latRad,
+            renderMapSize: renderMapSize
+        ))
+        let useReliefZ = applyReliefToLocalZ && reliefStrength > 0.001 && reliefUnitsPerMetre > 0
+        let zScale = useReliefZ ? (reliefUnitsPerMetre * reliefStrength) : unitsPerMeter
+        let originZ: Float = useReliefZ ? (-reliefDatumMetres * reliefUnitsPerMetre * reliefStrength) : 0
+
+        let modelToWorld = simd_float4x4(columns: (
+            SIMD4<Float>(unitsPerMeter, 0, 0, 0),
+            SIMD4<Float>(0, unitsPerMeter, 0, 0),
+            SIMD4<Float>(0, 0, zScale, 0),
+            SIMD4<Float>(originXY.x, originXY.y, originZ, 1)
+        ))
+        let safeScale = max(unitsPerMeter, 1e-9)
+        let safeZScale = max(zScale, 1e-9)
+        let eyeDelta = cameraUniform.eye - SIMD3<Float>(originXY.x, originXY.y, originZ)
+        let camLocal = SIMD3<Float>(
+            eyeDelta.x / safeScale,
+            eyeDelta.y / safeScale,
+            eyeDelta.z / safeZScale
+        )
+        return EndureOverlayCamera(
+            projectionView: cameraUniform.matrix * modelToWorld,
+            cameraPos: SIMD4<Float>(camLocal.x, camLocal.y, camLocal.z, 1.0),
+            overlayParams: overlayParams
         )
     }
 

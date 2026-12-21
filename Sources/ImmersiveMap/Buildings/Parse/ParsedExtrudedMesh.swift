@@ -14,6 +14,8 @@ struct ParsedExtrudedVertex {
 struct ParsedExtrudedMesh {
     var vertices: [ParsedExtrudedVertex]
     var indices: [UInt32]
+    /// The building's OSM/MVT feature id (used to hide explicitly replaced buildings).
+    var buildingId: UInt64 = 0
     /// The model that stands in for the building the volume is, nil for a
     /// building with none.
     var modelID: String? = nil

@@ -1,0 +1,43 @@
+name: Check Endure Metal Shaders
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Sources/ImmersiveMap/Endure/Shaders/**'
+      - 'Scripts/check-endure-metal.sh'
+      - '.github/workflows/check-endure-metal.yml'
+  pull_request:
+    paths:
+      - 'Sources/ImmersiveMap/Endure/Shaders/**'
+      - 'Scripts/check-endure-metal.sh'
+      - '.github/workflows/check-endure-metal.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  check-endure-metal:
+    name: Verify Naga-generated Endure MSL parity
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout ImmersiveMap
+        uses: actions/checkout@v4
+        with:
+          path: ImmersiveMap
+
+      - name: Checkout pinned ImmersiveMapCore
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/ImmersiveMapCore
+          ref: 06c50475fbedcabae11b1d704802d5799f2db1fa
+          path: ImmersiveMapCore
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run emit_endure_msl --check
+        env:
+          IMMERSIVE_MAP_CORE_DIR: ${{ github.workspace }}/ImmersiveMapCore
+        run: bash ImmersiveMap/Scripts/check-endure-metal.sh

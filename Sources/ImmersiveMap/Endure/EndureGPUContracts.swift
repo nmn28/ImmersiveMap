@@ -20,7 +20,7 @@ public struct EndureEnvironmentUniforms: Equatable, Sendable {
     public var waterParams1: SIMD4<Float>
     public var windVecAndPad: SIMD4<Float>
 
-    public init(sunDirAndNight: SIMD4<Float> = SIMD4<Float>(0.45, 0.78, 0.43, 0.0),
+    public init(sunDirAndNight: SIMD4<Float> = SIMD4<Float>(0.45, 0.43, 0.78, 0.0),
                 sunColorAndDusk: SIMD4<Float> = SIMD4<Float>(1.0, 0.96, 0.88, 0.0),
                 ambientColorAndHour: SIMD4<Float> = SIMD4<Float>(0.42, 0.48, 0.56, 13.0),
                 fogColorAndNear: SIMD4<Float> = SIMD4<Float>(0.76, 0.85, 0.94, 450.0),
@@ -29,7 +29,7 @@ public struct EndureEnvironmentUniforms: Equatable, Sendable {
                 avatarCutout: SIMD4<Float> = SIMD4<Float>(0.0, 0.0, 1.0, 0.0),
                 waterParams0: SIMD4<Float> = SIMD4<Float>(0.0, 0.0, 0.0, 0.0),
                 waterParams1: SIMD4<Float> = SIMD4<Float>(3.0, 0.4, 0.0, 0.0),
-                windVecAndPad: SIMD4<Float> = SIMD4<Float>(0.7071, -0.7071, 1.0, 0.0)) {
+                windVecAndPad: SIMD4<Float> = SIMD4<Float>(2.1213, -2.1213, 1.0, 0.0)) {
         self.sunDirAndNight = sunDirAndNight
         self.sunColorAndDusk = sunColorAndDusk
         self.ambientColorAndHour = ambientColorAndHour
@@ -43,7 +43,7 @@ public struct EndureEnvironmentUniforms: Equatable, Sendable {
     }
 }
 
-/// Swift mirror of `EndureTileTransformUniforms` in `EndureUniforms.h` (160 bytes).
+/// Legacy per-draw transform helper struct retained for pick/grounding tests (160 bytes).
 struct EndureTileTransformUniforms {
     var mvp: simd_float4x4
     var modelToWorld: simd_float4x4
@@ -51,22 +51,67 @@ struct EndureTileTransformUniforms {
     var tileWorldOffset: SIMD4<Float>
 }
 
-/// Swift mirror of `EndureWeatherUniforms` in `EndureWeather.metal` (112 bytes).
-struct EndureWeatherUniforms {
-    var viewProj: simd_float4x4
-    var cameraPosAndMode: SIMD4<Float>
-    var cameraRightAndPower: SIMD4<Float>
-    var cameraUpAndScale: SIMD4<Float>
+/// Swift mirror of `EndureBuildingCamera` / `EndureKitCamera` in generated
+/// `endure_buildings.metal`, `endure_kit_tiles.metal`, `endure_kits.metal` (144 bytes, 16-byte aligned).
+struct EndureBuildingCamera {
+    var projectionView: simd_float4x4
+    var cameraPos: SIMD4<Float>
+    var lightProjectionView: simd_float4x4
+
+    init(projectionView: simd_float4x4,
+         cameraPos: SIMD4<Float>,
+         lightProjectionView: simd_float4x4 = matrix_identity_float4x4) {
+        self.projectionView = projectionView
+        self.cameraPos = cameraPos
+        self.lightProjectionView = lightProjectionView
+    }
 }
 
-/// Swift mirror of `EndureRouteUniforms` in `EndureOverlays.metal` (48 bytes).
-struct EndureRouteUniforms {
-    var activeColor: SIMD4<Float>
-    var remainingColor: SIMD4<Float>
-    var glowParams: SIMD4<Float>
+typealias EndureKitCamera = EndureBuildingCamera
+
+/// Swift mirror of `EndureBuildingTile` / `EndureKitTile` (80 bytes, 16-byte aligned).
+struct EndureBuildingTile {
+    var model: simd_float4x4
+    var originAndScale: SIMD4<Float>
 }
 
-/// Swift mirror of `EndureUserLocationUniforms` in `EndureOverlays.metal` (112 bytes).
+typealias EndureKitTileUniform = EndureBuildingTile
+
+/// Swift mirror of `EndureWaterCamera` in `endure_water.metal` (80 bytes, 16-byte aligned).
+struct EndureWaterCamera {
+    var projectionView: simd_float4x4
+    var cameraPos: SIMD4<Float>
+}
+
+/// Swift mirror of `EndureWaterTile` in `endure_water.metal` (80 bytes, 16-byte aligned).
+struct EndureWaterTile {
+    var model: simd_float4x4
+    /// `xy = tile world origin in metres`, `z = tileU (worldUnitsPerMeter)`, `w = pad`.
+    var originMetres: SIMD4<Float>
+}
+
+/// Swift mirror of `EndureOverlayCamera` in `endure_overlays.metal` (96 bytes, 16-byte aligned).
+struct EndureOverlayCamera {
+    var projectionView: simd_float4x4
+    var cameraPos: SIMD4<Float>
+    /// `(activeProgress, widthMeters, glowBoost, globalOpacity)` for routes; unused for volumes.
+    var overlayParams: SIMD4<Float>
+}
+
+/// Swift mirror of `EndureWeatherCamera` in `endure_weather.metal` (128 bytes, 16-byte aligned).
+struct EndureWeatherCamera {
+    var projectionView: simd_float4x4
+    /// `xyz = flat world eye`, `w = metersPerUnit`.
+    var cameraPos: SIMD4<Float>
+    /// `xyz = flat world camera right`, `w = unitsPerMeter`.
+    var cameraRight: SIMD4<Float>
+    /// `xyz = flat world camera up`, `w = 0`.
+    var cameraUp: SIMD4<Float>
+    /// `(species [0..3], intensity, domeRadiusM, lightningFlash)`.
+    var weatherParams: SIMD4<Float>
+}
+
+/// Swift mirror of `EndureUserLocationUniforms` in `EndureUserLocation.metal` (112 bytes).
 struct EndureUserLocationUniforms {
     var mvp: simd_float4x4
     var centerAndHalfExtent: SIMD4<Float>
@@ -74,29 +119,58 @@ struct EndureUserLocationUniforms {
     var colorAndMode: SIMD4<Float>
 }
 
-/// Swift mirror of `EndureKitTileUniform` in `EndureUniforms.h` (80 bytes, 16-byte aligned).
-/// Bound per tile via `setVertexBytes` (matching `TreeTileUniform` in `TreeDrawer.swift`).
-struct EndureKitTileUniform {
-    var model: simd_float4x4
-    var originAndScale: SIMD4<Float>
-}
-
-/// Swift mirror of `EndureReliefLiftUniforms` in `EndureUniforms.h` (32 bytes, 16-byte aligned).
-/// Shared across procedural buildings, contact rings, kit tiles, and water tiles.
-struct EndureReliefLiftUniforms: Equatable, Sendable {
-    /// `(worldUnitsPerMetre, datumMetres, strength, liftCountOrTileU)`.
+/// Swift mirror of `EndureReliefLiftUniform` in `endure_buildings.metal` (32 bytes, 16-byte aligned).
+/// Field order: `frame` FIRST (offset 0), `displacementSubrect` SECOND (offset 16).
+struct EndureBuildingReliefUniforms: Equatable, Sendable {
+    /// `(worldUnitsPerMetre, datumMetres, strength, liftCount)`.
     var frame: SIMD4<Float>
     /// `(originX, originY, scale, tileSizeM)` inside the bound `R16Float` displacement texture.
-    var subrect: SIMD4<Float>
+    var displacementSubrect: SIMD4<Float>
 
-    static let disabled = EndureReliefLiftUniforms(
+    var subrect: SIMD4<Float> {
+        get { displacementSubrect }
+        set { displacementSubrect = newValue }
+    }
+
+    init(frame: SIMD4<Float>, displacementSubrect: SIMD4<Float>) {
+        self.frame = frame
+        self.displacementSubrect = displacementSubrect
+    }
+
+    init(frame: SIMD4<Float>, subrect: SIMD4<Float>) {
+        self.frame = frame
+        self.displacementSubrect = subrect
+    }
+
+    static let disabled = EndureBuildingReliefUniforms(
         frame: SIMD4<Float>(0, 0, 0, 0),
-        subrect: SIMD4<Float>(0, 0, 1, 1)
+        displacementSubrect: SIMD4<Float>(0, 0, 1, 1)
     )
 }
 
-typealias EndureKitReliefUniforms = EndureReliefLiftUniforms
-typealias EndureWaterReliefUniforms = EndureReliefLiftUniforms
+/// Swift mirror of `EndureKitReliefUniform` / `EndureWaterReliefUniform` in
+/// `endure_kit_tiles.metal` and `endure_water.metal` (32 bytes, 16-byte aligned).
+/// Field order: `subrect` FIRST (offset 0), `frame` SECOND (offset 16).
+struct EndureSurfaceReliefUniforms: Equatable, Sendable {
+    /// `(originX, originY, scale, tileSizeM)` inside the bound `R16Float` displacement texture.
+    var subrect: SIMD4<Float>
+    /// `(worldUnitsPerMetre, datumMetres, strength, aux)`.
+    var frame: SIMD4<Float>
+
+    init(subrect: SIMD4<Float>, frame: SIMD4<Float>) {
+        self.subrect = subrect
+        self.frame = frame
+    }
+
+    static let disabled = EndureSurfaceReliefUniforms(
+        subrect: SIMD4<Float>(0, 0, 1, 1),
+        frame: SIMD4<Float>(0, 0, 0, 0)
+    )
+}
+
+typealias EndureReliefLiftUniforms = EndureBuildingReliefUniforms
+typealias EndureKitReliefUniforms = EndureSurfaceReliefUniforms
+typealias EndureWaterReliefUniforms = EndureSurfaceReliefUniforms
 
 // MARK: - Packed GPU Vertex & Instance Structs (matched in EndureUniforms.h)
 
@@ -246,13 +320,17 @@ public struct EndureInstancedVertex: Equatable, Sendable {
     }
 }
 
-/// Swift mirror of `EndureInstanceRecord` in `EndureUniforms.h` (80 bytes, 16-byte aligned).
+/// Swift mirror of `EndureInstance` in `endure_kits.metal` (80 bytes, 16-byte aligned).
+/// Bit layout matches `endure-kits.wgsl` exactly:
+/// bit 0 = nightLit, bit 1 = landmark, bit 2 = mirrored, bit 3 = highlighted, bit 4 = windEnabled.
 public struct EndureInstanceRecord: Equatable, Sendable {
     public static let flagNightLit: UInt32    = 1 << 0
     public static let flagLandmark: UInt32    = 1 << 1
-    public static let flagHighlighted: UInt32 = 1 << 2
-    public static let flagWindFlex: UInt32    = 1 << 3
-    public static let flagHasTexture: UInt32  = 1 << 4
+    public static let flagMirrored: UInt32    = 1 << 2
+    public static let flagHighlighted: UInt32 = 1 << 3
+    public static let flagWindEnabled: UInt32 = 1 << 4
+    /// Alias of `flagWindEnabled` (`1 << 4`) matching `endure-kits.wgsl`.
+    public static let flagWindFlex: UInt32    = flagWindEnabled
 
     public var model: simd_float4x4
     public var tintAndFlags: SIMD4<Float>
@@ -318,7 +396,7 @@ public struct EndureRouteVertex: Equatable, Sendable {
     }
 }
 
-/// Swift mirror of `EndureVolumeVertex` in `EndureUniforms.h` (40 bytes, 10 floats).
+/// Swift mirror of `VolumeVertexIn` in `endure_overlays.metal` (44 bytes, 11 floats).
 public struct EndureVolumeVertex: Equatable, Sendable {
     public var px: Float
     public var py: Float
@@ -330,8 +408,9 @@ public struct EndureVolumeVertex: Equatable, Sendable {
     public var g: Float
     public var b: Float
     public var a: Float
+    public var heightFrac: Float
 
-    public init(pos: SIMD3<Float>, normal: SIMD3<Float>, color: SIMD4<Float>) {
+    public init(pos: SIMD3<Float>, normal: SIMD3<Float>, color: SIMD4<Float>, heightFrac: Float = 0) {
         self.px = pos.x
         self.py = pos.y
         self.pz = pos.z
@@ -342,15 +421,32 @@ public struct EndureVolumeVertex: Equatable, Sendable {
         self.g = color.y
         self.b = color.z
         self.a = color.w
+        self.heightFrac = heightFrac
     }
 }
 
-/// Swift mirror of `EndureLightningVertexIn` in `EndureWeather.metal` (16 bytes, 4 floats).
+/// Swift mirror of `LightningVertexIn` in `endure_weather.metal` (16 bytes, 4 floats).
 struct EndureLightningVertex {
     var px: Float
     var py: Float
     var pz: Float
     var intensity: Float
+}
+
+/// Swift mirror of `CloudVertexIn` in `endure_weather.metal` (12 bytes, 3 packed floats).
+struct EndureCloudDomeVertex {
+    var px: Float
+    var py: Float
+    var pz: Float
+}
+
+/// Swift mirror of `RasterVertexIn` in `endure_raster_overlay.metal` (20 bytes, 5 packed floats).
+struct EndureRasterOverlayVertex {
+    var px: Float
+    var py: Float
+    var pz: Float
+    var u: Float
+    var v: Float
 }
 
 // MARK: - Tree-Pattern Kit Tile Structs (matched in EndureUniforms.h)
@@ -768,7 +864,37 @@ enum EndureVertexDescriptors {
         vd.attributes[2].offset = 24
         vd.attributes[2].bufferIndex = 0
 
+        vd.attributes[3].format = .float
+        vd.attributes[3].offset = 40
+        vd.attributes[3].bufferIndex = 0
+
         vd.layouts[0].stride = MemoryLayout<EndureVolumeVertex>.stride
+        vd.layouts[0].stepFunction = .perVertex
+        return vd
+    }
+
+    static func cloudDome() -> MTLVertexDescriptor {
+        let vd = MTLVertexDescriptor()
+        vd.attributes[0].format = .float3
+        vd.attributes[0].offset = 0
+        vd.attributes[0].bufferIndex = 0
+
+        vd.layouts[0].stride = MemoryLayout<EndureCloudDomeVertex>.stride
+        vd.layouts[0].stepFunction = .perVertex
+        return vd
+    }
+
+    static func rasterOverlay() -> MTLVertexDescriptor {
+        let vd = MTLVertexDescriptor()
+        vd.attributes[0].format = .float3
+        vd.attributes[0].offset = 0
+        vd.attributes[0].bufferIndex = 0
+
+        vd.attributes[1].format = .float2
+        vd.attributes[1].offset = 12
+        vd.attributes[1].bufferIndex = 0
+
+        vd.layouts[0].stride = MemoryLayout<EndureRasterOverlayVertex>.stride
         vd.layouts[0].stepFunction = .perVertex
         return vd
     }
@@ -790,6 +916,7 @@ enum EndureVertexDescriptors {
 
     static func kitTile() -> MTLVertexDescriptor {
         let vd = MTLVertexDescriptor()
+        // Buffer 0: per-vertex EndureKitVertex (32 bytes)
         vd.attributes[0].format = .float3
         vd.attributes[0].offset = 0
         vd.attributes[0].bufferIndex = 0
@@ -804,6 +931,26 @@ enum EndureVertexDescriptors {
 
         vd.layouts[0].stride = MemoryLayout<EndureKitVertex>.stride
         vd.layouts[0].stepFunction = .perVertex
+
+        // Buffer 1: per-instance EndureKitTileInstance (64 bytes)
+        vd.attributes[3].format = .float4
+        vd.attributes[3].offset = 0
+        vd.attributes[3].bufferIndex = 1
+
+        vd.attributes[4].format = .float4
+        vd.attributes[4].offset = 16
+        vd.attributes[4].bufferIndex = 1
+
+        vd.attributes[5].format = .float4
+        vd.attributes[5].offset = 32
+        vd.attributes[5].bufferIndex = 1
+
+        vd.attributes[6].format = .float4
+        vd.attributes[6].offset = 48
+        vd.attributes[6].bufferIndex = 1
+
+        vd.layouts[1].stride = MemoryLayout<EndureKitTileInstance>.stride
+        vd.layouts[1].stepFunction = .perInstance
         return vd
     }
 }

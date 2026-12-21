@@ -205,9 +205,13 @@ final class ImmersiveMapRenderDriver: NSObject {
             return false
         }
 
+        // D-19 (upstream 9eab2a6): consume the one-shot request BEFORE calling
+        // render(to:drawable:) so any invalidation fired synchronously during
+        // rendering is preserved for the next tick instead of being cleared.
+        pacing.consumeOneFrameRequest()
         let didSchedule = renderer?.render(to: layer, drawable: drawable) ?? false
-        if didSchedule {
-            pacing.consumeOneFrameRequest()
+        if !didSchedule {
+            pacing.requestOneFrame(reason: .externalStateChanged)
         }
         applyDisplayLinkState()
         return didSchedule

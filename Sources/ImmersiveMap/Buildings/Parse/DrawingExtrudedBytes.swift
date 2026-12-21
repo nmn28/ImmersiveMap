@@ -11,6 +11,9 @@ struct DrawingExtrudedBytes {
     /// Where the volumes a model stands in for lie in `indices`, by the
     /// model's id, each model's runs in ascending order.
     var modelRanges: [String: [Range<Int>]] = [:]
+    /// Where each building's volumes lie in `indices`, by the building's
+    /// OSM/MVT feature id, each feature's runs in ascending order.
+    var featureRanges: [UInt64: [Range<Int>]] = [:]
     /// Each volume's anchor, the centre of its footprint's bounds in tile
     /// units (render space), by the ordinal its vertices carry
     /// (`ExtrudedVertexIn.buildingOrdinal`): where the relief's height

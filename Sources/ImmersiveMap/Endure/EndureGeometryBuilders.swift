@@ -34,7 +34,7 @@ enum EndureGeometryBuilders {
         let metersPerDegLat = 111_320.0
         let metersPerDegLng = metersPerDegLat * cosLat
 
-        // Convert geographic points into local metric positions (+X east, +Y up, +Z north).
+        // Convert geographic points into local Z-up metric positions (+X east, +Y north, +Z up).
         var positions: [SIMD3<Float>] = []
         positions.reserveCapacity(route.points.count)
         var cumulativeDist: [Float] = [0]
@@ -45,7 +45,7 @@ enum EndureGeometryBuilders {
             let north = Float((pt.latitude - originLat) * metersPerDegLat)
             let terrainElev = elevationSampler(pt.longitude, pt.latitude) ?? 0
             let up = Float(terrainElev + pt.elevationOffsetMeters)
-            let p = SIMD3<Float>(east, up, north)
+            let p = SIMD3<Float>(east, north, up)
             positions.append(p)
             if i > 0 {
                 let d = simd_length(p - positions[i - 1])
@@ -66,8 +66,8 @@ enum EndureGeometryBuilders {
             let curr = positions[i]
             let next = i + 1 < positions.count ? positions[i + 1] : positions[i]
 
-            var dirA = SIMD2<Float>(curr.x - prev.x, curr.z - prev.z)
-            var dirB = SIMD2<Float>(next.x - curr.x, next.z - curr.z)
+            var dirA = SIMD2<Float>(curr.x - prev.x, curr.y - prev.y)
+            var dirB = SIMD2<Float>(next.x - curr.x, next.y - curr.y)
             let lenA = simd_length(dirA)
             let lenB = simd_length(dirB)
             dirA = lenA > 1e-5 ? dirA / lenA : .zero
@@ -96,10 +96,12 @@ enum EndureGeometryBuilders {
 
             let offset = miter * (halfWidth * miterScale)
             let progressV = cumulativeDist[i] / totalDist
-            let color = route.points[i].color
+            let ptColor = route.points[i].color
+            let defaultWhite = SIMD4<Float>(1, 1, 1, 1)
+            let color = (ptColor == defaultWhite) ? route.activeColor : ptColor
 
-            let leftPos = SIMD3<Float>(curr.x - offset.x, curr.y, curr.z - offset.y)
-            let rightPos = SIMD3<Float>(curr.x + offset.x, curr.y, curr.z + offset.y)
+            let leftPos = SIMD3<Float>(curr.x - offset.x, curr.y - offset.y, curr.z)
+            let rightPos = SIMD3<Float>(curr.x + offset.x, curr.y + offset.y, curr.z)
 
             vertices.append(EndureRouteVertex(pos: leftPos, uv: SIMD2<Float>(-1.0, progressV), color: color))
             vertices.append(EndureRouteVertex(pos: rightPos, uv: SIMD2<Float>(1.0, progressV), color: color))
@@ -135,18 +137,18 @@ enum EndureGeometryBuilders {
 
         for volume in volumes {
             let cx = Float((volume.longitude - originLng) * metersPerDegLng)
-            let cz = Float((volume.latitude - originLat) * metersPerDegLat)
+            let cy = Float((volume.latitude - originLat) * metersPerDegLat)
             let baseElev = Float(volume.baseElevationMeters ?? (elevationSampler(volume.longitude, volume.latitude) ?? 0))
 
             switch volume.kind {
             case let .wildfireHotspot(frp, radiusMeters):
                 // Wildfire hotspot column height scales as frp * 50 metres (minimum 20m).
                 let height = max(20.0, frp * 50.0)
-                appendCylinder(center: SIMD3<Float>(cx, baseElev, cz),
+                appendCylinder(center: SIMD3<Float>(cx, cy, baseElev),
                                bottomRadius: max(radiusMeters, 4.0),
                                topRadius: max(radiusMeters * 0.45, 2.0),
                                height: height,
-                               topOffsetXZ: .zero,
+                               topOffsetXY: .zero,
                                segments: 12,
                                color: volume.color,
                                vertices: &vertices,
@@ -154,7 +156,7 @@ enum EndureGeometryBuilders {
 
             case let .firePerimeter(radiusMeters, wallHeightMeters):
                 // Glowing 200m (default) fire perimeter ring wall.
-                appendRingWall(center: SIMD3<Float>(cx, baseElev, cz),
+                appendRingWall(center: SIMD3<Float>(cx, cy, baseElev),
                                radius: max(radiusMeters, 10.0),
                                height: max(wallHeightMeters, 4.0),
                                segments: 32,
@@ -163,22 +165,22 @@ enum EndureGeometryBuilders {
                                indices: &indices)
 
             case let .aqiColumn(_, heightMeters, radiusMeters):
-                appendCylinder(center: SIMD3<Float>(cx, baseElev, cz),
+                appendCylinder(center: SIMD3<Float>(cx, cy, baseElev),
                                bottomRadius: max(radiusMeters, 6.0),
                                topRadius: max(radiusMeters, 6.0),
                                height: max(heightMeters, 10.0),
-                               topOffsetXZ: .zero,
+                               topOffsetXY: .zero,
                                segments: 12,
                                color: volume.color,
                                vertices: &vertices,
                                indices: &indices)
 
             case let .smokePlume(heightMeters, radiusMeters, driftMeters):
-                appendCylinder(center: SIMD3<Float>(cx, baseElev, cz),
+                appendCylinder(center: SIMD3<Float>(cx, cy, baseElev),
                                bottomRadius: max(radiusMeters * 0.4, 6.0),
                                topRadius: max(radiusMeters * 2.2, 18.0),
                                height: max(heightMeters, 30.0),
-                               topOffsetXZ: driftMeters,
+                               topOffsetXY: driftMeters,
                                segments: 14,
                                color: volume.color,
                                vertices: &vertices,
@@ -194,7 +196,7 @@ enum EndureGeometryBuilders {
                                        bottomRadius: Float,
                                        topRadius: Float,
                                        height: Float,
-                                       topOffsetXZ: SIMD2<Float>,
+                                       topOffsetXY: SIMD2<Float>,
                                        segments: Int,
                                        color: SIMD4<Float>,
                                        vertices: inout [EndureVolumeVertex],
@@ -206,13 +208,14 @@ enum EndureGeometryBuilders {
             let angle = Float(i) / Float(segments) * (2.0 * .pi)
             let ca = cos(angle)
             let sa = sin(angle)
-            let n = simd_normalize(SIMD3<Float>(ca, 0.2, sa))
-            let bot = SIMD3<Float>(center.x + ca * bottomRadius, center.y, center.z + sa * bottomRadius)
-            let top = SIMD3<Float>(center.x + topOffsetXZ.x + ca * topRadius,
-                                   center.y + height,
-                                   center.z + topOffsetXZ.y + sa * topRadius)
-            vertices.append(EndureVolumeVertex(pos: bot, normal: n, color: color))
-            vertices.append(EndureVolumeVertex(pos: top, normal: n, color: topColor))
+            // Z-up outward normal (+X east, +Y north, +Z up)
+            let n = simd_normalize(SIMD3<Float>(ca, sa, 0.2))
+            let bot = SIMD3<Float>(center.x + ca * bottomRadius, center.y + sa * bottomRadius, center.z)
+            let top = SIMD3<Float>(center.x + topOffsetXY.x + ca * topRadius,
+                                   center.y + topOffsetXY.y + sa * topRadius,
+                                   center.z + height)
+            vertices.append(EndureVolumeVertex(pos: bot, normal: n, color: color, heightFrac: 0.0))
+            vertices.append(EndureVolumeVertex(pos: top, normal: n, color: topColor, heightFrac: 1.0))
         }
 
         for i in 0..<segments {
@@ -220,7 +223,8 @@ enum EndureGeometryBuilders {
             let b = a + 1
             let c = a + 2
             let d = a + 3
-            indices.append(contentsOf: [a, b, c, b, d, c])
+            // RH CCW outward winding in Z-up: (bot_i, bot_i+1, top_i) and (bot_i+1, top_i+1, top_i)
+            indices.append(contentsOf: [a, c, b, c, d, b])
         }
     }
 
@@ -235,7 +239,7 @@ enum EndureGeometryBuilders {
                        bottomRadius: radius,
                        topRadius: radius,
                        height: height,
-                       topOffsetXZ: .zero,
+                       topOffsetXY: .zero,
                        segments: segments,
                        color: color,
                        vertices: &vertices,

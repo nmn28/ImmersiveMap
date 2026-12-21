@@ -214,13 +214,16 @@ enum RenderGraphFactory {
             tileWorkingSetSubsystem,
             tileProjectionIndexSubsystem,
             sceneModelSubsystem,
+            // D-24: EndureWorld updates BEFORE BuildingExtrusion so
+            // `proceduralCoveredTiles` (including kitTiles) and `appHiddenOsmIds`
+            // are fresh on the same frame before plain buildings plan/draw.
+            endureWorldSubsystem,
             // Before the model tiles, whose models take the height of the
             // buildings they come in over, and before the labels, which
             // stand on the roofs (`BuildingFrameState`).
             buildingExtrusionSubsystem,
             modelTileSubsystem,
             endureRasterOverlaySubsystem,
-            endureWorldSubsystem,
             baseLabelSubsystem,
             baseLabelDrawSubsystem,
             roadLabelDrawSubsystem,

@@ -163,6 +163,7 @@ struct BuildingFeatureReader {
                                                                      edgeRadius: candidate.edgeRadius,
                                                                      tileExtent: Float(tileExtent),
                                                                      quarter: candidate.quarter) {
+                extrudedMesh.buildingId = candidate.buildingId
                 extrudedMesh.modelID = candidate.modelID
                 extrudedMesh.quarter = candidate.quarter
                 meshesByStyle[candidate.styleKey, default: []].append(extrudedMesh)

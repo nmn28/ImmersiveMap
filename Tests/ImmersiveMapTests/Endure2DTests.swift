@@ -53,8 +53,8 @@ final class Endure2DTests: XCTestCase {
     // MARK: - 2. EndureRasterOverlay.metal Entry Points, LRU Cache, Opacity & Offscreen Render
 
     func testRasterOverlayShaderEntryPointsOpacityLRUAndOffscreenRender() throws {
-        // Uniform layout parity
-        XCTAssertEqual(MemoryLayout<EndureRasterOverlayUniforms>.stride, 112)
+        // Uniform layout parity (80B RasterOverlayUniforms from endure_raster_overlay.metal)
+        XCTAssertEqual(MemoryLayout<EndureRasterOverlayUniforms>.stride, 80)
         XCTAssertEqual(MemoryLayout<EndureRasterOverlayUniforms>.alignment, 16)
 
         // Zoom-interpolated opacity math
@@ -78,9 +78,9 @@ final class Endure2DTests: XCTestCase {
         let library = try RendererSetup.makeLibrary(metalDevice: device, bundle: bundle)
         let queue = try XCTUnwrap(device.makeCommandQueue())
 
-        // Verify EndureRasterOverlay.metal entry points exist in default.metallib
-        XCTAssertNotNil(library.makeFunction(name: "endureRasterOverlayVertex"))
-        XCTAssertNotNil(library.makeFunction(name: "endureRasterOverlayFragment"))
+        // Verify Naga-generated endure_raster_overlay.metal entry points exist in default.metallib
+        XCTAssertNotNil(library.makeFunction(name: "endure_raster_overlay_vs_raster"))
+        XCTAssertNotNil(library.makeFunction(name: "endure_raster_overlay_fs_raster"))
 
         // Verify 64-tile LRU eviction & PNG decoding
         let cache = EndureRasterTileTextureCache(maxEntries: 64)
@@ -137,11 +137,17 @@ final class Endure2DTests: XCTestCase {
             label: "TestRadarTile"
         ))
 
+        let tileModel = simd_float4x4(columns: (
+            SIMD4<Float>(1.0, 0, 0, 0),
+            SIMD4<Float>(0, 1.0, 0, 0),
+            SIMD4<Float>(0, 0, 1.0, 0),
+            SIMD4<Float>(-0.5, -0.5, 0, 1)
+        ))
         var uniforms = EndureRasterOverlayUniforms(
-            mvp: matrix_identity_float4x4,
-            tileRect: SIMD4<Float>(-0.5, -0.5, 1.0, 0.0),
-            uvRect: SIMD4<Float>(0, 0, 1, 1),
-            params: SIMD4<Float>(0.5, 0, 0, 0)
+            projectionView: tileModel,
+            opacity: 0.5,
+            depthBias: 0,
+            premultiplied: 1
         )
 
         let cmdBuf = try XCTUnwrap(queue.makeCommandBuffer())
@@ -160,8 +166,10 @@ final class Endure2DTests: XCTestCase {
         let enc = try XCTUnwrap(cmdBuf.makeRenderCommandEncoder(descriptor: pass))
         enc.setRenderPipelineState(resources.rasterOverlayPipeline)
         enc.setDepthStencilState(depthDisabled)
+        enc.setFrontFacing(.counterClockwise)
         enc.setCullMode(.none)
-        enc.setVertexBytes(&uniforms, length: MemoryLayout<EndureRasterOverlayUniforms>.stride, index: 0)
+        enc.setVertexBuffer(resources.rasterQuadVertexBuffer, offset: 0, index: 0)
+        enc.setVertexBytes(&uniforms, length: MemoryLayout<EndureRasterOverlayUniforms>.stride, index: 2)
         enc.setFragmentBytes(&uniforms, length: MemoryLayout<EndureRasterOverlayUniforms>.stride, index: 0)
         enc.setFragmentTexture(rasterTex, index: 0)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
@@ -347,14 +355,14 @@ final class Endure2DTests: XCTestCase {
         assertColor(lightTheme.layers.roads.motorway, hex: 0xffffff)
         assertColor(lightTheme.layers.roads.minor, hex: 0xebebeb)
 
-        // Dark exact hex verification: earth #1a1d24, water #243447, grass/park #223b2c, buildings #111111, roads #474747/#3d3d3d
+        // Dark exact hex verification: earth #1a1d24, water #243447, grass/park #223b2c, buildings #262b36, roads #474747/#3d3d3d
         let darkTheme = try XCTUnwrap(try EndureMapStylePreset.dark.makeSettings().mapStyle.basemapTheme)
         assertColor(darkTheme.layers.land, hex: 0x1a1d24)
         assertColor(darkTheme.layers.water, hex: 0x243447)
         assertColor(darkTheme.layers.grass, hex: 0x223b2c)
         assertColor(darkTheme.layers.roads.marking, hex: 0x7c8290)
         assertColor(darkTheme.layers.roads.rail, hex: 0x525866)
-        assertColor(darkTheme.features.buildingFillColor, hex: 0x111111)
+        assertColor(darkTheme.features.buildingFillColor, hex: 0x262b36)
         assertColor(darkTheme.layers.roads.motorway, hex: 0x474747)
         assertColor(darkTheme.layers.roads.minor, hex: 0x3d3d3d)
 

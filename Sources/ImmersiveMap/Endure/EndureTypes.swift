@@ -137,12 +137,17 @@ public struct EndureEnvironmentSettings: Equatable, Sendable {
 
     public static let `default` = EndureEnvironmentSettings()
 
-    /// Converts high-level settings into the 160-byte GPU uniform struct.
+    /// Converts high-level settings into the 160-byte GPU uniform struct
+    /// matching Core WGSL `EndureEnvironmentUniform` (Z-up sun, ice thickness in metres,
+    /// wind vector in m/s, `windVecAndPad.z = metersPerWorldUnit`).
     public func makeUniforms(frameTimeSeconds: Float,
                              highlightSeedOverride: Float? = nil,
-                             weatherOverride: EndureWeatherSettings? = nil) -> EndureEnvironmentUniforms {
+                             weatherOverride: EndureWeatherSettings? = nil,
+                             metersPerWorldUnit: Float = 1.0) -> EndureEnvironmentUniforms {
         let len = simd_length(sunDirection)
         let sDir = len > 1e-5 ? sunDirection / len : SIMD3<Float>(0.45, 0.78, 0.43)
+        // Swizzle Swift Y-up (+X east, +Y up, +Z north) -> Core WGSL Z-up (+X east, +Y north, +Z up).
+        let sDirZUp = SIMD3<Float>(sDir.x, sDir.z, sDir.y)
         let effectiveTime = timeSeconds ?? frameTimeSeconds
         let effectiveHighlight = highlightSeedOverride ?? highlightSeed
         let effectiveRain = weatherOverride.map { w in
@@ -158,18 +163,19 @@ public struct EndureEnvironmentSettings: Equatable, Sendable {
         } else {
             effectiveWindVec = windVector
         }
+        let windVelocityMps = effectiveWindVec * effectiveWindSpeed
 
         return EndureEnvironmentUniforms(
-            sunDirAndNight: SIMD4<Float>(sDir.x, sDir.y, sDir.z, nightFactor),
+            sunDirAndNight: SIMD4<Float>(sDirZUp.x, sDirZUp.y, sDirZUp.z, nightFactor),
             sunColorAndDusk: SIMD4<Float>(sunColor.x, sunColor.y, sunColor.z, duskFactor),
             ambientColorAndHour: SIMD4<Float>(ambientColor.x, ambientColor.y, ambientColor.z, localHour),
             fogColorAndNear: SIMD4<Float>(fogColor.x, fogColor.y, fogColor.z, fogNearMeters),
             fogParams: SIMD4<Float>(fogFarMeters, snowDepthMeters, wetness, effectiveTime),
             fxParams: SIMD4<Float>(bloomStrength, ssaoStrength, effectiveFlash, effectiveHighlight),
             avatarCutout: SIMD4<Float>(avatarCutoutScreenPx.x, avatarCutoutScreenPx.y, avatarCutoutDepth, avatarCutoutRadiusPx),
-            waterParams0: SIMD4<Float>(iceCover, riverIce, seaIce, iceThicknessCm),
+            waterParams0: SIMD4<Float>(iceCover, riverIce, seaIce, iceThicknessCm * 0.01),
             waterParams1: SIMD4<Float>(effectiveWindSpeed, swellHeightMeters, effectiveRain, effectiveClouds),
-            windVecAndPad: SIMD4<Float>(effectiveWindVec.x, effectiveWindVec.y, causticScale, 0)
+            windVecAndPad: SIMD4<Float>(windVelocityMps.x, windVelocityMps.y, metersPerWorldUnit, 0)
         )
     }
 
@@ -202,6 +208,10 @@ public struct EndureEnvironmentSettings: Equatable, Sendable {
         updated.scene.fog.skyColor = ImmersiveMapRGBCurve(skyColor)
         updated.scene.groundFog.color = ImmersiveMapRGBCurve(fogColor)
         updated.scene.atmosphere.color = ImmersiveMapRGBCurve(skyColor)
+
+        // Attenuate CSM shadow strength by (1 - night) so nocturnal scenes drop daytime sun shadows (D-14).
+        let dayStrengthScale = 1.0 - night
+        updated.scene.shadows.strength = settings.scene.shadows.strength.map { $0 * dayStrengthScale }
 
         // Starfield brightens smoothly at night and dims during daytime.
         let starScale = max(0.15, night)
@@ -495,6 +505,7 @@ public enum EndurePickResult: Equatable, Sendable {
 /// per-tile immutable instance buffers).
 public struct EndureGpuStats: Equatable, Sendable {
     public var buildingAndWaterGpuBytes: Int
+    public var propsAndOverlaysGpuBytes: Int
     public var kitPaletteCount: Int
     public var kitPaletteBytes: Int
     public var kitModuleCount: Int
@@ -523,6 +534,7 @@ public struct EndureGpuStats: Equatable, Sendable {
     public var totalGpuBytes: Int
 
     public init(buildingAndWaterGpuBytes: Int = 0,
+                propsAndOverlaysGpuBytes: Int = 0,
                 kitPaletteCount: Int = 0,
                 kitPaletteBytes: Int = 0,
                 kitModuleCount: Int = 0,
@@ -539,6 +551,7 @@ public struct EndureGpuStats: Equatable, Sendable {
                 textureBytes: Int = 0,
                 tileCount: Int = 0) {
         self.buildingAndWaterGpuBytes = buildingAndWaterGpuBytes
+        self.propsAndOverlaysGpuBytes = propsAndOverlaysGpuBytes
         self.kitPaletteCount = kitPaletteCount
         self.kitPaletteBytes = kitPaletteBytes
         self.kitModuleCount = kitModuleCount
@@ -554,7 +567,7 @@ public struct EndureGpuStats: Equatable, Sendable {
         self.textureCount = textureCount
         self.textureBytes = textureBytes
         self.tileCount = tileCount
-        self.totalGpuBytes = buildingAndWaterGpuBytes + kitPaletteBytes + kitModuleBytes + kitTileInstanceBytes
+        self.totalGpuBytes = buildingAndWaterGpuBytes + propsAndOverlaysGpuBytes + kitPaletteBytes + kitModuleBytes + kitTileInstanceBytes
     }
 
     public static let zero = EndureGpuStats()

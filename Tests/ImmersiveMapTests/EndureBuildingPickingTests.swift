@@ -542,11 +542,12 @@ final class EndureBuildingPickingTests: XCTestCase {
         let library = try RendererSetup.makeLibrary(metalDevice: device, bundle: bundle)
         let queue = try XCTUnwrap(device.makeCommandQueue())
 
-        // Verify EndureKitTiles.metal compiled cleanly with all 3 entry points.
+        // Verify generated endure_kit_tiles.metal + endure_kit_tiles_night.metal compiled cleanly.
         let names = Set(library.functionNames)
-        XCTAssertTrue(names.contains("endureKitTileShadowVertex"))
-        XCTAssertTrue(names.contains("endureKitTileVertex"))
-        XCTAssertTrue(names.contains("endureKitTileFragment"))
+        XCTAssertTrue(names.contains("endure_kit_tiles_vs_shadow"))
+        XCTAssertTrue(names.contains("endure_kit_tiles_vs_main"))
+        XCTAssertTrue(names.contains("endure_kit_tiles_fs_main"))
+        XCTAssertTrue(names.contains("endure_kit_tiles_night_fs_main"))
 
         let build = SharedGPUResourceBuild(device: device,
                                            library: library,
@@ -585,12 +586,6 @@ final class EndureBuildingPickingTests: XCTestCase {
         let paletteTex = try XCTUnwrap(EndureSharedResources.makeSRGBRGBA8Texture(
             device: device, data: Data([180, 160, 140, 255]), width: 1, height: 1, label: "TestNeutralKitPal"
         ))
-        let shadowFallback = FallbackDepthTexture.make(
-            device: device,
-            pixelFormat: ShadowCascadeAtlas.depthPixelFormat,
-            arrayLength: ShadowCascadeAtlas.sliceCount,
-            label: "TestHighlightShadowFallback"
-        )
 
         let width = 64
         let height = 64
@@ -610,12 +605,11 @@ final class EndureBuildingPickingTests: XCTestCase {
             SIMD4<Float>(0, 0, -0.05, 0),
             SIMD4<Float>(0, 0, 0.5, 1)
         ))
-        var camera = CameraUniform(matrix: ortho, eye: SIMD3<Float>(0, 0, 10), padding: 0)
+        var camera = EndureBuildingCamera(projectionView: ortho,
+                                          cameraPos: SIMD4<Float>(0, 0, 10, 0))
         var tileUniform = EndureKitTileUniform(model: matrix_identity_float4x4, originAndScale: SIMD4<Float>(0, 0, 0, 1))
         var disabledRelief = EndureKitReliefUniforms.disabled
         var env = EndureEnvironmentSettings.default.makeUniforms(frameTimeSeconds: 0, highlightSeedOverride: 0.37)
-        var shadowUniform = ShadowUniform.disabled
-        var groundFogUniform = GroundFogUniform.disabled
 
         let cmdBuf = try XCTUnwrap(queue.makeCommandBuffer())
         let pass = MTLRenderPassDescriptor()
@@ -634,21 +628,19 @@ final class EndureBuildingPickingTests: XCTestCase {
 
         let enc = try XCTUnwrap(cmdBuf.makeRenderCommandEncoder(descriptor: pass))
         enc.setCullMode(.none)
+        enc.setFrontFacing(.counterClockwise)
         enc.setDepthStencilState(resources.surfaceMaskState)
         enc.setStencilReferenceValue(TileSourceStencilPriority.surfaceMaskBit)
         enc.setRenderPipelineState(resources.kitTilePipeline)
         enc.setVertexBuffer(packed.buffer, offset: packed.layout.vertexOffset, index: 0)
-        enc.setVertexBytes(&camera, length: MemoryLayout<CameraUniform>.stride, index: 1)
-        enc.setVertexBytes(&tileUniform, length: MemoryLayout<EndureKitTileUniform>.stride, index: 2)
-        enc.setVertexBuffer(instBuf, offset: 0, index: 3)
+        enc.setVertexBuffer(instBuf, offset: 0, index: 1)
+        enc.setVertexBytes(&camera, length: MemoryLayout<EndureBuildingCamera>.stride, index: 2)
+        enc.setVertexBytes(&tileUniform, length: MemoryLayout<EndureKitTileUniform>.stride, index: 3)
         enc.setVertexBytes(&disabledRelief, length: MemoryLayout<EndureKitReliefUniforms>.stride, index: 4)
         enc.setVertexTexture(resources.fallbackReliefTexture, index: 0)
-        enc.setVertexSamplerState(resources.reliefSampler, index: 0)
-        enc.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
-        enc.setFragmentBytes(&shadowUniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
-        enc.setFragmentBytes(&groundFogUniform, length: MemoryLayout<GroundFogUniform>.stride, index: 12)
+        enc.setFragmentBytes(&camera, length: MemoryLayout<EndureBuildingCamera>.stride, index: 0)
+        enc.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
         enc.setFragmentTexture(paletteTex, index: 0)
-        enc.setFragmentTexture(shadowFallback, index: 1)
         enc.drawIndexedPrimitives(type: .triangle,
                                   indexCount: packed.layout.stdIndexCount,
                                   indexType: .uint32,

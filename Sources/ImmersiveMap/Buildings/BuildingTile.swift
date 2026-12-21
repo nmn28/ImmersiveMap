@@ -39,6 +39,9 @@ final class BuildingTile: @unchecked Sendable {
     /// Where the volumes a model stands in for lie in `indices`
     /// (`DrawingExtrudedBytes.modelRanges`).
     let modelRanges: [String: [Range<Int>]]
+    /// Where each building's volumes lie in `indices`, by OSM/MVT feature id
+    /// (`DrawingExtrudedBytes.featureRanges`).
+    let featureRanges: [UInt64: [Range<Int>]]
     /// Each volume's anchor by its ordinal
     /// (`DrawingExtrudedBytes.buildingAnchors`), where the relief lifts it
     /// from.
@@ -68,6 +71,7 @@ final class BuildingTile: @unchecked Sendable {
         self.styles = styles
         indexType = narrowed == nil ? .uint32 : .uint16
         modelRanges = mesh.modelRanges
+        featureRanges = mesh.featureRanges
         buildingAnchors = mesh.buildingAnchors
         quarterIndexStarts = mesh.quarterIndexStarts.map(Int.init)
         roofs = parsed.roofs
@@ -84,20 +88,38 @@ final class BuildingTile: @unchecked Sendable {
     }
 
     /// The runs of the tile's indices to draw when the buildings of
-    /// `models` are left out, in ascending order. Nil when the tile has none
-    /// of them and draws whole.
-    func indexRuns(hidingModels models: Set<String>) -> [Range<Int>]? {
-        Self.indexRuns(of: modelRanges, indexCount: indices.count, hidingModels: models)
+    /// `models` and `featureIds` are left out, in ascending order. Nil when
+    /// the tile has none of them and draws whole.
+    func indexRuns(hidingModels models: Set<String>,
+                   hidingFeatureIds featureIds: Set<UInt64> = []) -> [Range<Int>]? {
+        Self.indexRuns(of: modelRanges,
+                       featureRanges: featureRanges,
+                       indexCount: indices.count,
+                       hidingModels: models,
+                       hidingFeatureIds: featureIds)
     }
 
     static func indexRuns(of modelRanges: [String: [Range<Int>]],
+                          featureRanges: [UInt64: [Range<Int>]] = [:],
                           indexCount: Int,
-                          hidingModels models: Set<String>) -> [Range<Int>]? {
-        // A tile names a few models and the frame may draw many.
-        let hidden = modelRanges.filter { models.contains($0.key) }.flatMap(\.value).sorted { $0.lowerBound < $1.lowerBound }
+                          hidingModels models: Set<String>,
+                          hidingFeatureIds featureIds: Set<UInt64> = []) -> [Range<Int>]? {
+        // A tile names a few models/features and the frame may hide many.
+        var hidden: [Range<Int>] = []
+        if models.isEmpty == false && modelRanges.isEmpty == false {
+            for (modelID, ranges) in modelRanges where models.contains(modelID) {
+                hidden.append(contentsOf: ranges)
+            }
+        }
+        if featureIds.isEmpty == false && featureRanges.isEmpty == false {
+            for (featureId, ranges) in featureRanges where featureIds.contains(featureId) {
+                hidden.append(contentsOf: ranges)
+            }
+        }
         guard hidden.isEmpty == false else {
             return nil
         }
+        hidden.sort { $0.lowerBound < $1.lowerBound }
         var runs: [Range<Int>] = []
         var cursor = 0
         for range in hidden {

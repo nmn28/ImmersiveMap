@@ -82,8 +82,23 @@ struct ReplacedBuildings: Equatable {
         return result
     }
 
+    /// True when `tile` or any descendant of `tile` at any finer zoom (`z+1`, `z+2`, ...)
+    /// is in `proceduralCoveredTiles`.
+    private func hasCoveredDescendantOrExact(_ tile: Tile) -> Bool {
+        if proceduralCoveredTiles.contains(tile) {
+            return true
+        }
+        for covered in proceduralCoveredTiles where covered.z > tile.z {
+            if covered.findParentTile(atZoom: tile.z) == tile {
+                return true
+            }
+        }
+        return false
+    }
+
     /// True when `tile` is completely covered by one or more procedural
-    /// building tiles (exact match, ancestor match, or all four child quarters).
+    /// building tiles (exact match, ancestor match, or all four child quarters
+    /// having covered descendants at any finer zoom).
     func isTileCoveredByProcedural(_ tile: Tile) -> Bool {
         guard proceduralCoveredTiles.isEmpty == false else {
             return false
@@ -100,7 +115,7 @@ struct ReplacedBuildings: Equatable {
             var coveredQuarters = 0
             for quarter in 0..<TileQuarters.count {
                 let child = TileQuarters.child(of: tile, quarter: quarter)
-                if proceduralCoveredTiles.contains(child) {
+                if hasCoveredDescendantOrExact(child) {
                     coveredQuarters += 1
                 }
             }
@@ -112,8 +127,8 @@ struct ReplacedBuildings: Equatable {
     }
 
     /// Returns a 4-bit mask of quarters (`TileQuarters`) of `tile` that are
-    /// NOT covered by procedural building tiles (`TileQuarters.all` when none
-    /// of its children are covered, `0` when all four are covered).
+    /// NOT covered by procedural building tiles at any finer zoom (`z+1`, `z+2`, ...)
+    /// (`TileQuarters.all` when no quarter has covered descendants, `0` when all four are covered).
     func visibleQuarterMask(for tile: Tile) -> UInt8 {
         guard proceduralCoveredTiles.isEmpty == false else {
             return TileQuarters.all
@@ -127,7 +142,7 @@ struct ReplacedBuildings: Equatable {
         var mask: UInt8 = 0
         for quarter in 0..<TileQuarters.count {
             let child = TileQuarters.child(of: tile, quarter: quarter)
-            if proceduralCoveredTiles.contains(child) == false {
+            if hasCoveredDescendantOrExact(child) == false {
                 mask |= UInt8(1 << quarter)
             }
         }

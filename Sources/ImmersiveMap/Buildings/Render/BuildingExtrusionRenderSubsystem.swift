@@ -75,7 +75,28 @@ final class BuildingExtrusionRenderSubsystem: RenderSubsystem {
     }
 
     func update(frameContext: FrameContext) {
-        let placements = planPlacements(frameContext: frameContext)
+        let rawPlacements = planPlacements(frameContext: frameContext)
+        // D-24: EndureWorld updates BEFORE BuildingExtrusion, so proceduralCoveredTiles
+        // (including active kit tiles) is fresh on the exact same frame. Subtract covered
+        // quarters cleanly on tiles that carry quarterIndexStarts, and omit fully covered tiles.
+        let replaced = frameContext.state[SceneModelFrameState.self].replacedBuildings
+        let placements: [BuildingPlacement]
+        if replaced.proceduralCoveredTiles.isEmpty {
+            placements = rawPlacements
+        } else {
+            placements = rawPlacements.compactMap { placement -> BuildingPlacement? in
+                let mask = replaced.visibleQuarterMask(for: placement.buildingTile.tile)
+                if mask == 0 { return nil }
+                if placement.buildingTile.quarterIndexStarts.count == TileQuarters.count + 1 {
+                    let clipped = placement.quarters & mask
+                    guard clipped != 0 else { return nil }
+                    return BuildingPlacement(buildingTile: placement.buildingTile,
+                                             placeIn: placement.placeIn,
+                                             quarters: clipped)
+                }
+                return placement
+            }
+        }
         // The frame's settings: a change applies to the open map.
         let extrusion = frameContext.services.settings.scene.extrusion
         let cameraRaises = frameContext.planningZoom >= extrusion.buildingsMinimumZoom
@@ -171,8 +192,8 @@ final class BuildingExtrusionRenderSubsystem: RenderSubsystem {
             // The casters are the building coverage, the same partition the
             // world pass draws, so a building casts exactly once a window.
             let sceneModels = frameContext.state[SceneModelFrameState.self]
-        hiddenBuildingIndexBuffers.update(hidingModels: sceneModels.drawnModelIDs,
-                                          proceduralCoveredTiles: sceneModels.replacedBuildings.proceduralCoveredTiles)
+            hiddenBuildingIndexBuffers.update(hidingModels: sceneModels.drawnModelIDs,
+                                              replacedBuildings: sceneModels.replacedBuildings)
             BuildingExtrusionDrawer.drawShadowCasters(renderEncoder: encoder,
                                                       lightProjectionView: lightProjectionView,
                                                       items: items,
@@ -190,7 +211,7 @@ final class BuildingExtrusionRenderSubsystem: RenderSubsystem {
                                                           fallbackTexture: shadowFallbackTexture)
         let sceneModels = frameContext.state[SceneModelFrameState.self]
         hiddenBuildingIndexBuffers.update(hidingModels: sceneModels.drawnModelIDs,
-                                          proceduralCoveredTiles: sceneModels.replacedBuildings.proceduralCoveredTiles)
+                                          replacedBuildings: sceneModels.replacedBuildings)
         GroundFogUniform.bind(GroundFogUniform.resolveForBuildings(frameContext: frameContext), encoder: encoder)
         // The buildings' colours are the frame's palette's (`TilePaletteFrame`).
         frameContext.state[TilePaletteFrame.self].bind(encoder: encoder)

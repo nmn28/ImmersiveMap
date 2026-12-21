@@ -95,20 +95,38 @@ enum EndureReliefResolver {
         return Tile.containing(normalizedWorld: centerNorm, zoom: z)
     }
 
-    /// Builds `EndureReliefLiftUniforms` for a tile from its resolved `GroundRelief`
-    /// and frame relief parameters, or `.disabled` when relief is inactive or pending.
+    /// Builds `EndureBuildingReliefUniforms` (`frame` first, `displacementSubrect` second)
+    /// for procedural buildings & contact rings, or `.disabled` when relief is inactive or pending.
     static func reliefUniforms(for tile: Tile,
                                ground: GroundRelief?,
                                frame: GroundReliefFrame?,
-                               aux: Float = 0) -> EndureReliefLiftUniforms {
+                               aux: Float = 0) -> EndureBuildingReliefUniforms {
         guard let frame, frame.isActive, frame.strength > 0.0001, frame.worldUnitsPerMetre > 0,
               let ground else {
             return .disabled
         }
         let tileSizeM = max(tileSizeMeters(for: tile), 1.0)
-        return EndureReliefLiftUniforms(
+        return EndureBuildingReliefUniforms(
             frame: SIMD4<Float>(frame.worldUnitsPerMetre, frame.datumMetres, frame.strength, aux),
-            subrect: SIMD4<Float>(ground.origin.x, ground.origin.y, ground.scale, tileSizeM)
+            displacementSubrect: SIMD4<Float>(ground.origin.x, ground.origin.y, ground.scale, tileSizeM)
+        )
+    }
+
+    /// Builds `EndureSurfaceReliefUniforms` (`subrect` first, `frame` second)
+    /// for kit tiles (`endure_kit_tiles.metal`) and water tiles (`endure_water.metal`),
+    /// or `.disabled` when relief is inactive or pending.
+    static func surfaceReliefUniforms(for tile: Tile,
+                                      ground: GroundRelief?,
+                                      frame: GroundReliefFrame?,
+                                      aux: Float = 0) -> EndureSurfaceReliefUniforms {
+        guard let frame, frame.isActive, frame.strength > 0.0001, frame.worldUnitsPerMetre > 0,
+              let ground else {
+            return .disabled
+        }
+        let tileSizeM = max(tileSizeMeters(for: tile), 1.0)
+        return EndureSurfaceReliefUniforms(
+            subrect: SIMD4<Float>(ground.origin.x, ground.origin.y, ground.scale, tileSizeM),
+            frame: SIMD4<Float>(frame.worldUnitsPerMetre, frame.datumMetres, frame.strength, aux)
         )
     }
 

@@ -23,8 +23,6 @@ struct EndureSharedResources: SharedGPUResources {
     let volumePipeline: MTLRenderPipelineState
     let rasterOverlayPipeline: MTLRenderPipelineState
     let userLocationPipeline: MTLRenderPipelineState
-    let bloomPipeline: MTLRenderPipelineState
-    let ssaoPipeline: MTLRenderPipelineState
 
     /// Scene depth write + raises `TileSourceStencilPriority.surfaceMaskBit` (0x80)
     /// so horizon haze & flat roads respect Endure procedural buildings & kits.
@@ -45,8 +43,12 @@ struct EndureSharedResources: SharedGPUResources {
     let fallbackReliefTexture: MTLTexture
     /// Single zero `(upperLiftM, baseLiftM)` fallback buffer bound when a tile has no per-building lifts.
     let fallbackBuildingLiftBuffer: MTLBuffer
-    /// Linear clamp-to-edge normalized sampler for vertex `reliefHeights` sampling.
-    let reliefSampler: MTLSamplerState
+    /// Static Z-up unit upper-hemisphere dome mesh (`rings = 10, sectors = 24`) for `endure_weather_vs_clouds`.
+    let cloudDomeVertexBuffer: MTLBuffer
+    let cloudDomeIndexBuffer: MTLBuffer
+    let cloudDomeIndexCount: Int
+    /// Static 6-vertex unit quad buffer (`pos: 0..1`, `uv: 0..1 / 1..0`, 20B) for `endure_raster_overlay_vs_raster`.
+    let rasterQuadVertexBuffer: MTLBuffer
 
     static func make(_ build: SharedGPUResourceBuild) -> EndureSharedResources {
         let device = build.device
@@ -94,111 +96,91 @@ struct EndureSharedResources: SharedGPUResources {
             return desc
         }
 
-        func makePostDescriptor(fragment: String) -> MTLRenderPipelineDescriptor {
-            let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = library.makeFunction(name: "endurePostVertex")
-            desc.fragmentFunction = library.makeFunction(name: fragment)
-            desc.rasterSampleCount = 1
-            desc.colorAttachments[0].pixelFormat = pixelFormat
-            return desc
-        }
-
         let buildingVD = EndureVertexDescriptors.building()
         let instancedVD = EndureVertexDescriptors.instanced()
         let kitTileVD = EndureVertexDescriptors.kitTile()
         let waterVD = EndureVertexDescriptors.water()
         let routeVD = EndureVertexDescriptors.route()
         let volumeVD = EndureVertexDescriptors.volume()
+        let cloudDomeVD = EndureVertexDescriptors.cloudDome()
+        let rasterOverlayVD = EndureVertexDescriptors.rasterOverlay()
         let lightningVD = EndureVertexDescriptors.lightning()
 
-        func makeKitTileWorldDescriptor(forceNightLit: Bool) -> MTLRenderPipelineDescriptor {
-            let desc = MTLRenderPipelineDescriptor()
-            let constants = MTLFunctionConstantValues()
-            var flag = forceNightLit
-            constants.setConstantValue(&flag, type: .bool, index: 0)
-            desc.vertexFunction = library.makeFunction(name: "endureKitTileVertex")
-            desc.fragmentFunction = try! library.makeFunction(name: "endureKitTileFragment", constantValues: constants)
-            desc.vertexDescriptor = kitTileVD
-            desc.rasterSampleCount = sampleCount
-            desc.colorAttachments[0].pixelFormat = pixelFormat
-            desc.depthAttachmentPixelFormat = .mapDepthStencil
-            desc.stencilAttachmentPixelFormat = .mapDepthStencil
-            return desc
-        }
-
         let buildingPipeline = try! device.makeRenderPipelineState(
-            descriptor: makeWorldDescriptor(vertex: "endureBuildingVertex",
-                                            fragment: "endureBuildingFragment",
+            descriptor: makeWorldDescriptor(vertex: "endure_buildings_vs_main",
+                                            fragment: "endure_buildings_fs_main",
                                             vertexDescriptor: buildingVD,
                                             blending: false))
         let buildingShadowPipeline = try! device.makeRenderPipelineState(
-            descriptor: makeShadowDescriptor(vertex: "endureBuildingShadowVertex",
+            descriptor: makeShadowDescriptor(vertex: "endure_buildings_vs_shadow",
                                              vertexDescriptor: buildingVD))
         let contactPipeline = try! device.makeRenderPipelineState(
-            descriptor: makeWorldDescriptor(vertex: "endureContactVertex",
-                                            fragment: "endureContactFragment",
+            descriptor: makeWorldDescriptor(vertex: "endure_buildings_vs_contact",
+                                            fragment: "endure_buildings_fs_contact",
                                             vertexDescriptor: buildingVD,
                                             blending: true))
         let instancedPipeline = try! device.makeRenderPipelineState(
-            descriptor: makeWorldDescriptor(vertex: "endureInstancedVertex",
-                                            fragment: "endureInstancedFragment",
+            descriptor: makeWorldDescriptor(vertex: "endure_kits_vs_main",
+                                            fragment: "endure_kits_fs_main",
                                             vertexDescriptor: instancedVD,
                                             blending: false))
         let instancedShadowPipeline = try! device.makeRenderPipelineState(
-            descriptor: makeShadowDescriptor(vertex: "endureInstancedShadowVertex",
+            descriptor: makeShadowDescriptor(vertex: "endure_kits_vs_shadow",
                                              vertexDescriptor: instancedVD))
         let kitTilePipeline = try! device.makeRenderPipelineState(
-            descriptor: makeKitTileWorldDescriptor(forceNightLit: false))
+            descriptor: makeWorldDescriptor(vertex: "endure_kit_tiles_vs_main",
+                                            fragment: "endure_kit_tiles_fs_main",
+                                            vertexDescriptor: kitTileVD,
+                                            blending: false))
         let kitTileNightPipeline = try! device.makeRenderPipelineState(
-            descriptor: makeKitTileWorldDescriptor(forceNightLit: true))
+            descriptor: makeWorldDescriptor(vertex: "endure_kit_tiles_vs_main",
+                                            fragment: "endure_kit_tiles_night_fs_main",
+                                            vertexDescriptor: kitTileVD,
+                                            blending: false))
         let kitTileShadowPipeline = try! device.makeRenderPipelineState(
-            descriptor: makeShadowDescriptor(vertex: "endureKitTileShadowVertex",
+            descriptor: makeShadowDescriptor(vertex: "endure_kit_tiles_vs_shadow",
                                              vertexDescriptor: kitTileVD))
         let waterPipeline = try! device.makeRenderPipelineState(
-            descriptor: makeWorldDescriptor(vertex: "endureWaterVertex",
-                                            fragment: "endureWaterFragment",
+            descriptor: makeWorldDescriptor(vertex: "endure_water_vs_main",
+                                            fragment: "endure_water_fs_main",
                                             vertexDescriptor: waterVD,
                                             blending: true))
         let precipPipeline = try! device.makeRenderPipelineState(
-            descriptor: makeWorldDescriptor(vertex: "endurePrecipVertex",
-                                            fragment: "endurePrecipFragment",
+            descriptor: makeWorldDescriptor(vertex: "endure_weather_vs_precip",
+                                            fragment: "endure_weather_fs_precip",
                                             vertexDescriptor: nil,
                                             blending: true))
         let cloudsPipeline = try! device.makeRenderPipelineState(
-            descriptor: makeWorldDescriptor(vertex: "endureCloudsVertex",
-                                            fragment: "endureCloudsFragment",
-                                            vertexDescriptor: nil,
+            descriptor: makeWorldDescriptor(vertex: "endure_weather_vs_clouds",
+                                            fragment: "endure_weather_fs_clouds",
+                                            vertexDescriptor: cloudDomeVD,
                                             blending: true))
         let lightningPipeline = try! device.makeRenderPipelineState(
-            descriptor: makeWorldDescriptor(vertex: "endureLightningVertex",
-                                            fragment: "endureLightningFragment",
+            descriptor: makeWorldDescriptor(vertex: "endure_weather_vs_lightning",
+                                            fragment: "endure_weather_fs_lightning",
                                             vertexDescriptor: lightningVD,
                                             blending: true,
                                             additive: true))
         let routePipeline = try! device.makeRenderPipelineState(
-            descriptor: makeWorldDescriptor(vertex: "endureRouteVertex",
-                                            fragment: "endureRouteFragment",
+            descriptor: makeWorldDescriptor(vertex: "endure_overlays_vs_route",
+                                            fragment: "endure_overlays_fs_route",
                                             vertexDescriptor: routeVD,
                                             blending: true))
         let volumePipeline = try! device.makeRenderPipelineState(
-            descriptor: makeWorldDescriptor(vertex: "endureVolumeVertex",
-                                            fragment: "endureVolumeFragment",
+            descriptor: makeWorldDescriptor(vertex: "endure_overlays_vs_volume",
+                                            fragment: "endure_overlays_fs_volume",
                                             vertexDescriptor: volumeVD,
                                             blending: true))
         let rasterOverlayPipeline = try! device.makeRenderPipelineState(
-            descriptor: makeWorldDescriptor(vertex: "endureRasterOverlayVertex",
-                                            fragment: "endureRasterOverlayFragment",
-                                            vertexDescriptor: nil,
+            descriptor: makeWorldDescriptor(vertex: "endure_raster_overlay_vs_raster",
+                                            fragment: "endure_raster_overlay_fs_raster",
+                                            vertexDescriptor: rasterOverlayVD,
                                             blending: true))
         let userLocationPipeline = try! device.makeRenderPipelineState(
             descriptor: makeWorldDescriptor(vertex: "endureUserLocationVertex",
                                             fragment: "endureUserLocationFragment",
                                             vertexDescriptor: nil,
                                             blending: true))
-        let bloomPipeline = try! device.makeRenderPipelineState(
-            descriptor: makePostDescriptor(fragment: "endureBloomFragment"))
-        let ssaoPipeline = try! device.makeRenderPipelineState(
-            descriptor: makePostDescriptor(fragment: "endureSsaoFragment"))
 
         // Depth-stencil states matching world pass & shadow passes.
         let surfaceMaskDesc = CommonDepthStates.sceneDescriptor()
@@ -227,14 +209,9 @@ struct EndureSharedResources: SharedGPUResources {
             options: .storageModeShared
         )!
         fallbackBuildingLiftBuffer.label = "EndureFallbackBuildingLift"
-        let reliefSamplerDesc = MTLSamplerDescriptor()
-        reliefSamplerDesc.minFilter = .linear
-        reliefSamplerDesc.magFilter = .linear
-        reliefSamplerDesc.mipFilter = .notMipmapped
-        reliefSamplerDesc.sAddressMode = .clampToEdge
-        reliefSamplerDesc.tAddressMode = .clampToEdge
-        reliefSamplerDesc.normalizedCoordinates = true
-        let reliefSampler = device.makeSamplerState(descriptor: reliefSamplerDesc)!
+
+        let (cloudDomeVB, cloudDomeIB, cloudDomeCount) = makeCloudDomeBuffers(device: device)
+        let rasterQuadVB = makeRasterQuadBuffer(device: device)
 
         return EndureSharedResources(
             buildingPipeline: buildingPipeline,
@@ -253,8 +230,6 @@ struct EndureSharedResources: SharedGPUResources {
             volumePipeline: volumePipeline,
             rasterOverlayPipeline: rasterOverlayPipeline,
             userLocationPipeline: userLocationPipeline,
-            bloomPipeline: bloomPipeline,
-            ssaoPipeline: ssaoPipeline,
             surfaceMaskState: surfaceMaskState,
             depthReadOnlyState: depthReadOnlyState,
             shadowDepthState: shadowDepthState,
@@ -263,8 +238,78 @@ struct EndureSharedResources: SharedGPUResources {
             fallbackKitPaletteTexture: fallbackKitPaletteTexture,
             fallbackReliefTexture: fallbackReliefTexture,
             fallbackBuildingLiftBuffer: fallbackBuildingLiftBuffer,
-            reliefSampler: reliefSampler
+            cloudDomeVertexBuffer: cloudDomeVB,
+            cloudDomeIndexBuffer: cloudDomeIB,
+            cloudDomeIndexCount: cloudDomeCount,
+            rasterQuadVertexBuffer: rasterQuadVB
         )
+    }
+
+    /// Builds a static Z-up unit upper-hemisphere dome mesh (`rings = 10, sectors = 24`)
+    /// matching Core's `endure-weather.wgsl` cloud dome vertex input (`domePos`).
+    private static func makeCloudDomeBuffers(device: MTLDevice,
+                                             rings: Int = 10,
+                                             sectors: Int = 24) -> (MTLBuffer, MTLBuffer, Int) {
+        var vertices: [EndureCloudDomeVertex] = []
+        vertices.reserveCapacity((rings + 1) * (sectors + 1))
+        for r in 0...rings {
+            let elev = (Float(r) / Float(rings)) * (Float.pi * 0.5)
+            let cosE = cos(elev)
+            let sinE = sin(elev)
+            for s in 0...sectors {
+                let az = (Float(s) / Float(sectors)) * (Float.pi * 2.0)
+                vertices.append(EndureCloudDomeVertex(
+                    px: cosE * cos(az),
+                    py: cosE * sin(az),
+                    pz: sinE
+                ))
+            }
+        }
+        var indices: [UInt16] = []
+        indices.reserveCapacity(rings * sectors * 6)
+        let stride = sectors + 1
+        for r in 0..<rings {
+            for s in 0..<sectors {
+                let a = UInt16(r * stride + s)
+                let b = UInt16(r * stride + s + 1)
+                let c = UInt16((r + 1) * stride + s)
+                let d = UInt16((r + 1) * stride + s + 1)
+                indices.append(contentsOf: [a, c, b, b, c, d])
+            }
+        }
+        let vb = device.makeBuffer(
+            bytes: vertices,
+            length: vertices.count * MemoryLayout<EndureCloudDomeVertex>.stride,
+            options: .storageModeShared
+        )!
+        vb.label = "EndureCloudDomeVertices"
+        let ib = device.makeBuffer(
+            bytes: indices,
+            length: indices.count * MemoryLayout<UInt16>.stride,
+            options: .storageModeShared
+        )!
+        ib.label = "EndureCloudDomeIndices"
+        return (vb, ib, indices.count)
+    }
+
+    /// Builds a static 6-vertex Z-up unit quad (`pos: [0..1] x [0..1]`, `uv: (0..1, 1..0)`)
+    /// for `endure_raster_overlay_vs_raster`.
+    private static func makeRasterQuadBuffer(device: MTLDevice) -> MTLBuffer {
+        let vertices: [EndureRasterOverlayVertex] = [
+            EndureRasterOverlayVertex(px: 0, py: 0, pz: 0, u: 0, v: 1),
+            EndureRasterOverlayVertex(px: 1, py: 0, pz: 0, u: 1, v: 1),
+            EndureRasterOverlayVertex(px: 1, py: 1, pz: 0, u: 1, v: 0),
+            EndureRasterOverlayVertex(px: 0, py: 0, pz: 0, u: 0, v: 1),
+            EndureRasterOverlayVertex(px: 1, py: 1, pz: 0, u: 1, v: 0),
+            EndureRasterOverlayVertex(px: 0, py: 1, pz: 0, u: 0, v: 0)
+        ]
+        let vb = device.makeBuffer(
+            bytes: vertices,
+            length: vertices.count * MemoryLayout<EndureRasterOverlayVertex>.stride,
+            options: .storageModeShared
+        )!
+        vb.label = "EndureRasterQuadVertices"
+        return vb
     }
 
     static func makeSolidRGBA8Texture(device: MTLDevice, rgba: [UInt8], label: String) -> MTLTexture {

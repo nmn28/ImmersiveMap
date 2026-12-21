@@ -108,4 +108,24 @@ final class BuildingCoveragePlannerTests: XCTestCase {
         XCTAssertEqual(BuildingCoveragePlanner.coarsestRaisedZoom(minimumZoom: 17), 15)
         XCTAssertEqual(BuildingCoveragePlanner.coarsestRaisedZoom(minimumZoom: .infinity), 15)
     }
+
+    /// B1: Coarse Ring-2 z=13 tile overlapping a Ready z=15 tile in `wanted`:
+    /// the z=13 tile must subtract the quarter containing the Ready z=15 tile so
+    /// it never draws over the finer tile (matching Core `coverage.rs`).
+    func testCoarseRing2TileSubtractsQuarterOverlappingReadyZ15Tile() throws {
+        let coarse = Tile(x: 1317, y: 3177, z: 13)
+        let fine = Tile(x: 5269, y: 12708, z: 15)
+        // 5269 >> 1 = 2634 = 1317*2 + 0, 12708 >> 1 = 6354 = 3177*2 + 0 -> NW quarter (bit 0) cleared.
+        let draws = try placements(wanted: visible([coarse, fine]), ready: [coarse, fine])
+        XCTAssertEqual(draws, [
+            VisibleTile(tile: coarse, worldWrap: 0): 0b1110,
+            VisibleTile(tile: fine, worldWrap: 0): TileQuarters.all,
+        ])
+
+        // When all four z=14 children of `coarse` are Ready, `coarse` is omitted completely.
+        let allZ14 = (0..<4).map { TileQuarters.child(of: coarse, quarter: $0) }
+        let wantedAll = [coarse] + allZ14
+        let drawsAll = try placements(wanted: visible(wantedAll), ready: wantedAll)
+        XCTAssertEqual(drawsAll, Dictionary(uniqueKeysWithValues: visible(allZ14).map { ($0, TileQuarters.all) }))
+    }
 }

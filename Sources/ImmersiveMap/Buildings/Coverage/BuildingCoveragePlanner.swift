@@ -131,6 +131,36 @@ enum BuildingCoveragePlanner {
                 }
             }
         }
-        return order.compactMap { placements[$0] }
+        let result = order.compactMap { placements[$0] }
+        // Subtract any quarter of a coarser placement that overlaps a finer drawn
+        // placement in the same world copy (e.g. a coarse Ring-2 z=13 tile whose
+        // footprint also contains a Ready z=14 or z=15 target), matching Core `coverage.rs`.
+        let drawn = result.filter { $0.quarters != 0 }.map(\.placeIn)
+        guard drawn.count > 1 else {
+            return result
+        }
+        var retained: [BuildingPlacement] = []
+        retained.reserveCapacity(result.count)
+        for var placement in result {
+            if placement.quarters != 0 && placement.placeIn.z < BuildingTile.deepestZoom {
+                for quarter in 0..<TileQuarters.count {
+                    let bit = UInt8(1 << quarter)
+                    guard (placement.quarters & bit) != 0 else { continue }
+                    let child = TileQuarters.child(of: placement.placeIn.tile, quarter: quarter)
+                    let overlapsFiner = drawn.contains { finer in
+                        finer.worldWrap == placement.placeIn.worldWrap
+                            && finer.z >= child.z
+                            && finer.tile.findParentTile(atZoom: child.z) == child
+                    }
+                    if overlapsFiner {
+                        placement.quarters &= ~bit
+                    }
+                }
+            }
+            if placement.quarters != 0 {
+                retained.append(placement)
+            }
+        }
+        return retained
     }
 }

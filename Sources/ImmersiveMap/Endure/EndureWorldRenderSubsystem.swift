@@ -33,8 +33,8 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
 
     private struct PreparedBuildingDraw {
         let tile: BuildingTileGPU
-        let transform: EndureTileTransformUniforms
-        let reliefUniforms: EndureReliefLiftUniforms
+        let tileUniform: EndureBuildingTile
+        let reliefUniforms: EndureBuildingReliefUniforms
         let liftBuffer: MTLBuffer
         let reliefTexture: MTLTexture
     }
@@ -54,7 +54,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
 
     private struct PreparedWaterDraw {
         let water: WaterTileGPU
-        let transform: EndureTileTransformUniforms
+        let tileUniform: EndureWaterTile
         let reliefUniforms: EndureWaterReliefUniforms
         let reliefTexture: MTLTexture
     }
@@ -75,7 +75,6 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         let asset: InstancedAssetGPU
         let instanceBuffer: MTLBuffer
         let instanceCount: Int
-        let transform: EndureTileTransformUniforms
     }
 
     /// Triple-buffered growable `MTLBuffer` pool + cached geographic bounding sphere per
@@ -394,6 +393,10 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     // Per-frame prepared draw lists.
     private var currentSnapshot: EndureWorldSnapshot?
     private var currentEnvUniforms = EndureEnvironmentUniforms()
+    private var currentMetersPerUnit: Float = 1.0
+    private var lastPreparedPickState: EndurePickFrameState?
+    private var lastSeenArchiveFootprints: ArchiveModelFootprintIndex = .empty
+    private var lastSeenDrawnArchiveTiles: [DrawnArchiveModelTile] = []
     private var preparedBuildingDraws: [PreparedBuildingDraw] = []
     private var preparedInstancedDraws: [PreparedInstancedBatch] = []
     private var preparedKitTileDraws: [PreparedKitTileDraw] = []
@@ -401,11 +404,11 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     private(set) var preparedKitLiftsByTile: [String: [Float]] = [:]
     private(set) var kitDrawnInstancesLastFrame: Int = 0
     private var preparedWaterDraws: [PreparedWaterDraw] = []
-    private var preparedRouteDraws: [(route: RouteGPU, transform: EndureTileTransformUniforms)] = []
-    private var preparedMvtRouteDraws: [(route: RouteGPU, transform: EndureTileTransformUniforms)] = []
-    private var preparedVolumeDraw: (volume: VolumeGPU, transform: EndureTileTransformUniforms)?
+    private var preparedRouteDraws: [(route: RouteGPU, camera: EndureOverlayCamera)] = []
+    private var preparedMvtRouteDraws: [(route: RouteGPU, camera: EndureOverlayCamera)] = []
+    private var preparedVolumeDraw: (volume: VolumeGPU, camera: EndureOverlayCamera)?
     private var preparedUserLocationDraws: [EndureUserLocationUniforms] = []
-    private var preparedWeatherUniforms: EndureWeatherUniforms?
+    private var preparedWeatherCamera: EndureWeatherCamera?
     private var preparedLightningBuffer: MTLBuffer?
     private var preparedLightningVertexCount: Int = 0
     private var needsSceneModelsLayer: Bool = false
@@ -440,16 +443,21 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         preparedMvtRouteDraws.removeAll(keepingCapacity: true)
         preparedVolumeDraw = nil
         preparedUserLocationDraws.removeAll(keepingCapacity: true)
-        preparedWeatherUniforms = nil
+        preparedWeatherCamera = nil
         preparedLightningBuffer = nil
         preparedLightningVertexCount = 0
+        lastPreparedPickState = nil
+        lastSeenArchiveFootprints = .empty
+        lastSeenDrawnArchiveTiles = []
         needsSceneModelsLayer = false
         needsAppLayersLayer = false
 
-        // Report ModelArchive replaced OSM IDs back to the controller so the host app
-        // can atomically suppress matching procedural buildings/props.
+        // Report ModelArchive replaced OSM IDs back to the controller when already populated
+        // (also refreshed in `prepareGPU(frameContext:)` after `ModelTileRenderSubsystem.update`).
         let modelArchiveReplaced = frameContext.state[SceneModelFrameState.self].replacedBuildings.allModelArchiveIds
-        source.reportModelArchiveReplacedOsmIds(modelArchiveReplaced)
+        if modelArchiveReplaced.isEmpty == false {
+            source.reportModelArchiveReplacedOsmIds(modelArchiveReplaced)
+        }
 
         guard let snapshot = source.currentEndureSnapshot() else {
             currentSnapshot = nil
@@ -469,15 +477,28 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         let reliefStrength = reliefActive ? (relief?.strength ?? 0) : 0
         let reliefUnits = reliefActive ? (relief?.worldUnitsPerMetre ?? 0) : 0
 
-        // Feed hidden building IDs & procedurally covered tiles into SceneModelFrameState
-        // BEFORE BuildingExtrusionRenderSubsystem encodes (zero double buildings!).
-        if snapshot.hiddenBuildingOsmIds.isEmpty == false || snapshot.buildingTiles.isEmpty == false {
+        // Feed hidden building IDs & procedurally covered tiles (including active kit tiles)
+        // into SceneModelFrameState BEFORE BuildingExtrusionRenderSubsystem runs (D-24: zero double buildings!).
+        let hasActiveKitTiles = snapshot.kitTiles.values.contains {
+            $0.instances.isEmpty == false && $0.ranges.isEmpty == false
+        }
+        if snapshot.hiddenBuildingOsmIds.isEmpty == false
+            || snapshot.buildingTiles.isEmpty == false
+            || hasActiveKitTiles {
             var smState = frameContext.state[SceneModelFrameState.self]
             if snapshot.hiddenBuildingOsmIds.isEmpty == false {
                 smState.replacedBuildings.appHiddenOsmIds.formUnion(snapshot.hiddenBuildingOsmIds)
             }
             for tilePayload in snapshot.buildingTiles.values {
                 smState.replacedBuildings.proceduralCoveredTiles.insert(tilePayload.tile)
+            }
+            for kitPayload in snapshot.kitTiles.values where kitPayload.instances.isEmpty == false && kitPayload.ranges.isEmpty == false {
+                let kitTileCoord = EndureReliefResolver.tileForEndureKey(
+                    kitPayload.tileKey,
+                    swLat: kitPayload.tileLat,
+                    swLng: kitPayload.tileLng
+                )
+                smState.replacedBuildings.proceduralCoveredTiles.insert(kitTileCoord)
             }
             frameContext.state[SceneModelFrameState.self] = smState
         }
@@ -518,6 +539,8 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         let archiveModelFootprints = frameContext.renderSurfaceMode == .flat
             ? frameContext.state[SceneModelFrameState.self].archiveModelFootprints
             : .empty
+        lastSeenDrawnArchiveTiles = drawnArchiveModelTiles
+        lastSeenArchiveFootprints = archiveModelFootprints
 
         // Endure 3D world geometry renders in flat presentation mode.
         guard frameContext.renderSurfaceMode == .flat, snapshot.hasRenderableContent else {
@@ -536,18 +559,29 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 drawnArchiveModelTiles: drawnArchiveModelTiles,
                 archiveModelFootprints: archiveModelFootprints
             )
+            lastPreparedPickState = pickState
             source.recordPickFrameState(pickState)
             kitModulesDrawnThisFrame.removeAll(keepingCapacity: true)
             source.reportGpuStats(computeGpuStats())
             return
         }
 
+        let centerMerc = frameContext.mapCameraState.centerWorldMercator
+        let cameraLat = ImmersiveMapProjection.latitude(fromNormalizedWorldY: centerMerc.y) * 180.0 / .pi
+        let cameraLng = ImmersiveMapProjection.longitude(fromNormalizedWorldX: centerMerc.x) * 180.0 / .pi
+        let centerUpm = Float(ImmersiveMapProjection.worldUnitsPerMeter(
+            latitudeRadians: cameraLat * .pi / 180.0,
+            renderMapSize: flatState.renderMapSize
+        ))
+        currentMetersPerUnit = 1.0 / max(centerUpm, 1e-9)
+
         currentEnvUniforms = snapshot.environment.makeUniforms(
             frameTimeSeconds: Float(frameContext.time),
             highlightSeedOverride: (snapshot.highlightedBuildingSeed >= 0 || snapshot.highlightedBuildingSeed < -1.5)
                 ? snapshot.highlightedBuildingSeed
                 : nil,
-            weatherOverride: snapshot.weather
+            weatherOverride: snapshot.weather,
+            metersPerWorldUnit: currentMetersPerUnit
         )
 
         // 1. Prepare procedural building tiles + per-building GPU displacement relief lifts.
@@ -565,11 +599,9 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         buildingUpperLiftsByTile.reserveCapacity(sortedBuildingTiles.count)
 
         for tileGPU in sortedBuildingTiles {
-            let transform = EndurePickMath.makeFlatTransform(
+            let tileUniform = EndurePickMath.makeKitTileUniform(
                 originLat: tileGPU.tileLat,
                 originLng: tileGPU.tileLng,
-                originElevationMeters: 0,
-                cameraUniform: cameraUniform,
                 flatRenderPan: flatState.pan,
                 renderMapSize: flatState.renderMapSize
             )
@@ -582,7 +614,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             }
             preparedBuildingDraws.append(PreparedBuildingDraw(
                 tile: tileGPU,
-                transform: transform,
+                tileUniform: tileUniform,
                 reliefUniforms: liftUniforms,
                 liftBuffer: liftBuffer,
                 reliefTexture: reliefTex
@@ -597,9 +629,425 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         //    - Fast per-tile bounding-sphere distance & frustum early-out (skips distant/off-screen tiles in O(1))
         //    - Triple-buffered growable MTLBuffer pool per batch (ZERO per-frame MTLBuffer allocations once warm)
         //    - 1 GPU instanced draw call per model per tile
-        let centerMerc = frameContext.mapCameraState.centerWorldMercator
-        let cameraLat = ImmersiveMapProjection.latitude(fromNormalizedWorldY: centerMerc.y) * 180.0 / .pi
-        let cameraLng = ImmersiveMapProjection.longitude(fromNormalizedWorldX: centerMerc.x) * 180.0 / .pi
+        let propGroundMetersByBatch = prepareInstancedBatches(
+            snapshot: snapshot,
+            frameContext: frameContext,
+            cameraLat: cameraLat,
+            cameraLng: cameraLng,
+            groundPlacements: groundPlacements,
+            relief: relief,
+            reliefActive: reliefActive,
+            reliefDatum: reliefDatum,
+            reliefStrength: reliefStrength,
+            reliefUnits: reliefUnits,
+            archiveModelFootprints: archiveModelFootprints
+        )
+
+        // 2b. Prepare tree-pattern kit tiles (ZERO per-frame MTLBuffer allocations; only 80B + 32B uniforms per tile).
+        // Mirrors `ImmersiveMapCore` / `trees.rs`: no draws below `kitMinimumZoom` (14.5),
+        // linear density ramp 0.25..1.0 over 14.5..16.5, and 600 m tile AABB cull against camera eye.
+        prepareKitTileDraws(
+            planningZoom: frameContext.planningZoom,
+            cameraEye: cameraUniform.eye,
+            flatRenderPan: flatState.pan,
+            renderMapSize: flatState.renderMapSize,
+            placements: groundPlacements,
+            relief: relief
+        )
+
+        let pickState = EndurePickFrameState(
+            projectionView: cameraUniform.matrix,
+            inverseProjectionView: cameraUniform.matrix.inverse,
+            cameraEyeWorld: cameraUniform.eye,
+            flatRenderPan: flatState.pan,
+            renderMapSize: flatState.renderMapSize,
+            isFlatMode: true,
+            planningZoom: frameContext.planningZoom,
+            reliefDatumMetres: reliefDatum,
+            reliefStrength: reliefStrength,
+            reliefUnitsPerMetre: reliefUnits,
+            buildingUpperLiftsByTile: buildingUpperLiftsByTile,
+            kitLiftsByTile: preparedKitLiftsByTile,
+            activeKitTileKeys: preparedKitActiveTileKeys,
+            propGroundMetersByBatch: propGroundMetersByBatch,
+            drawnArchiveModelTiles: drawnArchiveModelTiles,
+            archiveModelFootprints: archiveModelFootprints
+        )
+        lastPreparedPickState = pickState
+        source.recordPickFrameState(pickState)
+
+        // Report separate GPU memory breakdown (buildings/water vs kits + drawn instance count) for telemetry & eviction.
+        source.reportGpuStats(computeGpuStats())
+
+        // Notify shadow pass gate & shadow reuse signature when Endure buildings, kit tiles, or instanced props cast shadows.
+        if preparedBuildingDraws.isEmpty == false || preparedInstancedDraws.isEmpty == false || preparedKitTileDraws.isEmpty == false {
+            var smState = frameContext.state[SceneModelFrameState.self]
+            smState.hasShadowCasters = true
+            smState.hasMovingShadowCasters = smState.hasMovingShadowCasters || preparedInstancedDraws.isEmpty == false
+            var casterHasher = Hasher()
+            for b in preparedBuildingDraws {
+                casterHasher.combine(b.tile.key)
+                casterHasher.combine(b.tile.revision)
+                casterHasher.combine(b.reliefUniforms.frame.w)
+                casterHasher.combine(b.reliefUniforms.subrect.x)
+                casterHasher.combine(b.reliefUniforms.subrect.y)
+                casterHasher.combine(b.reliefUniforms.subrect.z)
+            }
+            for k in preparedKitTileDraws {
+                casterHasher.combine(k.tile.tileKey)
+                casterHasher.combine(k.tile.revision)
+                for r in k.thinnedRanges {
+                    casterHasher.combine(r.rangeIndex)
+                    casterHasher.combine(r.drawnCount)
+                }
+            }
+            smState.endureShadowSignature = EndureShadowSignature(
+                reliefVersion: reliefActive ? (relief?.version ?? 0) : 0,
+                datumMetres: reliefDatum,
+                strength: reliefStrength,
+                worldUnitsPerMetre: reliefUnits,
+                castersHash: casterHasher.finalize()
+            )
+            frameContext.state[SceneModelFrameState.self] = smState
+        }
+
+        // 3. Prepare water tiles (uniform tile_u, originZ = 0, GPU displacement lift + clearance).
+        for waterGPU in waterTilesGPU.values {
+            let waterGround: GroundRelief?
+            if let relief, relief.isActive,
+               let disp = EndureReliefResolver.displacement(for: waterGPU.tile, placements: groundPlacements, relief: relief) {
+                waterGround = relief.relief(for: waterGPU.tile, terrain: disp)
+            } else {
+                waterGround = nil
+            }
+            let waterTileU = Float(ImmersiveMapProjection.worldUnitsPerMeter(
+                latitudeRadians: waterGPU.originLat * .pi / 180.0,
+                renderMapSize: flatState.renderMapSize
+            ))
+            let waterReliefUniforms = EndureReliefResolver.surfaceReliefUniforms(
+                for: waterGPU.tile,
+                ground: waterGround,
+                frame: relief,
+                aux: waterTileU
+            )
+            let tileUniform = EndurePickMath.makeWaterTileUniform(
+                originLat: waterGPU.originLat,
+                originLng: waterGPU.originLng,
+                flatRenderPan: flatState.pan,
+                renderMapSize: flatState.renderMapSize
+            )
+            preparedWaterDraws.append(PreparedWaterDraw(
+                water: waterGPU,
+                tileUniform: tileUniform,
+                reliefUniforms: waterReliefUniforms,
+                reliefTexture: waterGround?.texture ?? resources.fallbackReliefTexture
+            ))
+            needsAppLayersLayer = true
+        }
+
+        // 4. Prepare draped routes (CPU Z-up vertices hold absolute terrain elevation in pz).
+        for routeGPU in routeMeshesGPU {
+            let glowBoost = max(routeGPU.route.glowWidthFraction * 2.5, 0.8)
+            let overlayParams = SIMD4<Float>(
+                routeGPU.route.progress,
+                routeGPU.route.widthMeters,
+                glowBoost,
+                routeGPU.route.activeColor.w
+            )
+            let camera = EndurePickMath.makeOverlayCamera(
+                originLat: routeGPU.originLat,
+                originLng: routeGPU.originLng,
+                cameraUniform: cameraUniform,
+                flatRenderPan: flatState.pan,
+                renderMapSize: flatState.renderMapSize,
+                reliefDatumMetres: reliefDatum,
+                reliefStrength: reliefStrength,
+                reliefUnitsPerMetre: reliefUnits,
+                applyReliefToLocalZ: true,
+                overlayParams: overlayParams
+            )
+            preparedRouteDraws.append((routeGPU, camera))
+            needsAppLayersLayer = true
+        }
+
+        // 5. Prepare overlay volumes (CPU Z-up vertices hold absolute terrain elevation in pz).
+        if let volumeMeshGPU {
+            let camera = EndurePickMath.makeOverlayCamera(
+                originLat: volumeMeshGPU.originLat,
+                originLng: volumeMeshGPU.originLng,
+                cameraUniform: cameraUniform,
+                flatRenderPan: flatState.pan,
+                renderMapSize: flatState.renderMapSize,
+                reliefDatumMetres: reliefDatum,
+                reliefStrength: reliefStrength,
+                reliefUnitsPerMetre: reliefUnits,
+                applyReliefToLocalZ: true,
+                overlayParams: .zero
+            )
+            preparedVolumeDraw = (volumeMeshGPU, camera)
+            needsAppLayersLayer = true
+        }
+
+        // 6. Prepare Secondary MVT Route Overlays (async tile fetches + Metal route ribbons in .appLayers).
+        let visibleMvtOverlays = snapshot.mvtRouteOverlays.filter(\.visible)
+        if visibleMvtOverlays.isEmpty == false {
+            var allVisibleTilesByOverlay: [(EndureMvtRouteOverlayConfig, [EndureTileCoord])] = []
+            var hasher = Hasher()
+            let sourceRef = self.source
+            for overlay in visibleMvtOverlays {
+                let tiles = EndureVisibleTileMath.visibleTiles(
+                    frameContext: frameContext,
+                    minZoom: overlay.minZoom,
+                    maxZoom: overlay.maxZoom
+                )
+                snapshot.mvtRouteTileStore.setVisibleTiles(tiles, forOverlayId: overlay.id)
+                hasher.combine(overlay.id)
+                for coord in tiles {
+                    hasher.combine(coord)
+                    snapshot.mvtRouteTileStore.scheduleFetchIfNeeded(overlay: overlay, coord: coord) {
+                        sourceRef.requestOverlayFrame()
+                    }
+                }
+                allVisibleTilesByOverlay.append((overlay, tiles))
+            }
+            let zoomBucket = Int(round(frameContext.planningZoom * 2.0))
+            let newSig = (
+                overlayRev: snapshot.mvtRouteOverlaysRevision,
+                storeRev: snapshot.mvtRouteTileStore.revision,
+                zoomBucket: zoomBucket,
+                tilesHash: hasher.finalize()
+            )
+            if newSig != mvtRouteSignature {
+                mvtRouteSignature = newSig
+                var combinedRoutes: [EndureDrapedRoute] = []
+                for (overlay, tiles) in allVisibleTilesByOverlay {
+                    combinedRoutes.append(contentsOf: snapshot.mvtRouteTileStore.buildDrapedRoutes(
+                        for: overlay,
+                        visibleTiles: tiles,
+                        zoom: frameContext.planningZoom
+                    ))
+                }
+                rebuildMvtRoutes(combinedRoutes, elevationSampler: elevSampler)
+            }
+            for routeGPU in mvtRouteMeshesGPU {
+                let glowBoost = max(routeGPU.route.glowWidthFraction * 2.5, 0.8)
+                let overlayParams = SIMD4<Float>(
+                    routeGPU.route.progress,
+                    routeGPU.route.widthMeters,
+                    glowBoost,
+                    routeGPU.route.activeColor.w
+                )
+                let camera = EndurePickMath.makeOverlayCamera(
+                    originLat: routeGPU.originLat,
+                    originLng: routeGPU.originLng,
+                    cameraUniform: cameraUniform,
+                    flatRenderPan: flatState.pan,
+                    renderMapSize: flatState.renderMapSize,
+                    reliefDatumMetres: reliefDatum,
+                    reliefStrength: reliefStrength,
+                    reliefUnitsPerMetre: reliefUnits,
+                    applyReliefToLocalZ: true,
+                    overlayParams: overlayParams
+                )
+                preparedMvtRouteDraws.append((routeGPU, camera))
+                needsAppLayersLayer = true
+            }
+        } else if mvtRouteMeshesGPU.isEmpty == false {
+            mvtRouteMeshesGPU.removeAll()
+            mvtRouteSignature = (0, 0, -1, 0)
+        }
+
+        // 7. Prepare Apple-Maps-style User Location Puck, Accuracy Circle & Heading Cone (.appLayers).
+        if let userLoc = snapshot.userLocation, userLoc.isRenderable, let coord = userLoc.coordinate {
+            let latRad = coord.latitude * .pi / 180.0
+            let lngRad = coord.longitude * .pi / 180.0
+            let centerXY = ImmersiveMapProjection.flatWorldPosition(
+                latitude: latRad,
+                longitude: lngRad,
+                flatRenderPan: flatState.pan,
+                renderMapSize: flatState.renderMapSize
+            )
+            let upm = Float(ImmersiveMapProjection.worldUnitsPerMeter(
+                latitudeRadians: latRad,
+                renderMapSize: flatState.renderMapSize
+            ))
+            let elevMeters = elevSampler(coord.longitude, coord.latitude) ?? 0
+            let worldZ: Float
+            if reliefStrength > 0.001 && reliefUnits > 0 {
+                worldZ = (Float(elevMeters) - reliefDatum) * reliefUnits * reliefStrength
+            } else {
+                worldZ = 0
+            }
+            // Keep puck radius ~10.5pt in screen space across zooms.
+            let worldSizePerPoint = Float(flatState.renderMapSize) / Float(max(512.0 * pow(2.0, frameContext.planningZoom), 1.0))
+            let puckRadiusWorld = max(10.5 * worldSizePerPoint, 1e-6)
+            let accuracyRadiusWorld = Float(max(0, userLoc.accuracyMeters)) * upm
+            let headingRad = Float((userLoc.headingDegrees ?? 0) * .pi / 180.0)
+            let hasHeading: Float = userLoc.headingDegrees != nil ? 1.0 : 0.0
+            let appleBlue = SIMD3<Float>(0.0, 122.0 / 255.0, 1.0)
+
+            if accuracyRadiusWorld > puckRadiusWorld * 0.5 {
+                preparedUserLocationDraws.append(EndureUserLocationUniforms(
+                    mvp: cameraUniform.matrix,
+                    centerAndHalfExtent: SIMD4<Float>(centerXY.x, centerXY.y, accuracyRadiusWorld * 1.05, worldZ),
+                    radiiAndHeading: SIMD4<Float>(puckRadiusWorld, accuracyRadiusWorld, headingRad, hasHeading),
+                    colorAndMode: SIMD4<Float>(appleBlue.x, appleBlue.y, appleBlue.z, 0.0)
+                ))
+            }
+            preparedUserLocationDraws.append(EndureUserLocationUniforms(
+                mvp: cameraUniform.matrix,
+                centerAndHalfExtent: SIMD4<Float>(centerXY.x, centerXY.y, puckRadiusWorld * 3.8, worldZ),
+                radiiAndHeading: SIMD4<Float>(puckRadiusWorld, accuracyRadiusWorld, headingRad, hasHeading),
+                colorAndMode: SIMD4<Float>(appleBlue.x, appleBlue.y, appleBlue.z, 1.0)
+            ))
+            needsAppLayersLayer = true
+        }
+
+        // 8. Prepare GPU weather in flat Z-up world (precipitation + cloud strata dome + lightning bolts).
+        let weather = snapshot.weather
+        if weather.needsContinuousRendering {
+            let eyeGeo = EndurePickMath.geoCoordinate(
+                fromFlatWorldXY: SIMD2<Float>(cameraUniform.eye.x, cameraUniform.eye.y),
+                flatRenderPan: flatState.pan,
+                renderMapSize: flatState.renderMapSize
+            )
+            let upm = Float(ImmersiveMapProjection.worldUnitsPerMeter(
+                latitudeRadians: eyeGeo.latitude * .pi / 180.0,
+                renderMapSize: flatState.renderMapSize
+            ))
+            let metersPerUnit = 1.0 / max(upm, 1e-9)
+            // Extract camera right & up vectors in flat Z-up world space (+X east, +Y north, +Z up).
+            let view = frameContext.cameraMatrices.view
+            let camRightWorld = simd_normalize(SIMD3<Float>(view.columns.0.x, view.columns.1.x, view.columns.2.x))
+            let camUpWorld = simd_normalize(SIMD3<Float>(view.columns.0.y, view.columns.1.y, view.columns.2.y))
+
+            let wgslSpecies: Float
+            switch weather.precipMode {
+            case .rain, .none:   wgslSpecies = 0.0
+            case .snow:          wgslSpecies = 1.0
+            case .sleet, .hail:  wgslSpecies = 2.0
+            case .dust, .smoke:  wgslSpecies = 3.0
+            }
+            let domeRadiusM = max(weather.cloudAltitudeMeters * 2.0, 1800.0)
+            preparedWeatherCamera = EndureWeatherCamera(
+                projectionView: cameraUniform.matrix,
+                cameraPos: SIMD4<Float>(cameraUniform.eye.x, cameraUniform.eye.y, cameraUniform.eye.z, metersPerUnit),
+                cameraRight: SIMD4<Float>(camRightWorld.x, camRightWorld.y, camRightWorld.z, upm),
+                cameraUp: SIMD4<Float>(camUpWorld.x, camUpWorld.y, camUpWorld.z, 0),
+                weatherParams: SIMD4<Float>(wgslSpecies, weather.precipIntensity, domeRadiusM, weather.lightningFlash)
+            )
+
+            if weather.lightningSegments.isEmpty == false {
+                var verts: [EndureLightningVertex] = []
+                verts.reserveCapacity(weather.lightningSegments.count * 2)
+                for seg in weather.lightningSegments {
+                    // Convert camera-relative Y-up metres (east, up, north) -> flat Z-up world.
+                    let sx = cameraUniform.eye.x + seg.startMeters.x * upm
+                    let sy = cameraUniform.eye.y + seg.startMeters.z * upm
+                    let sz = seg.startMeters.y * upm
+                    let ex = cameraUniform.eye.x + seg.endMeters.x * upm
+                    let ey = cameraUniform.eye.y + seg.endMeters.z * upm
+                    let ez = seg.endMeters.y * upm
+                    verts.append(EndureLightningVertex(px: sx, py: sy, pz: sz, intensity: seg.intensity))
+                    verts.append(EndureLightningVertex(px: ex, py: ey, pz: ez, intensity: seg.intensity))
+                }
+                preparedLightningBuffer = device.makeBuffer(
+                    bytes: verts,
+                    length: verts.count * MemoryLayout<EndureLightningVertex>.stride,
+                    options: .storageModeShared
+                )
+                preparedLightningVertexCount = verts.count
+            }
+            needsAppLayersLayer = true
+        }
+    }
+
+    /// Runs after all subsystems' `update(frameContext:)` (including `ModelTileRenderSubsystem`),
+    /// so `EndureWorld` can update BEFORE `BuildingExtrusion` (D-24) while still receiving
+    /// same-frame `ModelArchive` replaced OSM IDs, drawn archive tiles, and archive footprints.
+    func prepareGPU(frameContext: FrameContext) {
+        let smState = frameContext.state[SceneModelFrameState.self]
+        let modelArchiveReplaced = smState.replacedBuildings.allModelArchiveIds
+        source.reportModelArchiveReplacedOsmIds(modelArchiveReplaced)
+
+        guard frameContext.renderSurfaceMode == .flat else { return }
+        let drawnArchiveModelTiles = smState.drawnArchiveModelTiles
+        let archiveModelFootprints = smState.archiveModelFootprints
+
+        let footprintsChanged = archiveModelFootprints != lastSeenArchiveFootprints
+        let drawnTilesChanged = drawnArchiveModelTiles != lastSeenDrawnArchiveTiles
+        guard footprintsChanged || drawnTilesChanged else { return }
+
+        lastSeenArchiveFootprints = archiveModelFootprints
+        lastSeenDrawnArchiveTiles = drawnArchiveModelTiles
+
+        var updatedPropGrounds: [String: [Float]]?
+        if footprintsChanged, let snapshot = currentSnapshot, snapshot.instancedBatches.isEmpty == false {
+            let centerMerc = frameContext.mapCameraState.centerWorldMercator
+            let cameraLat = ImmersiveMapProjection.latitude(fromNormalizedWorldY: centerMerc.y) * 180.0 / .pi
+            let cameraLng = ImmersiveMapProjection.longitude(fromNormalizedWorldX: centerMerc.x) * 180.0 / .pi
+            let relief = frameContext.services.groundRelief
+            let groundPlacements = frameContext.state[TilePlacementState.self].placeTilesContext.tilePlacements
+            let reliefActive = relief?.isActive == true
+            let reliefDatum = reliefActive ? (relief?.datumMetres ?? 0) : 0
+            let reliefStrength = reliefActive ? (relief?.strength ?? 0) : 0
+            let reliefUnits = reliefActive ? (relief?.worldUnitsPerMetre ?? 0) : 0
+
+            preparedInstancedDraws.removeAll(keepingCapacity: true)
+            updatedPropGrounds = prepareInstancedBatches(
+                snapshot: snapshot,
+                frameContext: frameContext,
+                cameraLat: cameraLat,
+                cameraLng: cameraLng,
+                groundPlacements: groundPlacements,
+                relief: relief,
+                reliefActive: reliefActive,
+                reliefDatum: reliefDatum,
+                reliefStrength: reliefStrength,
+                reliefUnits: reliefUnits,
+                archiveModelFootprints: archiveModelFootprints
+            )
+        }
+
+        if let prev = lastPreparedPickState {
+            let updatedPick = EndurePickFrameState(
+                projectionView: prev.projectionView,
+                inverseProjectionView: prev.inverseProjectionView,
+                cameraEyeWorld: prev.cameraEyeWorld,
+                flatRenderPan: prev.flatRenderPan,
+                renderMapSize: prev.renderMapSize,
+                isFlatMode: prev.isFlatMode,
+                planningZoom: prev.planningZoom,
+                reliefDatumMetres: prev.reliefDatumMetres,
+                reliefStrength: prev.reliefStrength,
+                reliefUnitsPerMetre: prev.reliefUnitsPerMetre,
+                buildingUpperLiftsByTile: prev.buildingUpperLiftsByTile,
+                kitLiftsByTile: prev.kitLiftsByTile,
+                activeKitTileKeys: prev.activeKitTileKeys,
+                propGroundMetersByBatch: updatedPropGrounds ?? prev.propGroundMetersByBatch,
+                drawnArchiveModelTiles: drawnArchiveModelTiles,
+                archiveModelFootprints: archiveModelFootprints
+            )
+            lastPreparedPickState = updatedPick
+            source.recordPickFrameState(updatedPick)
+        }
+    }
+
+    private func prepareInstancedBatches(
+        snapshot: EndureWorldSnapshot,
+        frameContext: FrameContext,
+        cameraLat: Double,
+        cameraLng: Double,
+        groundPlacements: [PlaceTile],
+        relief: GroundReliefFrame?,
+        reliefActive: Bool,
+        reliefDatum: Float,
+        reliefStrength: Float,
+        reliefUnits: Float,
+        archiveModelFootprints: ArchiveModelFootprintIndex
+    ) -> [String: [Float]] {
+        let flatState = frameContext.resolvedPresentation.flatRenderState
+        let cameraUniform = frameContext.cameraUniform
         let viewFrustum = Frustum(pv: frameContext.cameraMatrices.projectionView)
         let shadowFrustum = frameContext.shadowFrameState.map { Frustum(pv: $0.casterCullingProjectionView) }
         let ringSlot = Int(frameCounter % UInt64(InstancedBatchBufferPool.ringCount))
@@ -620,6 +1068,14 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             renderMapSize: flatState.renderMapSize
         ))
         let safeBatchTileU = Double(max(batchTileU, 1e-9))
+        let anchorWorldUniform = EndurePickMath.makeKitTileUniform(
+            originLat: anchorLat,
+            originLng: anchorLng,
+            flatRenderPan: flatState.pan,
+            renderMapSize: flatState.renderMapSize
+        )
+        let anchorWorldModel = anchorWorldUniform.model
+        let swapYZ = EndurePickMath.swapYZMatrix
 
         for batch in snapshot.instancedBatches.values {
             guard let asset = instancedAssetsGPU[batch.assetId], batch.instances.isEmpty == false else {
@@ -729,7 +1185,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                     overrideUpMeters = nil
                 }
 
-                let (model, distM) = EndurePickMath.makeInstanceMatrix(
+                let (localYUpModel, distM) = EndurePickMath.makeInstanceMatrix(
                     input: input,
                     anchorLat: anchorLat,
                     anchorLng: anchorLng,
@@ -741,14 +1197,23 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 if input.maxDistanceMeters > 0 && distM > input.maxDistanceMeters {
                     continue
                 }
+                // Conjugate Y-up local matrix by swapYZ (S * M * S) into Z-up local metres,
+                // then transform straight into flat Z-up render world for endure_kits.metal.
+                let localZUpModel = swapYZ * localYUpModel * swapYZ
+                let worldModel = anchorWorldModel * localZUpModel
+                let c0 = SIMD3<Float>(localZUpModel.columns.0.x, localZUpModel.columns.0.y, localZUpModel.columns.0.z)
+                let c1 = SIMD3<Float>(localZUpModel.columns.1.x, localZUpModel.columns.1.y, localZUpModel.columns.1.z)
+                let c2 = SIMD3<Float>(localZUpModel.columns.2.x, localZUpModel.columns.2.y, localZUpModel.columns.2.z)
+                let det = simd_dot(c0, simd_cross(c1, c2))
+
                 var flags: UInt32 = 0
                 if input.isNightLit { flags |= EndureInstanceRecord.flagNightLit }
                 if input.isLandmark { flags |= EndureInstanceRecord.flagLandmark }
+                if det < 0 { flags |= EndureInstanceRecord.flagMirrored }
                 if input.isHighlighted { flags |= EndureInstanceRecord.flagHighlighted }
-                if input.hasWindFlex { flags |= EndureInstanceRecord.flagWindFlex }
-                if asset.texture != nil { flags |= EndureInstanceRecord.flagHasTexture }
+                if input.hasWindFlex { flags |= EndureInstanceRecord.flagWindEnabled }
 
-                instancedRecordsScratch.append(EndureInstanceRecord(model: model, tint: input.tint, flags: flags))
+                instancedRecordsScratch.append(EndureInstanceRecord(model: worldModel, tint: input.tint, flags: flags))
             }
             if let sampledGrounds {
                 propGroundMetersByBatch[batch.batchKey] = sampledGrounds
@@ -769,328 +1234,14 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                     memcpy(instBuffer.contents(), base, byteCount)
                 }
             }
-            let transform = EndurePickMath.makeFlatTransform(
-                originLat: anchorLat,
-                originLng: anchorLng,
-                originElevationMeters: anchorElev,
-                cameraUniform: cameraUniform,
-                flatRenderPan: flatState.pan,
-                renderMapSize: flatState.renderMapSize
-            )
             preparedInstancedDraws.append(PreparedInstancedBatch(
                 asset: asset,
                 instanceBuffer: instBuffer,
-                instanceCount: instancedRecordsScratch.count,
-                transform: transform
+                instanceCount: instancedRecordsScratch.count
             ))
         }
         propGroundCache.endFrame()
-
-        // 2b. Prepare tree-pattern kit tiles (ZERO per-frame MTLBuffer allocations; only 80B + 32B uniforms per tile).
-        // Mirrors `ImmersiveMapCore` / `trees.rs`: no draws below `kitMinimumZoom` (14.5),
-        // linear density ramp 0.25..1.0 over 14.5..16.5, and 600 m tile AABB cull against camera eye.
-        prepareKitTileDraws(
-            planningZoom: frameContext.planningZoom,
-            cameraEye: cameraUniform.eye,
-            flatRenderPan: flatState.pan,
-            renderMapSize: flatState.renderMapSize,
-            placements: groundPlacements,
-            relief: relief
-        )
-
-        let pickState = EndurePickFrameState(
-            projectionView: cameraUniform.matrix,
-            inverseProjectionView: cameraUniform.matrix.inverse,
-            cameraEyeWorld: cameraUniform.eye,
-            flatRenderPan: flatState.pan,
-            renderMapSize: flatState.renderMapSize,
-            isFlatMode: true,
-            planningZoom: frameContext.planningZoom,
-            reliefDatumMetres: reliefDatum,
-            reliefStrength: reliefStrength,
-            reliefUnitsPerMetre: reliefUnits,
-            buildingUpperLiftsByTile: buildingUpperLiftsByTile,
-            kitLiftsByTile: preparedKitLiftsByTile,
-            activeKitTileKeys: preparedKitActiveTileKeys,
-            propGroundMetersByBatch: propGroundMetersByBatch,
-            drawnArchiveModelTiles: drawnArchiveModelTiles,
-            archiveModelFootprints: archiveModelFootprints
-        )
-        source.recordPickFrameState(pickState)
-
-        // Report separate GPU memory breakdown (buildings/water vs kits + drawn instance count) for telemetry & eviction.
-        source.reportGpuStats(computeGpuStats())
-
-        // Notify shadow pass gate & shadow reuse signature when Endure buildings, kit tiles, or instanced props cast shadows.
-        if preparedBuildingDraws.isEmpty == false || preparedInstancedDraws.isEmpty == false || preparedKitTileDraws.isEmpty == false {
-            var smState = frameContext.state[SceneModelFrameState.self]
-            smState.hasShadowCasters = true
-            smState.hasMovingShadowCasters = smState.hasMovingShadowCasters || preparedInstancedDraws.isEmpty == false
-            var casterHasher = Hasher()
-            for b in preparedBuildingDraws {
-                casterHasher.combine(b.tile.key)
-                casterHasher.combine(b.tile.revision)
-                casterHasher.combine(b.reliefUniforms.frame.w)
-                casterHasher.combine(b.reliefUniforms.subrect.x)
-                casterHasher.combine(b.reliefUniforms.subrect.y)
-                casterHasher.combine(b.reliefUniforms.subrect.z)
-            }
-            for k in preparedKitTileDraws {
-                casterHasher.combine(k.tile.tileKey)
-                casterHasher.combine(k.tile.revision)
-                for r in k.thinnedRanges {
-                    casterHasher.combine(r.rangeIndex)
-                    casterHasher.combine(r.drawnCount)
-                }
-            }
-            smState.endureShadowSignature = EndureShadowSignature(
-                reliefVersion: reliefActive ? (relief?.version ?? 0) : 0,
-                datumMetres: reliefDatum,
-                strength: reliefStrength,
-                worldUnitsPerMetre: reliefUnits,
-                castersHash: casterHasher.finalize()
-            )
-            frameContext.state[SceneModelFrameState.self] = smState
-        }
-
-        // 3. Prepare water tiles (uniform tile_u, originZ = 0, GPU displacement lift + clearance).
-        for waterGPU in waterTilesGPU.values {
-            let waterGround: GroundRelief?
-            if let relief, relief.isActive,
-               let disp = EndureReliefResolver.displacement(for: waterGPU.tile, placements: groundPlacements, relief: relief) {
-                waterGround = relief.relief(for: waterGPU.tile, terrain: disp)
-            } else {
-                waterGround = nil
-            }
-            let waterTileU = Float(ImmersiveMapProjection.worldUnitsPerMeter(
-                latitudeRadians: waterGPU.originLat * .pi / 180.0,
-                renderMapSize: flatState.renderMapSize
-            ))
-            let waterReliefUniforms = EndureReliefResolver.reliefUniforms(
-                for: waterGPU.tile,
-                ground: waterGround,
-                frame: relief,
-                aux: waterTileU
-            )
-            let transform = EndurePickMath.makeFlatTransform(
-                originLat: waterGPU.originLat,
-                originLng: waterGPU.originLng,
-                originElevationMeters: 0.0,
-                cameraUniform: cameraUniform,
-                flatRenderPan: flatState.pan,
-                renderMapSize: flatState.renderMapSize
-            )
-            preparedWaterDraws.append(PreparedWaterDraw(
-                water: waterGPU,
-                transform: transform,
-                reliefUniforms: waterReliefUniforms,
-                reliefTexture: waterGround?.texture ?? resources.fallbackReliefTexture
-            ))
-            needsAppLayersLayer = true
-        }
-
-        // 4. Prepare draped routes (CPU vertices hold absolute terrain elevation in py).
-        for routeGPU in routeMeshesGPU {
-            let transform = EndurePickMath.makeFlatTransform(
-                originLat: routeGPU.originLat,
-                originLng: routeGPU.originLng,
-                originElevationMeters: 0,
-                cameraUniform: cameraUniform,
-                flatRenderPan: flatState.pan,
-                renderMapSize: flatState.renderMapSize,
-                reliefDatumMetres: reliefDatum,
-                reliefStrength: reliefStrength,
-                reliefUnitsPerMetre: reliefUnits,
-                applyReliefToLocalY: true
-            )
-            preparedRouteDraws.append((routeGPU, transform))
-            needsSceneModelsLayer = true
-        }
-
-        // 5. Prepare overlay volumes (CPU vertices hold absolute terrain elevation in py).
-        if let volumeMeshGPU {
-            let transform = EndurePickMath.makeFlatTransform(
-                originLat: volumeMeshGPU.originLat,
-                originLng: volumeMeshGPU.originLng,
-                originElevationMeters: 0,
-                cameraUniform: cameraUniform,
-                flatRenderPan: flatState.pan,
-                renderMapSize: flatState.renderMapSize,
-                reliefDatumMetres: reliefDatum,
-                reliefStrength: reliefStrength,
-                reliefUnitsPerMetre: reliefUnits,
-                applyReliefToLocalY: true
-            )
-            preparedVolumeDraw = (volumeMeshGPU, transform)
-            needsSceneModelsLayer = true
-        }
-
-        // 6. Prepare Secondary MVT Route Overlays (async tile fetches + Metal route ribbons in .appLayers).
-        let visibleMvtOverlays = snapshot.mvtRouteOverlays.filter(\.visible)
-        if visibleMvtOverlays.isEmpty == false {
-            var allVisibleTilesByOverlay: [(EndureMvtRouteOverlayConfig, [EndureTileCoord])] = []
-            var hasher = Hasher()
-            let sourceRef = self.source
-            for overlay in visibleMvtOverlays {
-                let tiles = EndureVisibleTileMath.visibleTiles(
-                    frameContext: frameContext,
-                    minZoom: overlay.minZoom,
-                    maxZoom: overlay.maxZoom
-                )
-                snapshot.mvtRouteTileStore.setVisibleTiles(tiles, forOverlayId: overlay.id)
-                hasher.combine(overlay.id)
-                for coord in tiles {
-                    hasher.combine(coord)
-                    snapshot.mvtRouteTileStore.scheduleFetchIfNeeded(overlay: overlay, coord: coord) {
-                        sourceRef.requestOverlayFrame()
-                    }
-                }
-                allVisibleTilesByOverlay.append((overlay, tiles))
-            }
-            let zoomBucket = Int(round(frameContext.planningZoom * 2.0))
-            let newSig = (
-                overlayRev: snapshot.mvtRouteOverlaysRevision,
-                storeRev: snapshot.mvtRouteTileStore.revision,
-                zoomBucket: zoomBucket,
-                tilesHash: hasher.finalize()
-            )
-            if newSig != mvtRouteSignature {
-                mvtRouteSignature = newSig
-                var combinedRoutes: [EndureDrapedRoute] = []
-                for (overlay, tiles) in allVisibleTilesByOverlay {
-                    combinedRoutes.append(contentsOf: snapshot.mvtRouteTileStore.buildDrapedRoutes(
-                        for: overlay,
-                        visibleTiles: tiles,
-                        zoom: frameContext.planningZoom
-                    ))
-                }
-                rebuildMvtRoutes(combinedRoutes, elevationSampler: elevSampler)
-            }
-            for routeGPU in mvtRouteMeshesGPU {
-                let transform = EndurePickMath.makeFlatTransform(
-                    originLat: routeGPU.originLat,
-                    originLng: routeGPU.originLng,
-                    originElevationMeters: 0,
-                    cameraUniform: cameraUniform,
-                    flatRenderPan: flatState.pan,
-                    renderMapSize: flatState.renderMapSize,
-                    reliefDatumMetres: reliefDatum,
-                    reliefStrength: reliefStrength,
-                    reliefUnitsPerMetre: reliefUnits,
-                    applyReliefToLocalY: true
-                )
-                preparedMvtRouteDraws.append((routeGPU, transform))
-                needsAppLayersLayer = true
-            }
-        } else if mvtRouteMeshesGPU.isEmpty == false {
-            mvtRouteMeshesGPU.removeAll()
-            mvtRouteSignature = (0, 0, -1, 0)
-        }
-
-        // 7. Prepare Apple-Maps-style User Location Puck, Accuracy Circle & Heading Cone (.appLayers).
-        if let userLoc = snapshot.userLocation, userLoc.isRenderable, let coord = userLoc.coordinate {
-            let latRad = coord.latitude * .pi / 180.0
-            let lngRad = coord.longitude * .pi / 180.0
-            let centerXY = ImmersiveMapProjection.flatWorldPosition(
-                latitude: latRad,
-                longitude: lngRad,
-                flatRenderPan: flatState.pan,
-                renderMapSize: flatState.renderMapSize
-            )
-            let upm = Float(ImmersiveMapProjection.worldUnitsPerMeter(
-                latitudeRadians: latRad,
-                renderMapSize: flatState.renderMapSize
-            ))
-            let elevMeters = elevSampler(coord.longitude, coord.latitude) ?? 0
-            let worldZ: Float
-            if reliefStrength > 0.001 && reliefUnits > 0 {
-                worldZ = (Float(elevMeters) - reliefDatum) * reliefUnits * reliefStrength
-            } else {
-                worldZ = 0
-            }
-            // Keep puck radius ~10.5pt in screen space across zooms.
-            let worldSizePerPoint = Float(flatState.renderMapSize) / Float(max(512.0 * pow(2.0, frameContext.planningZoom), 1.0))
-            let puckRadiusWorld = max(10.5 * worldSizePerPoint, 1e-6)
-            let accuracyRadiusWorld = Float(max(0, userLoc.accuracyMeters)) * upm
-            let headingRad = Float((userLoc.headingDegrees ?? 0) * .pi / 180.0)
-            let hasHeading: Float = userLoc.headingDegrees != nil ? 1.0 : 0.0
-            let appleBlue = SIMD3<Float>(0.0, 122.0 / 255.0, 1.0)
-
-            if accuracyRadiusWorld > puckRadiusWorld * 0.5 {
-                preparedUserLocationDraws.append(EndureUserLocationUniforms(
-                    mvp: cameraUniform.matrix,
-                    centerAndHalfExtent: SIMD4<Float>(centerXY.x, centerXY.y, accuracyRadiusWorld * 1.05, worldZ),
-                    radiiAndHeading: SIMD4<Float>(puckRadiusWorld, accuracyRadiusWorld, headingRad, hasHeading),
-                    colorAndMode: SIMD4<Float>(appleBlue.x, appleBlue.y, appleBlue.z, 0.0)
-                ))
-            }
-            preparedUserLocationDraws.append(EndureUserLocationUniforms(
-                mvp: cameraUniform.matrix,
-                centerAndHalfExtent: SIMD4<Float>(centerXY.x, centerXY.y, puckRadiusWorld * 3.8, worldZ),
-                radiiAndHeading: SIMD4<Float>(puckRadiusWorld, accuracyRadiusWorld, headingRad, hasHeading),
-                colorAndMode: SIMD4<Float>(appleBlue.x, appleBlue.y, appleBlue.z, 1.0)
-            ))
-            needsAppLayersLayer = true
-        }
-
-        // 8. Prepare GPU weather (precipitation + cloud strata dome + lightning bolts).
-        let weather = snapshot.weather
-        if weather.needsContinuousRendering {
-            let eyeGeo = EndurePickMath.geoCoordinate(
-                fromFlatWorldXY: SIMD2<Float>(cameraUniform.eye.x, cameraUniform.eye.y),
-                flatRenderPan: flatState.pan,
-                renderMapSize: flatState.renderMapSize
-            )
-            let upm = Float(ImmersiveMapProjection.worldUnitsPerMeter(
-                latitudeRadians: eyeGeo.latitude * .pi / 180.0,
-                renderMapSize: flatState.renderMapSize
-            ))
-            let eyeTransform = EndurePickMath.makeFlatTransform(
-                originLat: eyeGeo.latitude,
-                originLng: eyeGeo.longitude,
-                originElevationMeters: Double(cameraUniform.eye.z / max(upm, 1e-9)),
-                cameraUniform: cameraUniform,
-                flatRenderPan: flatState.pan,
-                renderMapSize: flatState.renderMapSize,
-                reliefDatumMetres: 0,
-                reliefStrength: 0,
-                reliefUnitsPerMetre: 0
-            )
-            // Extract camera right & up vectors in Endure local space (+X east, +Y up, +Z north).
-            let view = frameContext.cameraMatrices.view
-            let camRightWorld = SIMD3<Float>(view.columns.0.x, view.columns.1.x, view.columns.2.x)
-            let camUpWorld = SIMD3<Float>(view.columns.0.y, view.columns.1.y, view.columns.2.y)
-            let camRightLocal = simd_normalize(SIMD3<Float>(camRightWorld.x, camRightWorld.z, camRightWorld.y))
-            let camUpLocal = simd_normalize(SIMD3<Float>(camUpWorld.x, camUpWorld.z, camUpWorld.y))
-
-            let wrapAnchor = SIMD3<Float>(
-                Float(eyeGeo.longitude * 111_320.0 * max(cos(eyeGeo.latitude * .pi / 180.0), 0.01)),
-                cameraUniform.eye.z / max(upm, 1e-9),
-                Float(eyeGeo.latitude * 111_320.0)
-            )
-            preparedWeatherUniforms = EndureWeatherUniforms(
-                viewProj: eyeTransform.mvp,
-                cameraPosAndMode: SIMD4<Float>(wrapAnchor.x, wrapAnchor.y, wrapAnchor.z, Float(weather.precipMode.rawValue)),
-                cameraRightAndPower: SIMD4<Float>(camRightLocal.x, camRightLocal.y, camRightLocal.z, weather.precipIntensity),
-                cameraUpAndScale: SIMD4<Float>(camUpLocal.x, camUpLocal.y, camUpLocal.z, max(weather.lightningFlash, 0.25))
-            )
-
-            if weather.lightningSegments.isEmpty == false {
-                var verts: [EndureLightningVertex] = []
-                verts.reserveCapacity(weather.lightningSegments.count * 2)
-                for seg in weather.lightningSegments {
-                    verts.append(EndureLightningVertex(px: seg.startMeters.x, py: seg.startMeters.y, pz: seg.startMeters.z, intensity: seg.intensity))
-                    verts.append(EndureLightningVertex(px: seg.endMeters.x, py: seg.endMeters.y, pz: seg.endMeters.z, intensity: seg.intensity))
-                }
-                preparedLightningBuffer = device.makeBuffer(
-                    bytes: verts,
-                    length: verts.count * MemoryLayout<EndureLightningVertex>.stride,
-                    options: .storageModeShared
-                )
-                preparedLightningVertexCount = verts.count
-            }
-            needsSceneModelsLayer = true
-        }
+        return propGroundMetersByBatch
     }
 
     func contributePassAvailability(settings _: ImmersiveMapSettings,
@@ -1140,25 +1291,30 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 || preparedKitTileDraws.isEmpty == false else {
             return
         }
+        encoder.setFrontFacing(.counterClockwise)
         encoder.setCullMode(.none)
         encoder.setDepthStencilState(resources.shadowDepthState)
         encoder.setDepthClipMode(.clamp)
 
-        var casters = ShadowCasterUniform(lightProjectionView: lightProjectionView)
-        encoder.setVertexBytes(&casters, length: MemoryLayout<ShadowCasterUniform>.stride, index: 1)
+        var cam = EndureBuildingCamera(
+            projectionView: cameraUniform.matrix,
+            cameraPos: SIMD4<Float>(cameraUniform.eye.x, cameraUniform.eye.y, cameraUniform.eye.z, currentMetersPerUnit),
+            lightProjectionView: lightProjectionView
+        )
 
         if preparedBuildingDraws.isEmpty == false {
             encoder.setRenderPipelineState(resources.buildingShadowPipeline)
-            encoder.setVertexSamplerState(resources.reliefSampler, index: 0)
+            encoder.setVertexBytes(&cam, length: MemoryLayout<EndureBuildingCamera>.stride, index: 2)
             for item in preparedBuildingDraws {
                 guard let idxBuf = item.tile.opaqueIndexBuffer, item.tile.opaqueIndexCount > 0 else { continue }
-                var transform = item.transform
+                var tileUniform = item.tileUniform
                 var reliefUniforms = item.reliefUniforms
+                var liftBufSize = UInt32(item.liftBuffer.length)
                 encoder.setVertexBuffer(item.tile.vertexBuffer, offset: 0, index: 0)
-                encoder.setVertexBytes(&transform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 2)
-                encoder.setVertexBytes(&reliefUniforms, length: MemoryLayout<EndureReliefLiftUniforms>.stride, index: 3)
+                encoder.setVertexBytes(&tileUniform, length: MemoryLayout<EndureBuildingTile>.stride, index: 3)
                 encoder.setVertexBuffer(item.liftBuffer, offset: 0, index: 4)
-                encoder.setVertexTexture(item.reliefTexture, index: 0)
+                encoder.setVertexBytes(&reliefUniforms, length: MemoryLayout<EndureBuildingReliefUniforms>.stride, index: 5)
+                encoder.setVertexBytes(&liftBufSize, length: MemoryLayout<UInt32>.stride, index: 6)
                 encoder.drawIndexedPrimitives(type: .triangle,
                                               indexCount: item.tile.opaqueIndexCount,
                                               indexType: .uint32,
@@ -1169,15 +1325,13 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
 
         if preparedKitTileDraws.isEmpty == false {
             encoder.setRenderPipelineState(resources.kitTileShadowPipeline)
-            var camera = cameraUniform
-            encoder.setVertexBytes(&camera, length: MemoryLayout<CameraUniform>.stride, index: 4)
-            encoder.setVertexSamplerState(resources.reliefSampler, index: 0)
+            encoder.setVertexBytes(&cam, length: MemoryLayout<EndureBuildingCamera>.stride, index: 2)
             let instanceStride = MemoryLayout<EndureKitTileInstance>.stride
             for item in preparedKitTileDraws {
                 var tileUniform = item.uniform
                 var reliefUniforms = item.reliefUniforms
-                encoder.setVertexBytes(&tileUniform, length: MemoryLayout<EndureKitTileUniform>.stride, index: 2)
-                encoder.setVertexBytes(&reliefUniforms, length: MemoryLayout<EndureKitReliefUniforms>.stride, index: 5)
+                encoder.setVertexBytes(&tileUniform, length: MemoryLayout<EndureKitTileUniform>.stride, index: 3)
+                encoder.setVertexBytes(&reliefUniforms, length: MemoryLayout<EndureKitReliefUniforms>.stride, index: 4)
                 encoder.setVertexTexture(item.reliefTexture, index: 0)
                 for (rangeIndex, drawnCount) in item.thinnedRanges {
                     guard item.tile.ranges.indices.contains(rangeIndex) else { continue }
@@ -1191,7 +1345,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                     encoder.setVertexBuffer(module.buffer, offset: module.vertexOffset, index: 0)
                     encoder.setVertexBuffer(item.tile.instanceBuffer,
                                             offset: range.firstInstance * instanceStride,
-                                            index: 3)
+                                            index: 1)
                     if module.stdIndexCount > 0 {
                         encoder.drawIndexedPrimitives(type: .triangle,
                                                       indexCount: module.stdIndexCount,
@@ -1215,12 +1369,13 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         if preparedInstancedDraws.isEmpty == false {
             encoder.setRenderPipelineState(resources.instancedShadowPipeline)
             var env = currentEnvUniforms
+            encoder.setVertexBytes(&cam, length: MemoryLayout<EndureKitCamera>.stride, index: 2)
             encoder.setVertexBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 3)
             for batch in preparedInstancedDraws {
-                var transform = batch.transform
+                var instBufSize = UInt32(batch.instanceBuffer.length)
                 encoder.setVertexBuffer(batch.asset.vertexBuffer, offset: 0, index: 0)
-                encoder.setVertexBytes(&transform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 2)
                 encoder.setVertexBuffer(batch.instanceBuffer, offset: 0, index: 4)
+                encoder.setVertexBytes(&instBufSize, length: MemoryLayout<UInt32>.stride, index: 5)
                 encoder.drawIndexedPrimitives(type: .triangle,
                                               indexCount: batch.asset.indexCount,
                                               indexType: .uint32,
@@ -1243,41 +1398,38 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             return
         }
 
-        let shadowBinding = ShadowReceiverBinding.resolve(frameContext: frameContext,
-                                                          shadowMapTexture: shadowMapTextureProvider(),
-                                                          fallbackTexture: shadowFallbackTexture)
-        GroundFogUniform.bind(GroundFogUniform.resolveForBuildings(frameContext: frameContext), encoder: encoder)
-
         var env = currentEnvUniforms
-        var shadowUniform = shadowBinding.uniform
+        let cameraUniform = frameContext.cameraUniform
+        var cam = EndureBuildingCamera(
+            projectionView: cameraUniform.matrix,
+            cameraPos: SIMD4<Float>(cameraUniform.eye.x, cameraUniform.eye.y, cameraUniform.eye.z, currentMetersPerUnit),
+            lightProjectionView: matrix_identity_float4x4
+        )
 
         // Raise surfaceMaskBit (0x80) so flat roads & horizon ground haze skip standing geometry.
         encoder.setDepthStencilState(resources.surfaceMaskState)
         encoder.setStencilReferenceValue(TileSourceStencilPriority.surfaceMaskBit)
-        encoder.setFrontFacing(.clockwise)
+        encoder.setFrontFacing(.counterClockwise)
         encoder.setCullMode(.none)
 
         if preparedBuildingDraws.isEmpty == false {
             encoder.setRenderPipelineState(resources.buildingPipeline)
-            var cameraUniform = frameContext.cameraUniform
-            encoder.setVertexBytes(&cameraUniform, length: MemoryLayout<CameraUniform>.stride, index: 2)
-            encoder.setVertexSamplerState(resources.reliefSampler, index: 0)
-            encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
-            encoder.setFragmentBytes(&shadowUniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
+            encoder.setVertexBytes(&cam, length: MemoryLayout<EndureBuildingCamera>.stride, index: 2)
+            encoder.setFragmentBytes(&cam, length: MemoryLayout<EndureBuildingCamera>.stride, index: 0)
+            encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
             encoder.setFragmentTexture(paletteTexture ?? resources.fallbackWhiteTexture, index: 0)
             encoder.setFragmentTexture(facadeAtlasTexture ?? resources.fallbackFacadeTexture, index: 1)
-            encoder.setFragmentTexture(shadowBinding.texture, index: 2)
 
             for item in preparedBuildingDraws {
                 guard let idxBuf = item.tile.opaqueIndexBuffer, item.tile.opaqueIndexCount > 0 else { continue }
-                var transform = item.transform
+                var tileUniform = item.tileUniform
                 var reliefUniforms = item.reliefUniforms
+                var liftBufSize = UInt32(item.liftBuffer.length)
                 encoder.setVertexBuffer(item.tile.vertexBuffer, offset: 0, index: 0)
-                encoder.setVertexBytes(&transform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
-                encoder.setVertexBytes(&reliefUniforms, length: MemoryLayout<EndureReliefLiftUniforms>.stride, index: 3)
+                encoder.setVertexBytes(&tileUniform, length: MemoryLayout<EndureBuildingTile>.stride, index: 3)
                 encoder.setVertexBuffer(item.liftBuffer, offset: 0, index: 4)
-                encoder.setVertexTexture(item.reliefTexture, index: 0)
-                encoder.setFragmentBytes(&transform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
+                encoder.setVertexBytes(&reliefUniforms, length: MemoryLayout<EndureBuildingReliefUniforms>.stride, index: 5)
+                encoder.setVertexBytes(&liftBufSize, length: MemoryLayout<UInt32>.stride, index: 6)
                 encoder.drawIndexedPrimitives(type: .triangle,
                                               indexCount: item.tile.opaqueIndexCount,
                                               indexType: .uint32,
@@ -1287,12 +1439,9 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         }
 
         if preparedKitTileDraws.isEmpty == false {
-            var cameraUniform = frameContext.cameraUniform
-            encoder.setVertexBytes(&cameraUniform, length: MemoryLayout<CameraUniform>.stride, index: 1)
-            encoder.setVertexSamplerState(resources.reliefSampler, index: 0)
-            encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
-            encoder.setFragmentBytes(&shadowUniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
-            encoder.setFragmentTexture(shadowBinding.texture, index: 1)
+            encoder.setVertexBytes(&cam, length: MemoryLayout<EndureBuildingCamera>.stride, index: 2)
+            encoder.setFragmentBytes(&cam, length: MemoryLayout<EndureBuildingCamera>.stride, index: 0)
+            encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
 
             let instanceStride = MemoryLayout<EndureKitTileInstance>.stride
             var boundPaletteId: String?
@@ -1301,7 +1450,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             for item in preparedKitTileDraws {
                 var tileUniform = item.uniform
                 var reliefUniforms = item.reliefUniforms
-                encoder.setVertexBytes(&tileUniform, length: MemoryLayout<EndureKitTileUniform>.stride, index: 2)
+                encoder.setVertexBytes(&tileUniform, length: MemoryLayout<EndureKitTileUniform>.stride, index: 3)
                 encoder.setVertexBytes(&reliefUniforms, length: MemoryLayout<EndureKitReliefUniforms>.stride, index: 4)
                 encoder.setVertexTexture(item.reliefTexture, index: 0)
                 for (rangeIndex, drawnCount) in item.thinnedRanges {
@@ -1323,7 +1472,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                     encoder.setVertexBuffer(module.buffer, offset: module.vertexOffset, index: 0)
                     encoder.setVertexBuffer(item.tile.instanceBuffer,
                                             offset: range.firstInstance * instanceStride,
-                                            index: 3)
+                                            index: 1)
 
                     if module.stdIndexCount > 0 {
                         if currentPipelineIsNight != false {
@@ -1356,17 +1505,16 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
 
         if preparedInstancedDraws.isEmpty == false {
             encoder.setRenderPipelineState(resources.instancedPipeline)
-            encoder.setVertexBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 2)
-            encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
-            encoder.setFragmentBytes(&shadowUniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
-            encoder.setFragmentTexture(shadowBinding.texture, index: 1)
+            encoder.setVertexBytes(&cam, length: MemoryLayout<EndureKitCamera>.stride, index: 2)
+            encoder.setVertexBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 3)
+            encoder.setFragmentBytes(&cam, length: MemoryLayout<EndureKitCamera>.stride, index: 0)
+            encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
 
             for batch in preparedInstancedDraws {
-                var transform = batch.transform
+                var instBufSize = UInt32(batch.instanceBuffer.length)
                 encoder.setVertexBuffer(batch.asset.vertexBuffer, offset: 0, index: 0)
-                encoder.setVertexBytes(&transform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
-                encoder.setVertexBuffer(batch.instanceBuffer, offset: 0, index: 3)
-                encoder.setFragmentBytes(&transform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
+                encoder.setVertexBuffer(batch.instanceBuffer, offset: 0, index: 4)
+                encoder.setVertexBytes(&instBufSize, length: MemoryLayout<UInt32>.stride, index: 5)
                 encoder.setFragmentTexture(batch.asset.texture ?? resources.fallbackWhiteTexture, index: 0)
                 encoder.drawIndexedPrimitives(type: .triangle,
                                               indexCount: batch.asset.indexCount,
@@ -1387,10 +1535,10 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                                                      frameContext: FrameContext) {
         guard needsSceneModelsLayer else { return }
 
-        GroundFogUniform.bind(GroundFogUniform.resolveForBuildings(frameContext: frameContext), encoder: encoder)
-
         var env = currentEnvUniforms
+        let cameraUniform = frameContext.cameraUniform
 
+        encoder.setFrontFacing(.counterClockwise)
         encoder.setCullMode(.none)
         encoder.setDepthStencilState(resources.depthReadOnlyState)
 
@@ -1398,17 +1546,19 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         let hasContacts = preparedBuildingDraws.contains { $0.tile.contactIndexBuffer != nil && $0.tile.contactIndexCount > 0 }
         if hasContacts {
             encoder.setRenderPipelineState(resources.contactPipeline)
-            var cameraUniform = frameContext.cameraUniform
-            encoder.setVertexBytes(&cameraUniform, length: MemoryLayout<CameraUniform>.stride, index: 2)
-            encoder.setVertexSamplerState(resources.reliefSampler, index: 0)
-            encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
+            var cam = EndureBuildingCamera(
+                projectionView: cameraUniform.matrix,
+                cameraPos: SIMD4<Float>(cameraUniform.eye.x, cameraUniform.eye.y, cameraUniform.eye.z, currentMetersPerUnit),
+                lightProjectionView: matrix_identity_float4x4
+            )
+            encoder.setVertexBytes(&cam, length: MemoryLayout<EndureBuildingCamera>.stride, index: 2)
             for item in preparedBuildingDraws {
                 guard let contactIdx = item.tile.contactIndexBuffer, item.tile.contactIndexCount > 0 else { continue }
-                var transform = item.transform
+                var tileUniform = item.tileUniform
                 var reliefUniforms = item.reliefUniforms
                 encoder.setVertexBuffer(item.tile.vertexBuffer, offset: 0, index: 0)
-                encoder.setVertexBytes(&transform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
-                encoder.setVertexBytes(&reliefUniforms, length: MemoryLayout<EndureReliefLiftUniforms>.stride, index: 3)
+                encoder.setVertexBytes(&tileUniform, length: MemoryLayout<EndureBuildingTile>.stride, index: 3)
+                encoder.setVertexBytes(&reliefUniforms, length: MemoryLayout<EndureBuildingReliefUniforms>.stride, index: 4)
                 encoder.setVertexTexture(item.reliefTexture, index: 0)
                 encoder.drawIndexedPrimitives(type: .triangle,
                                               indexCount: item.tile.contactIndexCount,
@@ -1418,81 +1568,17 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             }
         }
 
-        // 2. Terrain-draped 3D route ribbons.
-        if preparedRouteDraws.isEmpty == false {
-            encoder.setRenderPipelineState(resources.routePipeline)
-            encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
-            for item in preparedRouteDraws {
-                var transform = item.transform
-                var routeUniforms = EndureRouteUniforms(
-                    activeColor: item.route.route.activeColor,
-                    remainingColor: item.route.route.remainingColor,
-                    glowParams: SIMD4<Float>(item.route.route.progress,
-                                             item.route.route.glowWidthFraction,
-                                             Float(frameContext.time),
-                                             0)
-                )
-                encoder.setVertexBuffer(item.route.vertexBuffer, offset: 0, index: 0)
-                encoder.setVertexBytes(&transform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
-                encoder.setFragmentBytes(&routeUniforms, length: MemoryLayout<EndureRouteUniforms>.stride, index: 1)
-                encoder.drawIndexedPrimitives(type: .triangle,
-                                              indexCount: item.route.indexCount,
-                                              indexType: .uint32,
-                                              indexBuffer: item.route.indexBuffer,
-                                              indexBufferOffset: 0)
-            }
-        }
-
-        // 4. 3D overlay volumes (wildfire hotspots, fire perimeters, AQI columns, smoke plumes).
-        if let volumeDraw = preparedVolumeDraw {
-            encoder.setRenderPipelineState(resources.volumePipeline)
-            var transform = volumeDraw.transform
-            encoder.setVertexBuffer(volumeDraw.volume.vertexBuffer, offset: 0, index: 0)
-            encoder.setVertexBytes(&transform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
-            encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
-            encoder.setFragmentBytes(&transform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
-            encoder.drawIndexedPrimitives(type: .triangle,
-                                          indexCount: volumeDraw.volume.indexCount,
-                                          indexType: .uint32,
-                                          indexBuffer: volumeDraw.volume.indexBuffer,
-                                          indexBufferOffset: 0)
-        }
-
-        // 5. GPU weather: cloud strata dome, 3600 precip particles, and additive lightning bolts.
-        if var weatherUniforms = preparedWeatherUniforms, let weather = currentSnapshot?.weather {
-            if weather.cloudCover > 0.02 {
-                encoder.setRenderPipelineState(resources.cloudsPipeline)
-                encoder.setVertexBytes(&weatherUniforms, length: MemoryLayout<EndureWeatherUniforms>.stride, index: 0)
-                encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-            }
-
-            if weather.precipMode != .none && weather.precipIntensity > 0.01 {
-                encoder.setRenderPipelineState(resources.precipPipeline)
-                encoder.setVertexBytes(&weatherUniforms, length: MemoryLayout<EndureWeatherUniforms>.stride, index: 0)
-                encoder.setVertexBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
-                encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: 3600)
-            }
-
-            if let lightningBuf = preparedLightningBuffer, preparedLightningVertexCount >= 2 {
-                encoder.setRenderPipelineState(resources.lightningPipeline)
-                encoder.setVertexBuffer(lightningBuf, offset: 0, index: 0)
-                encoder.setVertexBytes(&weatherUniforms, length: MemoryLayout<EndureWeatherUniforms>.stride, index: 1)
-                encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
-                encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: preparedLightningVertexCount)
-            }
-        }
-
         encoder.setDepthStencilState(depthDisabledState)
     }
 
-    // MARK: - World Pass (.appLayers): Ground/Water Detail, Secondary MVT Routes & User Location Puck
+    // MARK: - World Pass (.appLayers): Ground/Water Detail, Routes, Volumes, Weather & User Location Puck
 
     private func encodeAppLayerOverlays(encoder: MTLRenderCommandEncoder,
                                         frameContext: FrameContext) {
         guard needsAppLayersLayer else { return }
 
+        var env = currentEnvUniforms
+        encoder.setFrontFacing(.counterClockwise)
         encoder.setCullMode(.none)
 
         // 1. 4-regime water + ground-detail fills/sidewalks/kerbs/road markings.
@@ -1500,31 +1586,26 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         // Core `subsystem.rs:1702 & 4944`, so basemap road ribbons never occlude markings in
         // flat mode while buildings & scene models still occlude ground behind them.
         if preparedWaterDraws.isEmpty == false {
-            let shadowBinding = ShadowReceiverBinding.resolve(frameContext: frameContext,
-                                                              shadowMapTexture: shadowMapTextureProvider(),
-                                                              fallbackTexture: shadowFallbackTexture)
-            GroundFogUniform.bind(GroundFogUniform.resolveForBuildings(frameContext: frameContext), encoder: encoder)
-            var env = currentEnvUniforms
-            var shadowUniform = shadowBinding.uniform
-            var cameraUniform = frameContext.cameraUniform
+            let cameraUniform = frameContext.cameraUniform
+            var waterCam = EndureWaterCamera(
+                projectionView: cameraUniform.matrix,
+                cameraPos: SIMD4<Float>(cameraUniform.eye.x, cameraUniform.eye.y, cameraUniform.eye.z, currentMetersPerUnit)
+            )
 
             encoder.setDepthStencilState(resources.depthReadOnlyState)
             encoder.setDepthBias(-1, slopeScale: -1, clamp: 0)
             encoder.setRenderPipelineState(resources.waterPipeline)
-            encoder.setVertexBytes(&cameraUniform, length: MemoryLayout<CameraUniform>.stride, index: 2)
-            encoder.setVertexSamplerState(resources.reliefSampler, index: 0)
-            encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
-            encoder.setFragmentBytes(&shadowUniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
-            encoder.setFragmentTexture(shadowBinding.texture, index: 0)
+            encoder.setVertexBytes(&waterCam, length: MemoryLayout<EndureWaterCamera>.stride, index: 2)
+            encoder.setFragmentBytes(&waterCam, length: MemoryLayout<EndureWaterCamera>.stride, index: 0)
+            encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
 
             for item in preparedWaterDraws {
-                var transform = item.transform
+                var tileUniform = item.tileUniform
                 var reliefUniforms = item.reliefUniforms
                 encoder.setVertexBuffer(item.water.vertexBuffer, offset: 0, index: 0)
-                encoder.setVertexBytes(&transform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
-                encoder.setVertexBytes(&reliefUniforms, length: MemoryLayout<EndureWaterReliefUniforms>.stride, index: 3)
+                encoder.setVertexBytes(&tileUniform, length: MemoryLayout<EndureWaterTile>.stride, index: 3)
+                encoder.setVertexBytes(&reliefUniforms, length: MemoryLayout<EndureWaterReliefUniforms>.stride, index: 4)
                 encoder.setVertexTexture(item.reliefTexture, index: 0)
-                encoder.setFragmentBytes(&transform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
                 encoder.drawIndexedPrimitives(type: .triangle,
                                               indexCount: item.water.indexCount,
                                               indexType: .uint32,
@@ -1534,27 +1615,18 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             encoder.setDepthBias(0, slopeScale: 0, clamp: 0)
         }
 
-        encoder.setDepthStencilState(depthDisabledState)
+        // 2. Terrain-draped 3D route ribbons, 3D overlay volumes, and GPU weather in `.appLayers`
+        // (after `.flatMapRoads`, matching Core `subsystem.rs:4855`) so flat roads never overdraw them.
+        encoder.setDepthStencilState(resources.depthReadOnlyState)
 
-        // 2. Secondary MVT route polylines + white selection glow underlays.
-        if preparedMvtRouteDraws.isEmpty == false {
-            GroundFogUniform.bind(GroundFogUniform.resolveForBuildings(frameContext: frameContext), encoder: encoder)
-            var env = currentEnvUniforms
+        if preparedRouteDraws.isEmpty == false {
             encoder.setRenderPipelineState(resources.routePipeline)
-            encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
-            for item in preparedMvtRouteDraws {
-                var transform = item.transform
-                var routeUniforms = EndureRouteUniforms(
-                    activeColor: item.route.route.activeColor,
-                    remainingColor: item.route.route.remainingColor,
-                    glowParams: SIMD4<Float>(item.route.route.progress,
-                                             item.route.route.glowWidthFraction,
-                                             Float(frameContext.time),
-                                             0)
-                )
+            encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
+            for item in preparedRouteDraws {
+                var overlayCam = item.camera
                 encoder.setVertexBuffer(item.route.vertexBuffer, offset: 0, index: 0)
-                encoder.setVertexBytes(&transform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
-                encoder.setFragmentBytes(&routeUniforms, length: MemoryLayout<EndureRouteUniforms>.stride, index: 1)
+                encoder.setVertexBytes(&overlayCam, length: MemoryLayout<EndureOverlayCamera>.stride, index: 2)
+                encoder.setFragmentBytes(&overlayCam, length: MemoryLayout<EndureOverlayCamera>.stride, index: 0)
                 encoder.drawIndexedPrimitives(type: .triangle,
                                               indexCount: item.route.indexCount,
                                               indexType: .uint32,
@@ -1563,7 +1635,69 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             }
         }
 
-        // 2. Apple-Maps-style user location accuracy circle, compass heading cone & blue dot.
+        if let volumeDraw = preparedVolumeDraw {
+            encoder.setRenderPipelineState(resources.volumePipeline)
+            var overlayCam = volumeDraw.camera
+            encoder.setVertexBuffer(volumeDraw.volume.vertexBuffer, offset: 0, index: 0)
+            encoder.setVertexBytes(&overlayCam, length: MemoryLayout<EndureOverlayCamera>.stride, index: 2)
+            encoder.setFragmentBytes(&overlayCam, length: MemoryLayout<EndureOverlayCamera>.stride, index: 0)
+            encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
+            encoder.drawIndexedPrimitives(type: .triangle,
+                                          indexCount: volumeDraw.volume.indexCount,
+                                          indexType: .uint32,
+                                          indexBuffer: volumeDraw.volume.indexBuffer,
+                                          indexBufferOffset: 0)
+        }
+
+        if var weatherCam = preparedWeatherCamera, let weather = currentSnapshot?.weather {
+            if weather.cloudCover > 0.02 {
+                encoder.setRenderPipelineState(resources.cloudsPipeline)
+                encoder.setVertexBuffer(resources.cloudDomeVertexBuffer, offset: 0, index: 0)
+                encoder.setVertexBytes(&weatherCam, length: MemoryLayout<EndureWeatherCamera>.stride, index: 2)
+                encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
+                encoder.drawIndexedPrimitives(type: .triangle,
+                                              indexCount: resources.cloudDomeIndexCount,
+                                              indexType: .uint16,
+                                              indexBuffer: resources.cloudDomeIndexBuffer,
+                                              indexBufferOffset: 0)
+            }
+
+            if weather.precipMode != .none && weather.precipIntensity > 0.01 {
+                encoder.setRenderPipelineState(resources.precipPipeline)
+                encoder.setVertexBytes(&weatherCam, length: MemoryLayout<EndureWeatherCamera>.stride, index: 2)
+                encoder.setVertexBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 3)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: 3600)
+            }
+
+            if let lightningBuf = preparedLightningBuffer, preparedLightningVertexCount >= 2 {
+                encoder.setRenderPipelineState(resources.lightningPipeline)
+                encoder.setVertexBuffer(lightningBuf, offset: 0, index: 0)
+                encoder.setVertexBytes(&weatherCam, length: MemoryLayout<EndureWeatherCamera>.stride, index: 2)
+                encoder.setVertexBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 3)
+                encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: preparedLightningVertexCount)
+            }
+        }
+
+        encoder.setDepthStencilState(depthDisabledState)
+
+        // 3. Secondary MVT route polylines + white selection glow underlays.
+        if preparedMvtRouteDraws.isEmpty == false {
+            encoder.setRenderPipelineState(resources.routePipeline)
+            encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
+            for item in preparedMvtRouteDraws {
+                var overlayCam = item.camera
+                encoder.setVertexBuffer(item.route.vertexBuffer, offset: 0, index: 0)
+                encoder.setVertexBytes(&overlayCam, length: MemoryLayout<EndureOverlayCamera>.stride, index: 2)
+                encoder.setFragmentBytes(&overlayCam, length: MemoryLayout<EndureOverlayCamera>.stride, index: 0)
+                encoder.drawIndexedPrimitives(type: .triangle,
+                                              indexCount: item.route.indexCount,
+                                              indexType: .uint32,
+                                              indexBuffer: item.route.indexBuffer,
+                                              indexBufferOffset: 0)
+            }
+        }
+
+        // 4. Apple-Maps-style user location accuracy circle, compass heading cone & blue dot.
         if preparedUserLocationDraws.isEmpty == false {
             encoder.setRenderPipelineState(resources.userLocationPipeline)
             for var uniforms in preparedUserLocationDraws {
@@ -1631,7 +1765,11 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 continue
             }
             guard payload.vertices.isEmpty == false,
-                  let vb = makeSharedBuffer(data: payload.vertices, label: "EndureBldgV \(key)") else {
+                  let vb = makeZUpSwizzledVertexBuffer(
+                      data: payload.vertices,
+                      stride: MemoryLayout<EndureBuildingVertex>.stride,
+                      label: "EndureBldgV \(key)"
+                  ) else {
                 buildingTilesGPU.removeValue(forKey: key)
                 continue
             }
@@ -1667,7 +1805,11 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             }
             guard payload.vertices.isEmpty == false,
                   payload.indices.isEmpty == false,
-                  let vb = makeSharedBuffer(data: payload.vertices, label: "EndureWaterV \(key)"),
+                  let vb = makeZUpSwizzledVertexBuffer(
+                      data: payload.vertices,
+                      stride: MemoryLayout<EndureWaterVertex>.stride,
+                      label: "EndureWaterV \(key)"
+                  ),
                   let ib = makeSharedBuffer(data: payload.indices, label: "EndureWaterI \(key)") else {
                 waterTilesGPU.removeValue(forKey: key)
                 continue
@@ -1699,8 +1841,12 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             }
             guard payload.vertices.isEmpty == false,
                   payload.indices.isEmpty == false,
-                  let vb = makeSharedBuffer(data: payload.vertices, label: "EndureAssetV \(key)"),
-                  let ib = makeSharedBuffer(data: payload.indices, label: "EndureAssetI \(key)") else {
+                  let vb = makeZUpSwizzledVertexBuffer(
+                      data: payload.vertices,
+                      stride: MemoryLayout<EndureInstancedVertex>.stride,
+                      label: "EndureAssetV \(key)"
+                  ),
+                  let ib = makeWindingSwappedIndexBuffer(data: payload.indices, label: "EndureAssetI \(key)") else {
                 instancedAssetsGPU.removeValue(forKey: key)
                 continue
             }
@@ -2101,7 +2247,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             } else {
                 kitGround = nil
             }
-            let reliefUniforms = EndureReliefResolver.reliefUniforms(
+            let reliefUniforms = EndureReliefResolver.surfaceReliefUniforms(
                 for: kitTile.tile,
                 ground: kitGround,
                 frame: relief
@@ -2256,6 +2402,61 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         )
     }
 
+    /// Copies packed vertex data (`pos: float3` at offset 0, `normal: float3` at offset 12)
+    /// into a shared `MTLBuffer`, swizzling Y-up `(+X east, +Y up, +Z north)` into
+    /// Core WGSL Z-up `(+X east, +Y north, +Z up)` by swapping `pos.(y, z)` and `normal.(y, z)`.
+    private func makeZUpSwizzledVertexBuffer(data: Data, stride: Int, label: String) -> MTLBuffer? {
+        guard data.isEmpty == false, stride >= 24, data.count % stride == 0,
+              let buf = device.makeBuffer(length: data.count, options: .storageModeShared) else {
+            return nil
+        }
+        buf.label = label
+        let dst = buf.contents()
+        data.withUnsafeBytes { raw in
+            guard let src = raw.baseAddress else { return }
+            dst.copyMemory(from: src, byteCount: data.count)
+        }
+        let vertexCount = data.count / stride
+        for i in 0..<vertexCount {
+            let base = i * stride
+            let py = dst.loadUnaligned(fromByteOffset: base + 4, as: Float.self)
+            let pz = dst.loadUnaligned(fromByteOffset: base + 8, as: Float.self)
+            dst.storeBytes(of: pz, toByteOffset: base + 4, as: Float.self)
+            dst.storeBytes(of: py, toByteOffset: base + 8, as: Float.self)
+
+            let ny = dst.loadUnaligned(fromByteOffset: base + 16, as: Float.self)
+            let nz = dst.loadUnaligned(fromByteOffset: base + 20, as: Float.self)
+            dst.storeBytes(of: nz, toByteOffset: base + 16, as: Float.self)
+            dst.storeBytes(of: ny, toByteOffset: base + 20, as: Float.self)
+        }
+        return buf
+    }
+
+    /// Copies `UInt32` triangle indices into a shared `MTLBuffer`, swapping `(i1, i2)` in
+    /// every triangle so RH CCW Z-up front-facing winding is preserved after swapping Y and Z.
+    private func makeWindingSwappedIndexBuffer(data: Data, label: String) -> MTLBuffer? {
+        guard data.isEmpty == false, data.count % MemoryLayout<UInt32>.stride == 0,
+              let buf = device.makeBuffer(length: data.count, options: .storageModeShared) else {
+            return nil
+        }
+        buf.label = label
+        let dst = buf.contents()
+        data.withUnsafeBytes { raw in
+            guard let src = raw.baseAddress else { return }
+            dst.copyMemory(from: src, byteCount: data.count)
+        }
+        let count = data.count / MemoryLayout<UInt32>.stride
+        let ptr = dst.bindMemory(to: UInt32.self, capacity: count)
+        var i = 0
+        while i + 2 < count {
+            let tmp = ptr[i + 1]
+            ptr[i + 1] = ptr[i + 2]
+            ptr[i + 2] = tmp
+            i += 3
+        }
+        return buf
+    }
+
     private func makeSharedBuffer(data: Data, label: String) -> MTLBuffer? {
         guard data.isEmpty == false else { return nil }
         return data.withUnsafeBytes { raw in
@@ -2272,6 +2473,8 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         var textureCount = (paletteTexture != nil ? 1 : 0) + (facadeAtlasTexture != nil ? 1 : 0)
         var textureBytes = texturesGpuBytes
 
+        // D-28: Keep `buildingAndWaterGpuBytes` strictly scoped to buildings + relief lifts + water
+        // (splitting instanced props, draped routes, and overlay volumes into `propsAndOverlaysGpuBytes`).
         var buildingAndWater = texturesGpuBytes + buildingReliefLifts.cachedGpuBytes
         for t in buildingTilesGPU.values {
             buildingAndWater += t.gpuBytes
@@ -2283,8 +2486,10 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             bufferCount += 2
             bufferBytes += w.gpuBytes
         }
+
+        var propsAndOverlays = 0
         for a in instancedAssetsGPU.values {
-            buildingAndWater += a.gpuBytes
+            propsAndOverlays += a.gpuBytes
             bufferCount += 2
             bufferBytes += a.bufferBytes
             if a.texture != nil {
@@ -2294,22 +2499,22 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         }
         for pool in instancedBatchPools.values {
             let poolBytes = pool.totalBytes
-            buildingAndWater += poolBytes
+            propsAndOverlays += poolBytes
             bufferCount += pool.bufferCount
             bufferBytes += poolBytes
         }
         for r in routeMeshesGPU {
-            buildingAndWater += r.gpuBytes
+            propsAndOverlays += r.gpuBytes
             bufferCount += 2
             bufferBytes += r.gpuBytes
         }
         for r in mvtRouteMeshesGPU {
-            buildingAndWater += r.gpuBytes
+            propsAndOverlays += r.gpuBytes
             bufferCount += 2
             bufferBytes += r.gpuBytes
         }
         if let v = volumeMeshGPU {
-            buildingAndWater += v.gpuBytes
+            propsAndOverlays += v.gpuBytes
             bufferCount += 2
             bufferBytes += v.gpuBytes
         }
@@ -2343,6 +2548,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
 
         return EndureGpuStats(
             buildingAndWaterGpuBytes: buildingAndWater,
+            propsAndOverlaysGpuBytes: propsAndOverlays,
             kitPaletteCount: kitPalettes.count,
             kitPaletteBytes: kitPaletteBytes,
             kitModuleCount: kitModules.count,
@@ -2421,9 +2627,12 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         preparedMvtRouteDraws.removeAll()
         preparedVolumeDraw = nil
         preparedUserLocationDraws.removeAll()
-        preparedWeatherUniforms = nil
+        preparedWeatherCamera = nil
         preparedLightningBuffer = nil
         preparedLightningVertexCount = 0
+        lastPreparedPickState = nil
+        lastSeenArchiveFootprints = .empty
+        lastSeenDrawnArchiveTiles = []
         needsSceneModelsLayer = false
         needsAppLayersLayer = false
 

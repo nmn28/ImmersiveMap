@@ -18,15 +18,15 @@ final class EndureReliefLiftsTests: XCTestCase {
         let library = try RendererSetup.makeLibrary(metalDevice: device, bundle: bundle)
         let queue = try XCTUnwrap(device.makeCommandQueue())
 
-        // Verify every updated Endure + ModelTile shader entry point compiles into default.metallib.
+        // Verify every Naga-generated Endure + ModelTile shader entry point compiles into default.metallib.
         let functions = Set(library.functionNames)
         for name in [
-            "endureBuildingVertex",
-            "endureBuildingShadowVertex",
-            "endureContactVertex",
-            "endureKitTileVertex",
-            "endureKitTileShadowVertex",
-            "endureWaterVertex",
+            "endure_buildings_vs_main",
+            "endure_buildings_vs_shadow",
+            "endure_buildings_vs_contact",
+            "endure_kit_tiles_vs_main",
+            "endure_kit_tiles_vs_shadow",
+            "endure_water_vs_main",
             "modelTileVertexShader",
             "modelTileFragmentShader",
         ] {
@@ -82,58 +82,43 @@ final class EndureReliefLiftsTests: XCTestCase {
         depthDesc.storageMode = .private
         let depthTex = try XCTUnwrap(device.makeTexture(descriptor: depthDesc))
 
-        // Top-down ortho mapping world X,Y in [-10, 10] and Z in [-10, 300] to clip space.
+        // Top-down Z-up ortho mapping world X,Y in [-10, 10] and Z in [-10, 300] to clip space.
         let ortho = simd_float4x4(columns: (
             SIMD4<Float>(0.1, 0, 0, 0),
             SIMD4<Float>(0, 0.1, 0, 0),
             SIMD4<Float>(0, 0, -1.0 / 310.0, 0),
             SIMD4<Float>(0, 0, 300.0 / 310.0, 1)
         ))
-        // Local (+X east, +Y up, +Z north) -> World (+X east, +Y north, +Z up) with tile_u = 1.0, originZ = 0.
-        let yUpToZUp = simd_float4x4(columns: (
-            SIMD4<Float>(1, 0, 0, 0),
-            SIMD4<Float>(0, 0, 1, 0),
-            SIMD4<Float>(0, 1, 0, 0),
-            SIMD4<Float>(0, 0, 0, 1)
-        ))
-        var camera = CameraUniform(matrix: ortho, eye: SIMD3<Float>(0, 0, 290), padding: 0)
-        var tileTransform = EndureTileTransformUniforms(
-            mvp: ortho * yUpToZUp,
-            modelToWorld: yUpToZUp,
-            cameraLocalPos: SIMD4<Float>(0, 290, 0, 1),
-            tileWorldOffset: .zero
-        )
+        var bldgCam = EndureBuildingCamera(projectionView: ortho, cameraPos: SIMD4<Float>(0, 0, 290, 1))
+        var bldgTile = EndureBuildingTile(model: matrix_identity_float4x4, originAndScale: SIMD4<Float>(0, 0, 0, 1))
+        var waterCam = EndureWaterCamera(projectionView: ortho, cameraPos: SIMD4<Float>(0, 0, 290, 1))
+        var waterTile = EndureWaterTile(model: matrix_identity_float4x4, originMetres: SIMD4<Float>(0, 0, 1, 0))
         var env = EndureEnvironmentSettings.default.makeUniforms(frameTimeSeconds: 1.0)
-        var shadowUniform = ShadowUniform.disabled
-        var groundFogUniform = GroundFogUniform.disabled
-        let shadowFallback = FallbackDepthTexture.make(device: device,
-                                                       pixelFormat: ShadowCascadeAtlas.depthPixelFormat,
-                                                       arrayLength: ShadowCascadeAtlas.sliceCount,
-                                                       label: "TestReliefShadowFallback")
 
-        // 1) Procedural building with ordinal 0, per-building lifts (upper=110m, base=105m).
+        // 1) Procedural building (Z-up) with ordinal 0, per-building lifts (upper=110m, base=105m).
         let bldgVerts: [EndureBuildingVertex] = [
-            EndureBuildingVertex(pos: SIMD3<Float>(-8,  0, -8), normal: SIMD3<Float>(0, 1, 0), uv: SIMD2<Float>(0.5, 0.5), wallUv: SIMD2<Float>(0, 0), seedFacade: SIMD4<Float>(0.2, 1, 3, 0)),
-            EndureBuildingVertex(pos: SIMD3<Float>(-2,  0, -8), normal: SIMD3<Float>(0, 1, 0), uv: SIMD2<Float>(0.5, 0.5), wallUv: SIMD2<Float>(6, 0), seedFacade: SIMD4<Float>(0.2, 1, 3, 0)),
-            EndureBuildingVertex(pos: SIMD3<Float>(-2, 12, -2), normal: SIMD3<Float>(0, 1, 0), uv: SIMD2<Float>(0.5, 0.5), wallUv: SIMD2<Float>(6, 12), seedFacade: SIMD4<Float>(0.2, 1, 3, 0)),
-            EndureBuildingVertex(pos: SIMD3<Float>(-8, 12, -2), normal: SIMD3<Float>(0, 1, 0), uv: SIMD2<Float>(0.5, 0.5), wallUv: SIMD2<Float>(0, 12), seedFacade: SIMD4<Float>(0.2, 1, 3, 0)),
+            EndureBuildingVertex(pos: SIMD3<Float>(-8, -8,  0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.5, 0.5), wallUv: SIMD2<Float>(0, 0), seedFacade: SIMD4<Float>(0.2, 1, 3, 0)),
+            EndureBuildingVertex(pos: SIMD3<Float>(-2, -8,  0), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.5, 0.5), wallUv: SIMD2<Float>(6, 0), seedFacade: SIMD4<Float>(0.2, 1, 3, 0)),
+            EndureBuildingVertex(pos: SIMD3<Float>(-2, -2, 12), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.5, 0.5), wallUv: SIMD2<Float>(6, 12), seedFacade: SIMD4<Float>(0.2, 1, 3, 0)),
+            EndureBuildingVertex(pos: SIMD3<Float>(-8, -2, 12), normal: SIMD3<Float>(0, 0, 1), uv: SIMD2<Float>(0.5, 0.5), wallUv: SIMD2<Float>(0, 12), seedFacade: SIMD4<Float>(0.2, 1, 3, 0)),
         ]
         let quadIdx: [UInt32] = [0, 1, 2, 0, 2, 3]
         let bldgVB = try XCTUnwrap(device.makeBuffer(bytes: bldgVerts, length: bldgVerts.count * MemoryLayout<EndureBuildingVertex>.stride))
         let quadIB = try XCTUnwrap(device.makeBuffer(bytes: quadIdx, length: quadIdx.count * MemoryLayout<UInt32>.stride))
         var bldgLifts = [SIMD2<Float>(110, 105)]
         let liftBuf = try XCTUnwrap(device.makeBuffer(bytes: &bldgLifts, length: MemoryLayout<SIMD2<Float>>.stride))
-        var bldgReliefUniforms = EndureReliefLiftUniforms(
+        var liftBufSize = UInt32(liftBuf.length)
+        var bldgReliefUniforms = EndureBuildingReliefUniforms(
             frame: SIMD4<Float>(1.0, 50.0, 1.5, 1.0),
-            subrect: SIMD4<Float>(0, 0, 1, 1000)
+            displacementSubrect: SIMD4<Float>(0, 0, 1, 1000)
         )
 
-        // 2) Contact-shadow ring (wallUv.x = -2.0 < -1.5, wallUv.y = alpha 0.5)
+        // 2) Contact-shadow ring (Z-up, wallUv.x = -2.0 < -1.5, wallUv.y = alpha 0.6)
         let contactVerts: [EndureBuildingVertex] = [
-            EndureBuildingVertex(pos: SIMD3<Float>(-8, 0, 2), normal: SIMD3<Float>(0, 1, 0), uv: .zero, wallUv: SIMD2<Float>(-2, 0.6), seedFacade: .zero),
-            EndureBuildingVertex(pos: SIMD3<Float>(-2, 0, 2), normal: SIMD3<Float>(0, 1, 0), uv: .zero, wallUv: SIMD2<Float>(-2, 0.6), seedFacade: .zero),
-            EndureBuildingVertex(pos: SIMD3<Float>(-2, 0, 8), normal: SIMD3<Float>(0, 1, 0), uv: .zero, wallUv: SIMD2<Float>(-2, 0.6), seedFacade: .zero),
-            EndureBuildingVertex(pos: SIMD3<Float>(-8, 0, 8), normal: SIMD3<Float>(0, 1, 0), uv: .zero, wallUv: SIMD2<Float>(-2, 0.6), seedFacade: .zero),
+            EndureBuildingVertex(pos: SIMD3<Float>(-8, 2, 0), normal: SIMD3<Float>(0, 0, 1), uv: .zero, wallUv: SIMD2<Float>(-2, 0.6), seedFacade: .zero),
+            EndureBuildingVertex(pos: SIMD3<Float>(-2, 2, 0), normal: SIMD3<Float>(0, 0, 1), uv: .zero, wallUv: SIMD2<Float>(-2, 0.6), seedFacade: .zero),
+            EndureBuildingVertex(pos: SIMD3<Float>(-2, 8, 0), normal: SIMD3<Float>(0, 0, 1), uv: .zero, wallUv: SIMD2<Float>(-2, 0.6), seedFacade: .zero),
+            EndureBuildingVertex(pos: SIMD3<Float>(-8, 8, 0), normal: SIMD3<Float>(0, 0, 1), uv: .zero, wallUv: SIMD2<Float>(-2, 0.6), seedFacade: .zero),
         ]
         let contactVB = try XCTUnwrap(device.makeBuffer(bytes: contactVerts, length: contactVerts.count * MemoryLayout<EndureBuildingVertex>.stride))
 
@@ -153,21 +138,21 @@ final class EndureReliefLiftsTests: XCTestCase {
         let kitInstBuf = try XCTUnwrap(device.makeBuffer(bytes: kitInst, length: MemoryLayout<EndureKitTileInstance>.stride))
         var kitTileUniform = EndureKitTileUniform(model: matrix_identity_float4x4, originAndScale: SIMD4<Float>(0, 0, 0, 1))
         var kitReliefUniforms = EndureKitReliefUniforms(
-            frame: SIMD4<Float>(1.0, 50.0, 1.5, 0),
-            subrect: SIMD4<Float>(0, 0, 1, 1000)
+            subrect: SIMD4<Float>(0, 0, 1, 1000),
+            frame: SIMD4<Float>(1.0, 50.0, 1.5, 0)
         )
 
-        // 4) Water quad (ocean matId = 40) in bottom-right quadrant (x in [2, 8], z in [-8, -2])
+        // 4) Water quad (Z-up, ocean matId = 40) in bottom-right quadrant (x in [2, 8], y in [-8, -2])
         let waterVerts: [EndureWaterVertex] = [
-            EndureWaterVertex(pos: SIMD3<Float>(2, 0, -8), normal: SIMD3<Float>(0, 1, 0), materialId: 40),
-            EndureWaterVertex(pos: SIMD3<Float>(8, 0, -8), normal: SIMD3<Float>(0, 1, 0), materialId: 40),
-            EndureWaterVertex(pos: SIMD3<Float>(8, 0, -2), normal: SIMD3<Float>(0, 1, 0), materialId: 40),
-            EndureWaterVertex(pos: SIMD3<Float>(2, 0, -2), normal: SIMD3<Float>(0, 1, 0), materialId: 40),
+            EndureWaterVertex(pos: SIMD3<Float>(2, -8, 0), normal: SIMD3<Float>(0, 0, 1), materialId: 40),
+            EndureWaterVertex(pos: SIMD3<Float>(8, -8, 0), normal: SIMD3<Float>(0, 0, 1), materialId: 40),
+            EndureWaterVertex(pos: SIMD3<Float>(8, -2, 0), normal: SIMD3<Float>(0, 0, 1), materialId: 40),
+            EndureWaterVertex(pos: SIMD3<Float>(2, -2, 0), normal: SIMD3<Float>(0, 0, 1), materialId: 40),
         ]
         let waterVB = try XCTUnwrap(device.makeBuffer(bytes: waterVerts, length: waterVerts.count * MemoryLayout<EndureWaterVertex>.stride))
         var waterReliefUniforms = EndureWaterReliefUniforms(
-            frame: SIMD4<Float>(1.0, 50.0, 1.5, 1.0),
-            subrect: SIMD4<Float>(0, 0, 1, 1000)
+            subrect: SIMD4<Float>(0, 0, 1, 1000),
+            frame: SIMD4<Float>(1.0, 50.0, 1.5, 1.0)
         )
 
         let cmdBuf = try XCTUnwrap(queue.makeCommandBuffer())
@@ -186,60 +171,56 @@ final class EndureReliefLiftsTests: XCTestCase {
         pass.stencilAttachment.clearStencil = 0
 
         let enc = try XCTUnwrap(cmdBuf.makeRenderCommandEncoder(descriptor: pass))
+        enc.setFrontFacing(.counterClockwise)
         enc.setCullMode(.none)
         enc.setDepthStencilState(resources.surfaceMaskState)
         enc.setStencilReferenceValue(TileSourceStencilPriority.surfaceMaskBit)
-        enc.setFragmentBytes(&groundFogUniform, length: MemoryLayout<GroundFogUniform>.stride, index: 12)
 
         // Building with GPU relief lifts
         enc.setRenderPipelineState(resources.buildingPipeline)
         enc.setVertexBuffer(bldgVB, offset: 0, index: 0)
-        enc.setVertexBytes(&tileTransform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
-        enc.setVertexBytes(&camera, length: MemoryLayout<CameraUniform>.stride, index: 2)
-        enc.setVertexBytes(&bldgReliefUniforms, length: MemoryLayout<EndureReliefLiftUniforms>.stride, index: 3)
+        enc.setVertexBytes(&bldgCam, length: MemoryLayout<EndureBuildingCamera>.stride, index: 2)
+        enc.setVertexBytes(&bldgTile, length: MemoryLayout<EndureBuildingTile>.stride, index: 3)
         enc.setVertexBuffer(liftBuf, offset: 0, index: 4)
-        enc.setVertexTexture(reliefTex, index: 0)
-        enc.setVertexSamplerState(resources.reliefSampler, index: 0)
-        enc.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 0)
-        enc.setFragmentBytes(&tileTransform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
-        enc.setFragmentBytes(&shadowUniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
+        enc.setVertexBytes(&bldgReliefUniforms, length: MemoryLayout<EndureBuildingReliefUniforms>.stride, index: 5)
+        enc.setVertexBytes(&liftBufSize, length: MemoryLayout<UInt32>.stride, index: 6)
+        enc.setFragmentBytes(&bldgCam, length: MemoryLayout<EndureBuildingCamera>.stride, index: 0)
+        enc.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
         enc.setFragmentTexture(resources.fallbackWhiteTexture, index: 0)
         enc.setFragmentTexture(resources.fallbackFacadeTexture, index: 1)
-        enc.setFragmentTexture(shadowFallback, index: 2)
         enc.drawIndexedPrimitives(type: .triangle, indexCount: quadIdx.count, indexType: .uint32, indexBuffer: quadIB, indexBufferOffset: 0)
 
         // Kit tile with GPU relief lift
         enc.setRenderPipelineState(resources.kitTilePipeline)
         enc.setVertexBuffer(kitPacked.buffer, offset: kitPacked.layout.vertexOffset, index: 0)
-        enc.setVertexBytes(&camera, length: MemoryLayout<CameraUniform>.stride, index: 1)
-        enc.setVertexBytes(&kitTileUniform, length: MemoryLayout<EndureKitTileUniform>.stride, index: 2)
-        enc.setVertexBuffer(kitInstBuf, offset: 0, index: 3)
+        enc.setVertexBuffer(kitInstBuf, offset: 0, index: 1)
+        enc.setVertexBytes(&bldgCam, length: MemoryLayout<EndureBuildingCamera>.stride, index: 2)
+        enc.setVertexBytes(&kitTileUniform, length: MemoryLayout<EndureKitTileUniform>.stride, index: 3)
         enc.setVertexBytes(&kitReliefUniforms, length: MemoryLayout<EndureKitReliefUniforms>.stride, index: 4)
         enc.setVertexTexture(reliefTex, index: 0)
-        enc.setVertexSamplerState(resources.reliefSampler, index: 0)
+        enc.setFragmentBytes(&bldgCam, length: MemoryLayout<EndureBuildingCamera>.stride, index: 0)
+        enc.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
         enc.setFragmentTexture(resources.fallbackKitPaletteTexture, index: 0)
-        enc.setFragmentTexture(shadowFallback, index: 1)
         enc.drawIndexedPrimitives(type: .triangle, indexCount: kitPacked.layout.stdIndexCount, indexType: .uint32, indexBuffer: kitPacked.buffer, indexBufferOffset: kitPacked.layout.stdIndexOffset, instanceCount: 1)
 
         // Contact-shadow ring + Water with GPU relief lift
         enc.setDepthStencilState(resources.depthReadOnlyState)
         enc.setRenderPipelineState(resources.contactPipeline)
         enc.setVertexBuffer(contactVB, offset: 0, index: 0)
-        enc.setVertexBytes(&tileTransform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
-        enc.setVertexBytes(&camera, length: MemoryLayout<CameraUniform>.stride, index: 2)
-        enc.setVertexBytes(&bldgReliefUniforms, length: MemoryLayout<EndureReliefLiftUniforms>.stride, index: 3)
+        enc.setVertexBytes(&bldgCam, length: MemoryLayout<EndureBuildingCamera>.stride, index: 2)
+        enc.setVertexBytes(&bldgTile, length: MemoryLayout<EndureBuildingTile>.stride, index: 3)
+        enc.setVertexBytes(&bldgReliefUniforms, length: MemoryLayout<EndureBuildingReliefUniforms>.stride, index: 4)
         enc.setVertexTexture(reliefTex, index: 0)
-        enc.setVertexSamplerState(resources.reliefSampler, index: 0)
         enc.drawIndexedPrimitives(type: .triangle, indexCount: quadIdx.count, indexType: .uint32, indexBuffer: quadIB, indexBufferOffset: 0)
 
         enc.setRenderPipelineState(resources.waterPipeline)
         enc.setVertexBuffer(waterVB, offset: 0, index: 0)
-        enc.setVertexBytes(&tileTransform, length: MemoryLayout<EndureTileTransformUniforms>.stride, index: 1)
-        enc.setVertexBytes(&camera, length: MemoryLayout<CameraUniform>.stride, index: 2)
-        enc.setVertexBytes(&waterReliefUniforms, length: MemoryLayout<EndureWaterReliefUniforms>.stride, index: 3)
+        enc.setVertexBytes(&waterCam, length: MemoryLayout<EndureWaterCamera>.stride, index: 2)
+        enc.setVertexBytes(&waterTile, length: MemoryLayout<EndureWaterTile>.stride, index: 3)
+        enc.setVertexBytes(&waterReliefUniforms, length: MemoryLayout<EndureWaterReliefUniforms>.stride, index: 4)
         enc.setVertexTexture(reliefTex, index: 0)
-        enc.setVertexSamplerState(resources.reliefSampler, index: 0)
-        enc.setFragmentTexture(shadowFallback, index: 0)
+        enc.setFragmentBytes(&waterCam, length: MemoryLayout<EndureWaterCamera>.stride, index: 0)
+        enc.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
         enc.drawIndexedPrimitives(type: .triangle, indexCount: quadIdx.count, indexType: .uint32, indexBuffer: quadIB, indexBufferOffset: 0)
 
         enc.endEncoding()

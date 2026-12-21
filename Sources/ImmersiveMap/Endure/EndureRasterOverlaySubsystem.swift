@@ -9,12 +9,25 @@ import simd
 
 // MARK: - Uniform & Config Contracts
 
-/// Swift mirror of `EndureRasterOverlayUniforms` in `EndureRasterOverlay.metal` (112 bytes).
+/// Swift mirror of `RasterOverlayUniforms` in `endure_raster_overlay.metal` (80 bytes, 16-byte aligned).
 struct EndureRasterOverlayUniforms {
-    var mvp: simd_float4x4
-    var tileRect: SIMD4<Float>
-    var uvRect: SIMD4<Float>
-    var params: SIMD4<Float>
+    var projectionView: simd_float4x4
+    var opacity: Float
+    var depthBias: Float
+    var premultiplied: Float
+    var pad0: Float
+
+    init(projectionView: simd_float4x4,
+         opacity: Float,
+         depthBias: Float = 0,
+         premultiplied: Float = 1,
+         pad0: Float = 0) {
+        self.projectionView = projectionView
+        self.opacity = opacity
+        self.depthBias = depthBias
+        self.premultiplied = premultiplied
+        self.pad0 = pad0
+    }
 }
 
 /// Configuration for a single external `{z}/{x}/{y}` raster tile overlay
@@ -405,11 +418,17 @@ final class EndureRasterOverlaySubsystem: RenderSubsystem, RenderPassAvailabilit
                         flatRenderPan: flatState.pan,
                         renderMapSize: flatState.renderMapSize
                     )
+                    let tileModel = simd_float4x4(columns: (
+                        SIMD4<Float>(originAndSize.z, 0, 0, 0),
+                        SIMD4<Float>(0, originAndSize.z, 0, 0),
+                        SIMD4<Float>(0, 0, 1, 0),
+                        SIMD4<Float>(originAndSize.x, originAndSize.y, 0, 1)
+                    ))
                     let uniforms = EndureRasterOverlayUniforms(
-                        mvp: mvp,
-                        tileRect: SIMD4<Float>(originAndSize.x, originAndSize.y, originAndSize.z, 0.0),
-                        uvRect: SIMD4<Float>(0, 0, 1, 1),
-                        params: SIMD4<Float>(alpha, 0, 0, 0)
+                        projectionView: mvp * tileModel,
+                        opacity: alpha,
+                        depthBias: 0,
+                        premultiplied: 1
                     )
                     preparedDraws.append(PreparedTileDraw(texture: texture, uniforms: uniforms))
                 } else {
@@ -436,11 +455,13 @@ final class EndureRasterOverlaySubsystem: RenderSubsystem, RenderPassAvailabilit
         encoder.pushDebugGroup("endureRasterOverlay")
         encoder.setRenderPipelineState(resources.rasterOverlayPipeline)
         encoder.setDepthStencilState(depthDisabledState)
+        encoder.setFrontFacing(.counterClockwise)
         encoder.setCullMode(.none)
+        encoder.setVertexBuffer(resources.rasterQuadVertexBuffer, offset: 0, index: 0)
 
         for draw in preparedDraws {
             var uniforms = draw.uniforms
-            encoder.setVertexBytes(&uniforms, length: MemoryLayout<EndureRasterOverlayUniforms>.stride, index: 0)
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<EndureRasterOverlayUniforms>.stride, index: 2)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<EndureRasterOverlayUniforms>.stride, index: 0)
             encoder.setFragmentTexture(draw.texture, index: 0)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)

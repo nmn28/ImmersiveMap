@@ -58,9 +58,9 @@ final class HiddenBuildingIndexBuffers {
 
     /// The models whose buildings were last left out.
     private var models: Set<String> = []
-    /// Map tiles whose plain building extrusions are atomically replaced by
-    /// loaded Endure procedural building tiles.
-    private var proceduralCoveredTiles: Set<Tile> = []
+    /// App-hidden OSM IDs, model-archive zoom-scoped replacements, and
+    /// procedurally covered tiles last left out.
+    private var replacedBuildings: ReplacedBuildings = .none
     /// The frame hides no building: every tile draws its own buffer.
     private var isHidingNothing = true
     /// Moves on when the hidden buildings change: an entry of an older
@@ -68,21 +68,27 @@ final class HiddenBuildingIndexBuffers {
     private var generation: UInt64 = 0
     private var entries: [ObjectIdentifier: Entry] = [:]
 
-    /// Takes the models the frame draws, whose buildings it leaves out. Called once before a
-    /// pass draws its tiles: the comparison is the only work a frame with
-    /// the same buildings hidden does here. With nothing hidden the last
-    /// buildings are kept, and the working buffers with them, for the
-    /// models' return.
+    /// Takes the models and `ReplacedBuildings` (archive OSM IDs, `appHiddenOsmIds`,
+    /// and `proceduralCoveredTiles`) the frame leaves out. Called once before a pass
+    /// draws its tiles: the comparison is the only work a frame with the same hidden
+    /// set does here. With nothing hidden the last buffers are kept for their return.
     func update(hidingModels models: Set<String>,
-                proceduralCoveredTiles: Set<Tile> = []) {
-        isHidingNothing = models.isEmpty && proceduralCoveredTiles.isEmpty
+                replacedBuildings: ReplacedBuildings = .none) {
+        isHidingNothing = models.isEmpty && replacedBuildings.isEmpty
         guard isHidingNothing == false,
-              models != self.models || proceduralCoveredTiles != self.proceduralCoveredTiles else {
+              models != self.models || replacedBuildings != self.replacedBuildings else {
             return
         }
         self.models = models
-        self.proceduralCoveredTiles = proceduralCoveredTiles
+        self.replacedBuildings = replacedBuildings
         generation &+= 1
+    }
+
+    /// Convenience overload taking only `proceduralCoveredTiles`.
+    func update(hidingModels models: Set<String>,
+                proceduralCoveredTiles: Set<Tile>) {
+        update(hidingModels: models,
+               replacedBuildings: ReplacedBuildings(proceduralCoveredTiles: proceduralCoveredTiles))
     }
 
     /// What `tile` draws its buildings from, the buildings of the last
@@ -97,15 +103,15 @@ final class HiddenBuildingIndexBuffers {
             return entry.indices
         }
 
-        let visibleQuarterMask = ReplacedBuildings(proceduralCoveredTiles: proceduralCoveredTiles)
-            .visibleQuarterMask(for: tile.tile)
+        let visibleQuarterMask = replacedBuildings.visibleQuarterMask(for: tile.tile)
         if visibleQuarterMask == 0 {
             entries[key] = Entry(tile: tile, generation: generation, runs: [], indices: .none)
             sweepIfNeeded()
             return .none
         }
 
-        var runs = tile.indexRuns(hidingModels: models)
+        let hiddenFeatureIds = replacedBuildings.ids(forMapTileZoom: tile.tile.z)
+        var runs = tile.indexRuns(hidingModels: models, hidingFeatureIds: hiddenFeatureIds)
         if visibleQuarterMask != TileQuarters.all,
            tile.quarterIndexStarts.count == TileQuarters.count + 1 {
             let allowedQuarterRuns = TileQuarters.runs(starts: tile.quarterIndexStarts,

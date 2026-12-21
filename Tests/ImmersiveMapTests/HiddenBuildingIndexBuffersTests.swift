@@ -142,4 +142,21 @@ final class HiddenBuildingIndexBuffersTests: XCTestCase {
         let secondBuffer = try contents(indices(buffers, second, hiding: ["model-2"])).buffer
         XCTAssertFalse(firstBuffer === secondBuffer)
     }
+
+    /// D-03: Buildings hidden via `ReplacedBuildings.appHiddenOsmIds` or
+    /// `byMapTileZoom` are omitted from the working index buffer cleanly.
+    func testAppHiddenAndReplacedOsmIdsAreLeftOutOfWorkingBuffer() throws {
+        let tile = try makeTile()
+        let buffers = HiddenBuildingIndexBuffers()
+
+        var replaced = ReplacedBuildings.none
+        replaced.appHiddenOsmIds = [2]
+        buffers.update(hidingModels: [], replacedBuildings: replaced)
+        XCTAssertEqual(try contents(buffers.indices(of: tile)).indices, try own(tile, ["model-1", "model-3"]))
+
+        replaced.appHiddenOsmIds = []
+        replaced.formUnion(byMapTileZoom: [15: [1, 3]])
+        buffers.update(hidingModels: [], replacedBuildings: replaced)
+        XCTAssertEqual(try contents(buffers.indices(of: tile)).indices, try own(tile, ["model-2"]))
+    }
 }
