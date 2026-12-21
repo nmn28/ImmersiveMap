@@ -2643,27 +2643,298 @@ final class EndureWorldTests: XCTestCase {
         XCTAssertEqual(subsystem.preparedInstancedDrawCount, 0)
         XCTAssertEqual(subsystem.instancedBufferAllocationsTotal, 0)
 
-        // At z=16.0 (share = 0.65 -> ceil(10 * 0.65) = 7 priority instances), near tile draws 1 batch, far tile early-outs.
+        // At z=16.0 (share = 2^(16.0-18.2) ≈ 0.2176 -> ceil(10 * 0.2176) = 3 priority instances),
+        // near tile builds its static quarter buffer ONCE (1 allocation); far tile early-outs.
         subsystem.update(frameContext: makeContext(zoom: 16.0, frameIndex: 2))
         XCTAssertEqual(subsystem.preparedInstancedDrawCount, 1)
-        XCTAssertEqual(subsystem.preparedInstancedInstanceCount, 7)
+        XCTAssertEqual(subsystem.preparedInstancedInstanceCount, 3)
+        let allocsAfterBuild = subsystem.instancedBufferAllocationsTotal
+        let rebuildsAfterBuild = subsystem.instancedBatchRebuildsTotal
+        XCTAssertEqual(allocsAfterBuild, 2, "Each of the 2 uploaded tile batches allocates 1 static quarter buffer ONCE")
+        XCTAssertEqual(rebuildsAfterBuild, 2, "Each of the 2 uploaded tile batches builds ONCE")
 
-        // Warm up the remaining 2 slots of the 3-slot triple buffer ring at z=16.8 (100% density = 10 instances).
-        for f in UInt64(3)...UInt64(5) {
-            subsystem.update(frameContext: makeContext(zoom: 16.8, frameIndex: f))
+        // Zoom to 18.2 (100% density = 10 instances) and render 10 steady-state frames -> ZERO additional allocations or rebuilds!
+        for f in UInt64(3)...UInt64(15) {
+            subsystem.update(frameContext: makeContext(zoom: 18.2, frameIndex: f))
             XCTAssertEqual(subsystem.preparedInstancedDrawCount, 1, "Only near tile draws (1 draw call); far tile early-outs")
             XCTAssertEqual(subsystem.preparedInstancedInstanceCount, 10)
         }
-        let allocsAfterWarmup = subsystem.instancedBufferAllocationsTotal
-        XCTAssertEqual(allocsAfterWarmup, 3, "Triple-buffered ring should allocate exactly 3 MTLBuffers")
-
-        // Render 10 steady-state frames -> ZERO additional MTLBuffer allocations!
-        for f in UInt64(6)...UInt64(15) {
-            subsystem.update(frameContext: makeContext(zoom: 16.8, frameIndex: f))
-            XCTAssertEqual(subsystem.preparedInstancedDrawCount, 1)
-            XCTAssertEqual(subsystem.preparedInstancedInstanceCount, 10)
-        }
-        XCTAssertEqual(subsystem.instancedBufferAllocationsTotal, allocsAfterWarmup,
+        XCTAssertEqual(subsystem.instancedBufferAllocationsTotal, allocsAfterBuild,
                        "Steady-state per-tile instanced batches must perform ZERO per-frame MTLBuffer allocations")
+        XCTAssertEqual(subsystem.instancedBatchRebuildsTotal, rebuildsAfterBuild,
+                       "Steady-state per-tile instanced batches must perform ZERO per-frame buffer rebuilds")
+    }
+
+    func testStep2BUpstreamTreeQuarterRunsShareLodDedupAndZeroRebuilds() throws {
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropMinimumZoom, 14.0)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropFullDensityZoom, 18.2)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropNearDetailZoom, 16.5)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropMaximumPerTile, 4000)
+
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropDensityShare(maxDrawDistanceMeters: 250, zoom: 13.99), 0.0)
+        let share159 = EndureWorldRenderSubsystem.tilePropDensityShare(maxDrawDistanceMeters: 250, zoom: 15.9)
+        let share161 = EndureWorldRenderSubsystem.tilePropDensityShare(maxDrawDistanceMeters: 250, zoom: 16.1)
+        let share162 = EndureWorldRenderSubsystem.tilePropDensityShare(maxDrawDistanceMeters: 250, zoom: 16.2)
+        let share172 = EndureWorldRenderSubsystem.tilePropDensityShare(maxDrawDistanceMeters: 250, zoom: 17.2)
+        let share182 = EndureWorldRenderSubsystem.tilePropDensityShare(maxDrawDistanceMeters: 250, zoom: 18.2)
+        XCTAssertEqual(share159, Float(pow(2.0, 15.9 - 18.2)), accuracy: 1e-5)
+        XCTAssertEqual(share161, Float(pow(2.0, 16.1 - 18.2)), accuracy: 1e-5)
+        XCTAssertEqual(share162, 0.25, accuracy: 1e-5)
+        XCTAssertEqual(share172, 0.5, accuracy: 1e-5)
+        XCTAssertEqual(share182, 1.0, accuracy: 1e-5)
+        XCTAssertGreaterThan(share161, share159)
+        XCTAssertLessThan(share161 - share159, 0.12)
+
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropDetailLevel(zoom: 16.49), 1)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropDetailLevel(zoom: 16.5), 0)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDrawnCount(quarterLen: 100, share: share162), 25)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDrawnCount(quarterLen: 100, share: share172), 50)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDrawnCount(quarterLen: 100, share: 0.001), 1)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDrawnCount(quarterLen: 0, share: 1.0), 0)
+
+        let parsed = EndureWorldRenderSubsystem.parseTilePropKey("tile_props:15/5268/12708:oak")
+        XCTAssertEqual(parsed?.z, 15)
+        XCTAssertEqual(parsed?.x, 5268)
+        XCTAssertEqual(parsed?.y, 12708)
+        XCTAssertNil(EndureWorldRenderSubsystem.parseTilePropKey("london_trees"))
+
+        let tile = (z: 15, x: 5268, y: 12708)
+        let center = EndureWorldRenderSubsystem.tileCenterGeo(z: tile.z, x: tile.x, y: tile.y)
+        let raw4400: [EndureInstanceInput] = (0..<4400).map { i in
+            let qx = (i & 1) == 0 ? -0.0004 : 0.0004
+            let qy = (i & 2) == 0 ? 0.0004 : -0.0004
+            return EndureInstanceInput(
+                id: "t\(i)",
+                latitude: center.lat + qy + Double(i / 4) * 1e-7,
+                longitude: center.lng + qx + Double(i / 4) * 1e-7,
+                maxDistanceMeters: 250
+            )
+        }
+        let partitioned = EndureWorldRenderSubsystem.partitionAndSortTileQuarters(
+            tile: tile,
+            instances: raw4400,
+            cap: EndureWorldRenderSubsystem.tilePropMaximumPerTile
+        )
+        XCTAssertEqual(partitioned.quarterStarts[4], 4000, "maximumPerTile=4000 enforced")
+        for q in 0..<4 {
+            XCTAssertEqual(partitioned.quarters[q].count, 1000)
+            for j in 1..<partitioned.quarters[q].count {
+                let p0 = EndureWorldRenderSubsystem.treeInstancePriority(
+                    longitude: partitioned.quarters[q][j - 1].longitude,
+                    latitude: partitioned.quarters[q][j - 1].latitude
+                )
+                let p1 = EndureWorldRenderSubsystem.treeInstancePriority(
+                    longitude: partitioned.quarters[q][j].longitude,
+                    latitude: partitioned.quarters[q][j].latitude
+                )
+                XCTAssertLessThanOrEqual(p0.0, p1.0)
+            }
+        }
+
+        let device = try MetalTestEnvironment.requireDevice()
+        let bundle = try ImmersiveMapResourceBundle.bundle()
+        let library = try RendererSetup.makeLibrary(metalDevice: device, bundle: bundle)
+        let build = SharedGPUResourceBuild(device: device,
+                                           library: library,
+                                           resourceBundle: bundle,
+                                           pixelFormat: .bgra8Unorm,
+                                           sampleCount: 1)
+        let resources = EndureSharedResources.make(build)
+        let dDesc = MTLDepthStencilDescriptor()
+        dDesc.depthCompareFunction = .always
+        dDesc.isDepthWriteEnabled = false
+        let dState = try XCTUnwrap(device.makeDepthStencilState(descriptor: dDesc))
+        let shadowFallback = FallbackDepthTexture.make(device: device,
+                                                       pixelFormat: ShadowCascadeAtlas.depthPixelFormat,
+                                                       arrayLength: ShadowCascadeAtlas.sliceCount,
+                                                       label: "Step2BShadowFallback")
+        final class Step2BStubSource: EndureRenderSource, @unchecked Sendable {
+            var snap: EndureWorldSnapshot?
+            func currentEndureSnapshot() -> EndureWorldSnapshot? { snap }
+            func reportGpuMemoryBytes(_ bytes: Int) {}
+            func reportGpuStats(_ stats: EndureGpuStats) {}
+            func reportEvictedKitModuleKeys(_ evicted: [(key: String, revision: UInt64)]) {}
+            func reportUploadedKitModuleKeys(_ uploaded: [(key: String, revision: UInt64)]) {}
+            func recordPickFrameState(_ state: EndurePickFrameState) {}
+            func reportModelArchiveReplacedOsmIds(_ ids: Set<UInt64>) {}
+            func requestOverlayFrame() {}
+        }
+        let source = Step2BStubSource()
+        let subsystem = EndureWorldRenderSubsystem(
+            device: device,
+            source: source,
+            resources: resources,
+            depthDisabledState: dState,
+            shadowMapTextureProvider: { nil },
+            shadowFallbackTexture: shadowFallback
+        )
+
+        let verts: [EndureInstancedVertex] = [
+            EndureInstancedVertex(pos: SIMD3(-1, 0, -1), normal: SIMD3(0, 1, 0), uv: SIMD2(0, 0), windFlex: 0),
+            EndureInstancedVertex(pos: SIMD3( 1, 0, -1), normal: SIMD3(0, 1, 0), uv: SIMD2(1, 0), windFlex: 0),
+            EndureInstancedVertex(pos: SIMD3( 1, 2,  1), normal: SIMD3(0, 1, 0), uv: SIMD2(1, 1), windFlex: 1),
+            EndureInstancedVertex(pos: SIMD3(-1, 2,  1), normal: SIMD3(0, 1, 0), uv: SIMD2(0, 1), windFlex: 1),
+        ]
+        let lod0Idx: [UInt32] = [0, 1, 2, 0, 2, 3, 0, 1, 3, 1, 2, 3] // 4 tris
+        let lod1Idx: [UInt32] = [0, 1, 2] // 1 tri
+        let vData = verts.withUnsafeBytes { Data($0) }
+        let lod0Data = lod0Idx.withUnsafeBytes { Data($0) }
+        let lod1Data = lod1Idx.withUnsafeBytes { Data($0) }
+        let palA = Data(repeating: 120, count: 16 * 16 * 4)
+        let palB = Data(repeating: 200, count: 16 * 16 * 4)
+
+        var assets: [String: EndureInstancedAssetPayload] = [:]
+        for i in 0..<48 {
+            assets["kit_\(i)"] = EndureInstancedAssetPayload(
+                assetId: "kit_\(i)",
+                vertices: vData,
+                indices: lod0Data,
+                textureRGBA: (i % 2 == 0) ? palA : palB,
+                textureSize: (16, 16),
+                revision: 1
+            )
+        }
+        assets["oak"] = EndureInstancedAssetPayload(assetId: "oak", vertices: vData, indices: lod0Data, textureRGBA: palA, textureSize: (16, 16), revision: 1)
+        assets["oak_lod1"] = EndureInstancedAssetPayload(assetId: "oak_lod1", vertices: vData, indices: lod1Data, textureRGBA: palA, textureSize: (16, 16), revision: 1)
+
+        let instances: [EndureInstanceInput] = (0..<80).map { i in
+            let qx = (i & 1) == 0 ? -0.0002 : 0.0002
+            let qy = (i & 2) == 0 ? 0.0002 : -0.0002
+            return EndureInstanceInput(
+                id: "oak_\(i)",
+                latitude: center.lat + qy + Double(i / 4) * 1e-6,
+                longitude: center.lng + qx + Double(i / 4) * 1e-6,
+                maxDistanceMeters: 250
+            )
+        }
+        let tileBatch = EndureInstancedBatchPayload(
+            batchKey: "tile_props:15/5268/12708:oak",
+            assetId: "oak",
+            instances: instances,
+            revision: 1
+        )
+        source.snap = EndureWorldSnapshot(
+            environment: .default,
+            weather: .clear,
+            textures: nil,
+            buildingTiles: [:],
+            hiddenBuildingOsmIds: [],
+            highlightedBuildingSeed: -1,
+            waterTiles: [:],
+            instancedAssets: assets,
+            instancedBatches: [tileBatch.batchKey: tileBatch],
+            kitPalettes: [:],
+            kitModules: [:],
+            kitTiles: [:],
+            kitCpuPackBytes: 0,
+            drapedRoutes: [],
+            drapedRoutesRevision: 0,
+            overlayVolumes: [],
+            overlayVolumesRevision: 0,
+            rasterOverlays: [],
+            mvtRouteOverlays: [],
+            mvtRouteOverlaysRevision: 0,
+            mvtRouteTileStore: EndureMvtRouteTileStore(),
+            userLocation: nil,
+            isContinuousRenderingRequested: false,
+            version: 1
+        )
+
+        func makeCtx(lat: Double, lng: Double, zoom: Double, frameIndex: UInt64) -> FrameContext {
+            let norm = ImmersiveMapProjection.worldMercator(latitude: lat * .pi / 180.0, longitude: lng * .pi / 180.0)
+            let cameraState = ImmersiveMapCameraState(centerWorldMercator: norm, zoom: zoom, bearing: 0, pitch: 0)
+            let renderMapSize = pow(2.0, zoom) * 512.0
+            let flatPan = SIMD2<Double>(1.0 - 2.0 * norm.x, 1.0 - 2.0 * norm.y)
+            let flatState = FlatRenderState(pan: flatPan, renderMapSize: renderMapSize)
+            let presentation = ResolvedPresentationState(
+                semanticWorldState: SemanticWorldState(cameraState: cameraState),
+                presentationState: ImmersiveMapPresentationState(transition: 1.0),
+                renderNormalizationState: RenderNormalizationState(zoomScale: pow(2.0, zoom), globeRenderRadius: 1.0, flatRenderMapSize: renderMapSize),
+                renderSurfaceMode: .flat,
+                screenSpaceProjectionMode: .flat,
+                globeRenderState: GlobeRenderState(pan: norm, renderRadius: 1.0, globeUniform: GlobeUniform(panX: 0, panY: 0, radius: 1, transition: 1)),
+                flatRenderState: flatState
+            )
+            let widePV = Matrix.scaleMatrix(sx: 1e-6, sy: 1e-6, sz: 1e-6)
+            let matrices = FrameCameraMatrices(projectionView: widePV, view: matrix_identity_float4x4, screen: matrix_identity_float4x4)
+            let diagnostics = FrameDiagnostics(frameIndex: frameIndex, frameDeltaTime: 1.0 / 60.0)
+            let settings = ImmersiveMapSettings.day
+            let services = FrameContextServices(diagnostics: diagnostics, settings: settings, baseColors: FrameBaseColors(settings.mapStyle.baseColors, atZoom: zoom), now: Date())
+            let centerTile = Tile.containing(normalizedWorld: norm, zoom: 15)
+            let visible = VisibleContentState(centerWorldMercator: norm, center: Center(tileX: Double(centerTile.x), tileY: Double(centerTile.y)), visibleTiles: [], tileZoomLevel: 15, coverageVersion: 1)
+            return FrameContext(frameIndex: frameIndex, time: Double(frameIndex) / 60.0, deltaTime: 1.0 / 60.0, drawSize: CGSize(width: 512, height: 512), viewport: SIMD2<Float>(512, 512), cameraMatrices: matrices, cameraEye: SIMD3<Float>(0, 0, 10), commandBuffer: nil, services: services, planningZoom: zoom, resolvedPresentation: presentation, visibleContent: visible, diagnostics: diagnostics)
+        }
+
+        // Below minimumZoom (14.0) -> 0 instances, 2 deduplicated textures across 50 assets
+        subsystem.update(frameContext: makeCtx(lat: center.lat, lng: center.lng, zoom: 13.8, frameIndex: 1))
+        XCTAssertEqual(subsystem.sharedInstancedTextureCount, 2, "48+2 meshes sharing 2 palettes must deduplicate to 2 Metal textures")
+        XCTAssertEqual(subsystem.drawnInstancedPropCount, 0)
+        XCTAssertEqual(subsystem.drawnInstancedTriangleCount, 0)
+
+        // z15.9 -> detail 1 (_lod1: 1 tri/instance)
+        subsystem.update(frameContext: makeCtx(lat: center.lat, lng: center.lng, zoom: 15.9, frameIndex: 2))
+        let rebuildsAfterBuild = subsystem.instancedBatchRebuildsTotal
+        XCTAssertEqual(rebuildsAfterBuild, 1)
+        let drawn159 = subsystem.drawnInstancedPropCount
+        XCTAssertGreaterThan(drawn159, 0)
+        XCTAssertLessThan(drawn159, 80)
+        XCTAssertEqual(subsystem.drawnInstancedTriangleCount, drawn159)
+
+        // z16.4 -> detail 1 (_lod1), smoothly higher than z15.9
+        subsystem.update(frameContext: makeCtx(lat: center.lat, lng: center.lng, zoom: 16.4, frameIndex: 3))
+        let drawn164 = subsystem.drawnInstancedPropCount
+        XCTAssertGreaterThan(drawn164, drawn159)
+        XCTAssertLessThan(drawn164, 80)
+        XCTAssertEqual(subsystem.drawnInstancedTriangleCount, drawn164)
+
+        // z16.6 -> detail 0 (4 tris/instance), still thinned below fullDensityZoom (18.2)
+        subsystem.update(frameContext: makeCtx(lat: center.lat, lng: center.lng, zoom: 16.6, frameIndex: 4))
+        let drawn166 = subsystem.drawnInstancedPropCount
+        XCTAssertGreaterThan(drawn166, drawn164)
+        XCTAssertLessThan(drawn166, 80)
+        XCTAssertEqual(subsystem.drawnInstancedTriangleCount, drawn166 * 4)
+
+        // z18.2 -> detail 0 (4 tris/instance) at 100% density
+        subsystem.update(frameContext: makeCtx(lat: center.lat, lng: center.lng, zoom: 18.2, frameIndex: 5))
+        let drawn182 = subsystem.drawnInstancedPropCount
+        XCTAssertEqual(drawn182, 80)
+        XCTAssertEqual(subsystem.drawnInstancedTriangleCount, drawn182 * 4)
+
+        // Pan across 5 frames -> ZERO rebuilds!
+        for step in 0..<5 {
+            subsystem.update(frameContext: makeCtx(
+                lat: center.lat + Double(step) * 1e-5,
+                lng: center.lng + Double(step) * 1e-5,
+                zoom: 18.2,
+                frameIndex: UInt64(6 + step)
+            ))
+        }
+        XCTAssertEqual(subsystem.instancedBatchRebuildsTotal, rebuildsAfterBuild,
+                       "ZERO per-frame rebuilds across pan/zoom")
+    }
+
+    func testStep2BTightAABBQuarterCullingAcceptsOnScreenAndRejectsOffScreen() {
+        // Orthographic clip matrix mapping [-100, 100] x [-100, 100] x [0, 100] -> NDC [-1, 1] x [-1, 1] x [0, 1].
+        let pvTile = simd_float4x4(columns: (
+            SIMD4<Float>(0.01, 0, 0, 0),
+            SIMD4<Float>(0, 0.01, 0, 0),
+            SIMD4<Float>(0, 0, 0.01, 0),
+            SIMD4<Float>(0, 0, 0, 1)
+        ))
+        let onMin = SIMD3<Float>(-20, -20, 0)
+        let onMax = SIMD3<Float>(40, 40, 15)
+        XCTAssertTrue(EndureWorldRenderSubsystem.isTileAABBVisibleInClip(pvTile: pvTile, aabbMin: onMin, aabbMax: onMax))
+        XCTAssertTrue(EndureWorldRenderSubsystem.tileAABBWithinXYDistance(eyeLocal: SIMD3<Float>(0, 0, 50), aabbMin: onMin, aabbMax: onMax, maxDrawDistanceMeters: 600))
+
+        // Off-screen to the right (x in [150, 350] => clip x > w).
+        let offMin = SIMD3<Float>(150, -20, 0)
+        let offMax = SIMD3<Float>(350, 40, 15)
+        XCTAssertFalse(EndureWorldRenderSubsystem.isTileAABBVisibleInClip(pvTile: pvTile, aabbMin: offMin, aabbMax: offMax))
+
+        // Distant quarter beyond 600 m XY distance.
+        let farMin = SIMD3<Float>(700, -20, 0)
+        let farMax = SIMD3<Float>(900, 40, 15)
+        XCTAssertFalse(EndureWorldRenderSubsystem.tileAABBWithinXYDistance(eyeLocal: SIMD3<Float>(0, 0, 50), aabbMin: farMin, aabbMax: farMax, maxDrawDistanceMeters: 600))
+        XCTAssertTrue(EndureWorldRenderSubsystem.tileAABBWithinXYDistance(eyeLocal: SIMD3<Float>(200, 0, 50), aabbMin: farMin, aabbMax: farMax, maxDrawDistanceMeters: 600))
     }
 }

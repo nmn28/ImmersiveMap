@@ -59,31 +59,122 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         let reliefTexture: MTLTexture
     }
 
+    private struct SharedInstancedTextureKey: Hashable {
+        let width: Int
+        let height: Int
+        let byteCount: Int
+        let hash: UInt64
+
+        static func compute(data: Data, width: Int, height: Int) -> SharedInstancedTextureKey {
+            var h: UInt64 = 0xcbf2_9ce4_8422_2325
+            h ^= UInt64(width)
+            h = h &* 0x0100_0000_01b3
+            h ^= UInt64(height)
+            h = h &* 0x0100_0000_01b3
+            data.withUnsafeBytes { raw in
+                for byte in raw {
+                    h ^= UInt64(byte)
+                    h = h &* 0x0100_0000_01b3
+                }
+            }
+            return SharedInstancedTextureKey(width: width, height: height, byteCount: data.count, hash: h)
+        }
+    }
+
+    private struct SharedInstancedTexture {
+        let id: UInt32
+        let texture: MTLTexture
+        let byteSize: Int
+        var refCount: Int
+    }
+
     private struct InstancedAssetGPU {
+        let meshId: UInt32
+        let texSortId: UInt32
         let assetId: String
         let vertexBuffer: MTLBuffer
         let indexBuffer: MTLBuffer
         let indexCount: Int
         let texture: MTLTexture?
+        let sharedTextureKey: SharedInstancedTextureKey?
         let revision: UInt64
         let bufferBytes: Int
-        let textureBytes: Int
-        var gpuBytes: Int { bufferBytes + textureBytes }
+        var gpuBytes: Int { bufferBytes }
+    }
+
+    private struct TilePropTileKey: Hashable {
+        let z: Int
+        let x: Int
+        let y: Int
+    }
+
+    private struct TilePropCameraKey: Hashable {
+        let z: Int
+        let x: Int
+        let y: Int
+        let hasRelativeToGround: Bool
+    }
+
+    private struct TilePropCameraCache {
+        let id: UInt32
+        let tileModel: simd_float4x4
+        let tileOriginWorld: SIMD3<Float>
+        let tileUnitsPerMeter: Float
+        let eyeLocal: SIMD3<Float>
+        let pvTile: simd_float4x4
+        let worldCam: EndureKitCamera
+        let nearShadowCam: EndureKitCamera?
+        let farShadowCam: EndureKitCamera?
+        let nearLightPVTile: simd_float4x4?
+        let farLightPVTile: simd_float4x4?
+        let casterCullPVTile: simd_float4x4?
     }
 
     private struct PreparedInstancedBatch {
         let asset: InstancedAssetGPU
         let instanceBuffer: MTLBuffer
         let instanceCount: Int
+        let texSortId: UInt32
+        let meshId: UInt32
+        let tileCamId: UInt32
+        let tileCameraIndex: Int
     }
 
-    /// Triple-buffered growable `MTLBuffer` pool + cached geographic bounding sphere per
-    /// instanced batch so per-tile instanced batches perform ZERO per-frame `device.makeBuffer`
-    /// allocations once warmed up, while staying race-free across up to 3 in-flight frames.
+    private struct TilePropQuarterGPU {
+        let count: Int
+        let buffer: MTLBuffer
+        let aabbMin: SIMD3<Float>
+        let aabbMax: SIMD3<Float>
+    }
+
+    private struct TilePropStaticBatch {
+        let tile: (z: Int, x: Int, y: Int)
+        let tileLat: Double
+        let tileLng: Double
+        var quarterStarts: [Int]
+        var quarters: [TilePropQuarterGPU?]
+        var builtBatchRevision: UInt64
+        var builtFootprintsSig: Int
+        var builtBuildingsSig: Int
+        var builtReliefSig: Int
+        var totalBytes: Int {
+            quarters.reduce(0) { $0 + ($1?.buffer.length ?? 0) }
+        }
+        var bufferCount: Int {
+            quarters.reduce(0) { $0 + ($1 != nil ? 1 : 0) }
+        }
+        var totalInstances: Int {
+            quarters.reduce(0) { $0 + ($1?.count ?? 0) }
+        }
+    }
+
+    /// Triple-buffered growable `MTLBuffer` pool + cached geographic bounding sphere + optional
+    /// static 4-quarter tile-prop GPU buffers (`TilePropStaticBatch`).
     private final class InstancedBatchBufferPool {
         static let ringCount = 3
         var buffers: [MTLBuffer?] = Array(repeating: nil, count: ringCount)
         var capacities: [Int] = Array(repeating: 0, count: ringCount)
+        var staticTileProp: TilePropStaticBatch?
         var cachedRevision: UInt64 = 0
         var centerLat: Double = 0
         var centerLng: Double = 0
@@ -92,13 +183,31 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         var halfElevSpanM: Double = 0
         var maxDrawDistanceMeters: Double = 600.0
         var hasRelativeToGround: Bool = false
+        var parsedTileKey: TilePropTileKey? = nil
+        var parsedTileKeyChecked: Bool = false
+        var cachedAssetId: String = ""
+        var cachedAssetVersion: UInt64 = 0
+        var cachedLod0Asset: InstancedAssetGPU? = nil
+        var cachedLod1Asset: InstancedAssetGPU? = nil
+
+        func resolveParsedTileKey(batchKey: String) -> TilePropTileKey? {
+            if !parsedTileKeyChecked {
+                parsedTileKeyChecked = true
+                if let t = EndureWorldRenderSubsystem.parseTilePropKey(batchKey) {
+                    parsedTileKey = TilePropTileKey(z: t.z, x: t.x, y: t.y)
+                }
+            }
+            return parsedTileKey
+        }
 
         var totalBytes: Int {
-            buffers.reduce(0) { $0 + ($1?.length ?? 0) }
+            let ringBytes = buffers.reduce(0) { $0 + ($1?.length ?? 0) }
+            return ringBytes + (staticTileProp?.totalBytes ?? 0)
         }
 
         var bufferCount: Int {
-            buffers.reduce(0) { $0 + ($1 != nil ? 1 : 0) }
+            let ringCount = buffers.reduce(0) { $0 + ($1 != nil ? 1 : 0) }
+            return ringCount + (staticTileProp?.bufferCount ?? 0)
         }
 
         func updateBoundsIfNeeded(batch: EndureInstancedBatchPayload) {
@@ -232,6 +341,233 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         return min(max(raw, 1), instanceCount)
     }
 
+    // MARK: - Step 2B Upstream Reference Tree Path Constants & Helpers
+
+    static let tilePropMinimumZoom: Double = 14.0
+    static let tilePropGroundScatterMinZoom: Double = 15.2
+    static let tilePropFullDensityZoom: Double = 18.2
+    static let tilePropNearDetailZoom: Double = 16.5
+    static let tilePropMaximumPerTile: Int = 4000
+
+    /// Exact upstream `tile-parse/src/trees/scatter.rs::hash(cell_x, cell_y, salt)`.
+    static func treePriorityHash(x: UInt32, y: UInt32, salt: UInt32) -> UInt32 {
+        var h = x &* 0x8DA6_B343
+        h ^= y &* 0xD816_3841
+        h ^= salt &* 0xCB1A_B31F
+        h ^= h >> 16
+        h = h &* 0x7FEB_352D
+        h ^= h >> 15
+        h = h &* 0x846C_A68B
+        h ^= h >> 16
+        return h
+    }
+
+    /// Deterministic priority key from quantized Web Mercator `(longitude, latitude)` at LATTICE_ZOOM=16, TILE_EXTENT=4096.
+    static func treeInstancePriority(longitude: Double, latitude: Double) -> (UInt32, UInt32, UInt32) {
+        let latticeScale: Double = 4096.0 * 65536.0
+        let mappedSalt: UInt32 = 0x7EE5_0001
+        let norm = ImmersiveMapProjection.worldMercator(
+            latitude: latitude * .pi / 180.0,
+            longitude: longitude * .pi / 180.0
+        )
+        let cx = UInt32(truncatingIfNeeded: Int64(floor(norm.x * latticeScale)))
+        let cy = UInt32(truncatingIfNeeded: Int64(floor(norm.y * latticeScale)))
+        let h = treePriorityHash(x: cx, y: cy, salt: mappedSalt)
+        let prio = treePriorityHash(x: h, y: 0x9E37_79B9, salt: mappedSalt)
+        return (prio, cx, cy)
+    }
+
+    /// Parses `z/x/y` tile coordinates from any `:`-separated segment of `batchKey`.
+    static func parseTilePropKey(_ batchKey: String) -> (z: Int, x: Int, y: Int)? {
+        for part in batchKey.split(separator: ":") {
+            let trimmed = part.trimmingCharacters(in: .whitespaces)
+            let segs = trimmed.split(separator: "/")
+            guard segs.count == 3,
+                  let z = Int(segs[0]),
+                  let x = Int(segs[1]),
+                  let y = Int(segs[2]),
+                  (0...22).contains(z) else {
+                continue
+            }
+            let n = 1 << z
+            if x >= 0 && x < n && y >= 0 && y < n {
+                return (z, x, y)
+            }
+        }
+        return nil
+    }
+
+    /// Center `(lat, lng)` in degrees of slippy-map tile `(z, x, y)`.
+    static func tileCenterGeo(z: Int, x: Int, y: Int) -> (lat: Double, lng: Double) {
+        let clampedZ = min(max(z, 0), 22)
+        let n = Double(1 << clampedZ)
+        let nx = (Double(x) + 0.5) / n
+        let ny = (Double(y) + 0.5) / n
+        let lng = ImmersiveMapProjection.longitude(fromNormalizedWorldX: nx) * 180.0 / .pi
+        let lat = ImmersiveMapProjection.latitude(fromNormalizedWorldY: ny) * 180.0 / .pi
+        return (lat, lng)
+    }
+
+    /// Upstream `TileQuarters` quadrant (`0=NW, 1=NE, 2=SW, 3=SE`) relative to tile `(z, x, y)` Mercator midpoint.
+    static func tilePropQuarter(z: Int, x: Int, y: Int, longitude: Double, latitude: Double) -> Int {
+        let clampedZ = min(max(z, 0), 22)
+        let n = Double(1 << clampedZ)
+        let midNx = (Double(x) + 0.5) / n
+        let midNy = (Double(y) + 0.5) / n
+        let norm = ImmersiveMapProjection.worldMercator(
+            latitude: latitude * .pi / 180.0,
+            longitude: longitude * .pi / 180.0
+        )
+        let qx = norm.x >= midNx ? 1 : 0
+        let qy = norm.y >= midNy ? 1 : 0
+        return qx | (qy << 1)
+    }
+
+    /// Upstream smooth zoom thinning: `share = min(1.0, pow(2.0, zoom - fullDensityZoom))`.
+    static func tilePropDensityShare(maxDrawDistanceMeters: Double, zoom: Double) -> Float {
+        if maxDrawDistanceMeters > 700.0 {
+            return 1.0
+        }
+        let minZoom = maxDrawDistanceMeters <= 160.0 ? tilePropGroundScatterMinZoom : tilePropMinimumZoom
+        guard zoom >= minZoom else { return 0.0 }
+        return Float(min(1.0, pow(2.0, zoom - tilePropFullDensityZoom)))
+    }
+
+    /// Upstream `TreeDrawer.Item.instanceRanges` per-quarter prefix count:
+    /// `min(quarterLen, max(ceil(quarterLen * share), 1))` when `share > 0 && quarterLen > 0`, else `0`.
+    static func tilePropQuarterDrawnCount(quarterLen: Int, share: Float) -> Int {
+        guard quarterLen > 0, share > 0.0 else { return 0 }
+        if share >= 1.0 { return quarterLen }
+        let raw = Int((Float(quarterLen) * share).rounded(.up))
+        return min(max(raw, 1), quarterLen)
+    }
+
+    /// Upstream `TreeRenderSubsystem`: `detail 0` at `zoom >= 16.5`, `detail 1` below `16.5`.
+    static func tilePropDetailLevel(zoom: Double) -> Int {
+        zoom >= tilePropNearDetailZoom ? 0 : 1
+    }
+
+    /// Returns `true` when the closest XY point on the tile-local AABB `[aabbMin, aabbMax]`
+    /// to `eyeLocal` lies within `maxDrawDistanceMeters` metres.
+    static func tileAABBWithinXYDistance(
+        eyeLocal: SIMD3<Float>,
+        aabbMin: SIMD3<Float>,
+        aabbMax: SIMD3<Float>,
+        maxDrawDistanceMeters: Float
+    ) -> Bool {
+        let cx = min(max(eyeLocal.x, aabbMin.x), aabbMax.x)
+        let cy = min(max(eyeLocal.y, aabbMin.y), aabbMax.y)
+        return hypot(cx - eyeLocal.x, cy - eyeLocal.y) <= maxDrawDistanceMeters
+    }
+
+    /// Exact 8-corner clip-space AABB frustum test against a column-major `pvTile` matrix
+    /// using `[0, 1]` clip Z (Metal / WebGPU / Vulkan).
+    /// Returns `false` (culled) if all 8 corners fail any single frustum plane:
+    /// `cx < -cw`, `cx > cw`, `cy < -cw`, `cy > cw`, `cz < 0`, `cz > cw`, or `cw <= 0`.
+    static func isTileAABBVisibleInClip(
+        pvTile: simd_float4x4,
+        aabbMin: SIMD3<Float>,
+        aabbMax: SIMD3<Float>,
+        zPadMeters: Float = 0.0
+    ) -> Bool {
+        let c0 = pvTile.columns.0
+        let c1 = pvTile.columns.1
+        let c2 = pvTile.columns.2
+        let c3 = pvTile.columns.3
+        let xs = (aabbMin.x, aabbMax.x)
+        let ys = (aabbMin.y, aabbMax.y)
+        let zs = (aabbMin.z - zPadMeters, aabbMax.z + zPadMeters)
+
+        var allLeft = true
+        var allRight = true
+        var allBottom = true
+        var allTop = true
+        var allNear = true
+        var allFar = true
+        var allBehind = true
+
+        for ix in 0..<2 {
+            let x = ix == 0 ? xs.0 : xs.1
+            let vX = c0 * x + c3
+            for iy in 0..<2 {
+                let y = iy == 0 ? ys.0 : ys.1
+                let vXY = vX + c1 * y
+                for iz in 0..<2 {
+                    let z = iz == 0 ? zs.0 : zs.1
+                    let clip = vXY + c2 * z
+                    let cw = clip.w
+                    if clip.x >= -cw { allLeft = false }
+                    if clip.x <= cw { allRight = false }
+                    if clip.y >= -cw { allBottom = false }
+                    if clip.y <= cw { allTop = false }
+                    if clip.z >= 0.0 { allNear = false }
+                    if clip.z <= cw { allFar = false }
+                    if cw > 0.0 { allBehind = false }
+                }
+            }
+        }
+        return !(allLeft || allRight || allBottom || allTop || allNear || allFar || allBehind)
+    }
+
+    /// Partitions `instances` into 4 geographic quarters (`TileQuarters`), sorts each deterministically
+    /// by `scatter.rs::hash` priority, and enforces `cap <= tilePropMaximumPerTile (4000)`.
+    static func partitionAndSortTileQuarters(
+        tile: (z: Int, x: Int, y: Int),
+        instances: [EndureInstanceInput],
+        cap: Int = tilePropMaximumPerTile
+    ) -> (quarters: [[EndureInstanceInput]], quarterStarts: [Int]) {
+        var buckets: [[(prio: UInt32, cx: UInt32, cy: UInt32, idx: Int, inst: EndureInstanceInput)]] =
+            Array(repeating: [], count: 4)
+        for (idx, inst) in instances.enumerated() {
+            let q = tilePropQuarter(z: tile.z, x: tile.x, y: tile.y, longitude: inst.longitude, latitude: inst.latitude)
+            let p = treeInstancePriority(longitude: inst.longitude, latitude: inst.latitude)
+            buckets[q].append((p.0, p.1, p.2, idx, inst))
+        }
+        for q in 0..<4 {
+            buckets[q].sort { a, b in
+                if a.prio != b.prio { return a.prio < b.prio }
+                if a.cx != b.cx { return a.cx < b.cx }
+                if a.cy != b.cy { return a.cy < b.cy }
+                return a.idx < b.idx
+            }
+        }
+        let total = buckets.reduce(0) { $0 + $1.count }
+        let maxTotal = min(max(cap, 0), tilePropMaximumPerTile)
+        if total > maxTotal {
+            var keep = [0, 0, 0, 0]
+            var kept = 0
+            for q in 0..<4 {
+                keep[q] = (buckets[q].count * maxTotal) / total
+                kept += keep[q]
+            }
+            var rem = max(0, maxTotal - kept)
+            for q in 0..<4 where rem > 0 {
+                if keep[q] < buckets[q].count {
+                    keep[q] += 1
+                    rem -= 1
+                }
+            }
+            for q in 0..<4 {
+                if buckets[q].count > keep[q] {
+                    buckets[q].removeLast(buckets[q].count - keep[q])
+                }
+            }
+        }
+        var outQuarters: [[EndureInstanceInput]] = []
+        outQuarters.reserveCapacity(4)
+        var starts: [Int] = []
+        starts.reserveCapacity(5)
+        var cursor = 0
+        for q in 0..<4 {
+            starts.append(cursor)
+            let qInsts = buckets[q].map(\.inst)
+            cursor += qInsts.count
+            outQuarters.append(qInsts)
+        }
+        starts.append(cursor)
+        return (outQuarters, starts)
+    }
+
     struct SharedKitPalette {
         let id: String
         let texture: MTLTexture
@@ -360,12 +696,32 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
 
     private var buildingTilesGPU: [String: BuildingTileGPU] = [:]
     private var waterTilesGPU: [String: WaterTileGPU] = [:]
+    private var sharedInstancedTextures: [SharedInstancedTextureKey: SharedInstancedTexture] = [:]
+    private var nextSharedInstancedTextureId: UInt32 = 1
+    private var nextInstancedAssetMeshId: UInt32 = 1
+    private var nextTilePropCameraId: UInt32 = 1
+    private var tilePropCameraIdByKey: [TilePropCameraKey: UInt32] = [:]
     private var instancedAssetsGPU: [String: InstancedAssetGPU] = [:]
+    private var instancedAssetRegistryVersion: UInt64 = 1
     private var instancedBatchPools: [String: InstancedBatchBufferPool] = [:]
+    private var buildingTileParsedKeys: [String: TilePropTileKey?] = [:]
+    private var buildingsSignatureByTileScratch: [TilePropTileKey: Int] = [:]
+    private var tilePropTotalsScratch: [TilePropTileKey: Int] = [:]
+    private static let tilePropCameraStride: Int = 256
+    private static let tilePropCameraSubSlots: Int = 3 // 0: world, 1: nearShadow, 2: farShadow
+    private var tilePropCameraBuffer: MTLBuffer?
+    private var tilePropCameraBufferCapacityPerRing: Int = 0
+    private var currentTilePropCameraRingSlot: Int = 0
     private var instancedRecordsScratch: [EndureInstanceRecord] = []
     private(set) var instancedBufferAllocationsTotal: UInt64 = 0
+    private(set) var instancedBatchRebuildsTotal: UInt64 = 0
+    var sharedInstancedTextureCount: Int { sharedInstancedTextures.count }
     var preparedInstancedDrawCount: Int { preparedInstancedDraws.count }
     var preparedInstancedInstanceCount: Int { preparedInstancedDraws.reduce(0) { $0 + $1.instanceCount } }
+    var drawnInstancedPropCount: Int { preparedInstancedInstanceCount }
+    var drawnInstancedTriangleCount: Int {
+        preparedInstancedDraws.reduce(0) { $0 + ($1.asset.indexCount / 3) * $1.instanceCount }
+    }
 
     // Tree-pattern pack-building kit GPU caches (separate 48 MiB module LRU budget).
     static let defaultKitMeshBudgetBytes: Int = 48 * 1024 * 1024
@@ -398,7 +754,10 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     private var lastSeenArchiveFootprints: ArchiveModelFootprintIndex = .empty
     private var lastSeenDrawnArchiveTiles: [DrawnArchiveModelTile] = []
     private var preparedBuildingDraws: [PreparedBuildingDraw] = []
+    private var preparedTilePropCameras: [TilePropCameraCache] = []
+    private var preparedTilePropCameraIndexByKey: [TilePropCameraKey: Int] = [:]
     private var preparedInstancedDraws: [PreparedInstancedBatch] = []
+    private var preparedInstancedShadowDraws: [PreparedInstancedBatch] = []
     private var preparedKitTileDraws: [PreparedKitTileDraw] = []
     private(set) var preparedKitActiveTileKeys: Set<String> = []
     private(set) var preparedKitLiftsByTile: [String: [Float]] = [:]
@@ -433,7 +792,10 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     func update(frameContext: FrameContext) {
         frameCounter &+= 1
         preparedBuildingDraws.removeAll(keepingCapacity: true)
+        preparedTilePropCameras.removeAll(keepingCapacity: true)
+        preparedTilePropCameraIndexByKey.removeAll(keepingCapacity: true)
         preparedInstancedDraws.removeAll(keepingCapacity: true)
+        preparedInstancedShadowDraws.removeAll(keepingCapacity: true)
         preparedKitTileDraws.removeAll(keepingCapacity: true)
         preparedKitActiveTileKeys.removeAll(keepingCapacity: true)
         preparedKitLiftsByTile.removeAll(keepingCapacity: true)
@@ -680,10 +1042,11 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         source.reportGpuStats(computeGpuStats())
 
         // Notify shadow pass gate & shadow reuse signature when Endure buildings, kit tiles, or instanced props cast shadows.
-        if preparedBuildingDraws.isEmpty == false || preparedInstancedDraws.isEmpty == false || preparedKitTileDraws.isEmpty == false {
+        let hasInstancedShadowCasters = preparedInstancedShadowDraws.isEmpty == false || preparedInstancedDraws.isEmpty == false
+        if preparedBuildingDraws.isEmpty == false || hasInstancedShadowCasters || preparedKitTileDraws.isEmpty == false {
             var smState = frameContext.state[SceneModelFrameState.self]
             smState.hasShadowCasters = true
-            smState.hasMovingShadowCasters = smState.hasMovingShadowCasters || preparedInstancedDraws.isEmpty == false
+            smState.hasMovingShadowCasters = smState.hasMovingShadowCasters || hasInstancedShadowCasters
             var casterHasher = Hasher()
             for b in preparedBuildingDraws {
                 casterHasher.combine(b.tile.key)
@@ -993,7 +1356,10 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             let reliefStrength = reliefActive ? (relief?.strength ?? 0) : 0
             let reliefUnits = reliefActive ? (relief?.worldUnitsPerMetre ?? 0) : 0
 
+            preparedTilePropCameras.removeAll(keepingCapacity: true)
+            preparedTilePropCameraIndexByKey.removeAll(keepingCapacity: true)
             preparedInstancedDraws.removeAll(keepingCapacity: true)
+            preparedInstancedShadowDraws.removeAll(keepingCapacity: true)
             updatedPropGrounds = prepareInstancedBatches(
                 snapshot: snapshot,
                 frameContext: frameContext,
@@ -1033,6 +1399,252 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         }
     }
 
+    private func resolveInstancedAsset(pool: InstancedBatchBufferPool,
+                                       assetId: String,
+                                       detailLevel: Int) -> InstancedAssetGPU? {
+        if pool.cachedAssetVersion != instancedAssetRegistryVersion || pool.cachedAssetId != assetId {
+            pool.cachedAssetVersion = instancedAssetRegistryVersion
+            pool.cachedAssetId = assetId
+            pool.cachedLod0Asset = instancedAssetsGPU[assetId]
+            pool.cachedLod1Asset = instancedAssetsGPU["\(assetId)_lod1"]
+        }
+        if detailLevel >= 1, let lod1 = pool.cachedLod1Asset {
+            return lod1
+        }
+        return pool.cachedLod0Asset
+    }
+
+    private func uploadTilePropCamerasToBuffer(ringSlot: Int) {
+        let count = preparedTilePropCameras.count
+        guard count > 0 else { return }
+        let stride = Self.tilePropCameraStride
+        let subSlots = Self.tilePropCameraSubSlots
+        let ringCount = InstancedBatchBufferPool.ringCount
+        if tilePropCameraBuffer == nil || tilePropCameraBufferCapacityPerRing < count {
+            var nextCap = max(8, tilePropCameraBufferCapacityPerRing)
+            while nextCap < count {
+                nextCap *= 2
+            }
+            let totalBytes = ringCount * nextCap * subSlots * stride
+            guard let buf = device.makeBuffer(length: totalBytes, options: .storageModeShared) else {
+                return
+            }
+            buf.label = "EndureTilePropCameras"
+            tilePropCameraBuffer = buf
+            tilePropCameraBufferCapacityPerRing = nextCap
+        }
+        guard let buf = tilePropCameraBuffer else { return }
+        let basePtr = buf.contents()
+        let ringByteOffset = ringSlot * tilePropCameraBufferCapacityPerRing * subSlots * stride
+        let camSize = MemoryLayout<EndureKitCamera>.stride
+        for i in 0..<count {
+            let cache = preparedTilePropCameras[i]
+            let entryBase = ringByteOffset + i * subSlots * stride
+            var world = cache.worldCam
+            memcpy(basePtr.advanced(by: entryBase), &world, camSize)
+            if var nearCam = cache.nearShadowCam {
+                memcpy(basePtr.advanced(by: entryBase + stride), &nearCam, camSize)
+            }
+            if var farCam = cache.farShadowCam {
+                memcpy(basePtr.advanced(by: entryBase + 2 * stride), &farCam, camSize)
+            }
+        }
+    }
+
+    private func isSuppressedByTileBuildings(tile: (z: Int, x: Int, y: Int),
+                                             input: EndureInstanceInput,
+                                             snapshot: EndureWorldSnapshot) -> Bool {
+        guard input.isLandmark == false else { return false }
+        let instNorm = ImmersiveMapProjection.worldMercator(
+            latitude: input.latitude * .pi / 180.0,
+            longitude: input.longitude * .pi / 180.0
+        )
+        func hitsSpans(originLat: Double, originLng: Double, spans: [EndureBuildingPickSpan]) -> Bool {
+            guard spans.isEmpty == false else { return false }
+            let oLatRad = originLat * .pi / 180.0
+            let oNorm = ImmersiveMapProjection.worldMercator(latitude: oLatRad, longitude: originLng * .pi / 180.0)
+            let mPerNorm = 40_075_016.686 * max(abs(cos(oLatRad)), 1e-6)
+            var dnx = instNorm.x - oNorm.x
+            if dnx > 0.5 { dnx -= 1.0 } else if dnx < -0.5 { dnx += 1.0 }
+            let eastM = Float(dnx * mPerNorm)
+            let northM = Float((oNorm.y - instNorm.y) * mPerNorm)
+            for s in spans {
+                let minX = min(s.minMeters.x, s.maxMeters.x)
+                let maxX = max(s.minMeters.x, s.maxMeters.x)
+                let minZ = min(s.minMeters.z, s.maxMeters.z)
+                let maxZ = max(s.minMeters.z, s.maxMeters.z)
+                if eastM >= minX && eastM <= maxX && northM >= minZ && northM <= maxZ {
+                    return true
+                }
+            }
+            return false
+        }
+        for (k, bt) in snapshot.buildingTiles where bt.buildingPickSpans.isEmpty == false {
+            if let pt = Self.parseTilePropKey(k), pt.z == tile.z && pt.x == tile.x && pt.y == tile.y {
+                if hitsSpans(originLat: bt.tileLat, originLng: bt.tileLng, spans: bt.buildingPickSpans) {
+                    return true
+                }
+            }
+        }
+        for kt in kitTiles.values where kt.buildingPickSpans.isEmpty == false {
+            if kt.tile.z == tile.z && kt.tile.x == tile.x && kt.tile.y == tile.y {
+                if hitsSpans(originLat: kt.tileLat, originLng: kt.tileLng, spans: kt.buildingPickSpans) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func buildTilePropStaticBatch(
+        batch: EndureInstancedBatchPayload,
+        tile: (z: Int, x: Int, y: Int),
+        snapshot: EndureWorldSnapshot,
+        flatState: FlatRenderState,
+        groundPlacements: [PlaceTile],
+        relief: GroundReliefFrame?,
+        reliefActive: Bool,
+        reliefStrength: Float,
+        archiveModelFootprints: ArchiveModelFootprintIndex,
+        footprintsSig: Int,
+        buildingsSig: Int,
+        reliefSig: Int
+    ) -> TilePropStaticBatch {
+        let center = Self.tileCenterGeo(z: tile.z, x: tile.x, y: tile.y)
+        let tileLatRad = center.lat * .pi / 180.0
+        let tileNorm = ImmersiveMapProjection.worldMercator(latitude: tileLatRad, longitude: center.lng * .pi / 180.0)
+        let tileCos = max(abs(cos(tileLatRad)), 1e-6)
+        let tileMPerNorm = 40_075_016.686 * tileCos
+        let swapYZ = EndurePickMath.swapYZMatrix
+
+        let partitioned = Self.partitionAndSortTileQuarters(tile: tile, instances: batch.instances, cap: Self.tilePropMaximumPerTile)
+        var outQuarters: [TilePropQuarterGPU?] = Array(repeating: nil, count: 4)
+        var records: [EndureInstanceRecord] = []
+
+        for q in 0..<4 {
+            let src = partitioned.quarters[q]
+            guard src.isEmpty == false else { continue }
+            records.removeAll(keepingCapacity: true)
+            var minX: Float = .infinity, maxX: Float = -.infinity
+            var minY: Float = .infinity, maxY: Float = -.infinity
+            var minZ: Float = .infinity, maxZ: Float = -.infinity
+            var maxScaleXZ: Float = 0.0
+            var maxScaleY: Float = 0.0
+
+            for input in src {
+                if input.isLandmark == false && Self.shouldSuppressInstancedProp(
+                    latitude: input.latitude,
+                    longitude: input.longitude,
+                    flatRenderPan: flatState.pan,
+                    renderMapSize: flatState.renderMapSize,
+                    archiveFootprints: archiveModelFootprints
+                ) {
+                    continue
+                }
+                if isSuppressedByTileBuildings(tile: tile, input: input, snapshot: snapshot) {
+                    continue
+                }
+
+                let instLatRad = input.latitude * .pi / 180.0
+                let instNorm = ImmersiveMapProjection.worldMercator(latitude: instLatRad, longitude: input.longitude * .pi / 180.0)
+                let instCos = max(abs(cos(instLatRad)), 1e-6)
+                var dnx = instNorm.x - tileNorm.x
+                if dnx > 0.5 { dnx -= 1.0 } else if dnx < -0.5 { dnx += 1.0 }
+                let eastM = dnx * tileMPerNorm
+                let northM = (tileNorm.y - instNorm.y) * tileMPerNorm
+                let scaleRatio = Float(tileCos / instCos)
+                var upM = input.elevationMeters * Double(scaleRatio)
+                if input.relativeToGround, reliefActive, let relief, relief.isActive, reliefStrength > 0.001 {
+                    var gm = propGroundCache.sample(
+                        latitude: input.latitude,
+                        longitude: input.longitude,
+                        placements: groundPlacements,
+                        relief: relief
+                    ) ?? 0
+                    if input.clampSeaLevel { gm = max(0, gm) }
+                    upM = Double(gm * reliefStrength) + input.elevationMeters * Double(scaleRatio)
+                }
+
+                let translation = matrix_float4x4(columns: (
+                    SIMD4<Float>(1, 0, 0, 0),
+                    SIMD4<Float>(0, 1, 0, 0),
+                    SIMD4<Float>(0, 0, 1, 0),
+                    SIMD4<Float>(Float(eastM), Float(upM), Float(northM), 1)
+                ))
+                let rotY = EndurePickMath.rotationY(input.yawRadians)
+                let rotX = EndurePickMath.rotationX(input.pitchRadians)
+                let rotZ = EndurePickMath.rotationZ(input.rollRadians)
+                let scaleM = simd_float4x4(diagonal: SIMD4<Float>(
+                    input.scale.x * scaleRatio,
+                    input.scale.y * scaleRatio,
+                    input.scale.z * scaleRatio,
+                    1
+                ))
+                var localYUp = translation * rotY * rotX * rotZ * scaleM
+                if let local = input.localMatrix {
+                    localYUp = localYUp * local
+                }
+                let localZUp = swapYZ * localYUp * swapYZ
+                let c0 = SIMD3<Float>(localZUp.columns.0.x, localZUp.columns.0.y, localZUp.columns.0.z)
+                let c1 = SIMD3<Float>(localZUp.columns.1.x, localZUp.columns.1.y, localZUp.columns.1.z)
+                let c2 = SIMD3<Float>(localZUp.columns.2.x, localZUp.columns.2.y, localZUp.columns.2.z)
+                let det = simd_dot(c0, simd_cross(c1, c2))
+
+                var flags: UInt32 = 0
+                if input.isNightLit { flags |= EndureInstanceRecord.flagNightLit }
+                if input.isLandmark { flags |= EndureInstanceRecord.flagLandmark }
+                if det < 0 { flags |= EndureInstanceRecord.flagMirrored }
+                if input.isHighlighted { flags |= EndureInstanceRecord.flagHighlighted }
+                if input.hasWindFlex { flags |= EndureInstanceRecord.flagWindEnabled }
+
+                records.append(EndureInstanceRecord(model: localZUp, tint: input.tint, flags: flags))
+                let tx = localZUp.columns.3.x
+                let ty = localZUp.columns.3.y
+                let tz = localZUp.columns.3.z
+                minX = min(minX, tx)
+                maxX = max(maxX, tx)
+                minY = min(minY, ty)
+                maxY = max(maxY, ty)
+                minZ = min(minZ, tz)
+                maxZ = max(maxZ, tz)
+                maxScaleXZ = max(maxScaleXZ, max(abs(input.scale.x), abs(input.scale.z)) * scaleRatio)
+                maxScaleY = max(maxScaleY, abs(input.scale.y) * scaleRatio)
+            }
+
+            guard records.isEmpty == false else { continue }
+            let byteCount = records.count * MemoryLayout<EndureInstanceRecord>.stride
+            guard let buf = records.withUnsafeBytes({ raw -> MTLBuffer? in
+                guard let base = raw.baseAddress else { return nil }
+                return device.makeBuffer(bytes: base, length: byteCount, options: .storageModeShared)
+            }) else {
+                continue
+            }
+            buf.label = "EndureTileProp \(batch.batchKey) q\(q)"
+            instancedBufferAllocationsTotal &+= 1
+
+            let padXY = maxScaleXZ * 4.0
+            outQuarters[q] = TilePropQuarterGPU(
+                count: records.count,
+                buffer: buf,
+                aabbMin: SIMD3<Float>(minX - padXY, minY - padXY, minZ - 2.0),
+                aabbMax: SIMD3<Float>(maxX + padXY, maxY + padXY, maxZ + maxScaleY * 12.0)
+            )
+        }
+
+        instancedBatchRebuildsTotal &+= 1
+        return TilePropStaticBatch(
+            tile: tile,
+            tileLat: center.lat,
+            tileLng: center.lng,
+            quarterStarts: partitioned.quarterStarts,
+            quarters: outQuarters,
+            builtBatchRevision: batch.revision,
+            builtFootprintsSig: footprintsSig,
+            builtBuildingsSig: buildingsSig,
+            builtReliefSig: reliefSig
+        )
+    }
+
     private func prepareInstancedBatches(
         snapshot: EndureWorldSnapshot,
         frameContext: FrameContext,
@@ -1051,6 +1663,15 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         let viewFrustum = Frustum(pv: frameContext.cameraMatrices.projectionView)
         let shadowFrustum = frameContext.shadowFrameState.map { Frustum(pv: $0.casterCullingProjectionView) }
         let ringSlot = Int(frameCounter % UInt64(InstancedBatchBufferPool.ringCount))
+        let detailLevel = Self.tilePropDetailLevel(zoom: frameContext.planningZoom)
+        var fpHasher = Hasher()
+        fpHasher.combine(archiveModelFootprints.boxes.count)
+        for t in lastSeenDrawnArchiveTiles {
+            fpHasher.combine(t.tileKey)
+            fpHasher.combine(t.pickableModels.count)
+        }
+        let footprintsSig = fpHasher.finalize()
+        let reliefSig: Int = reliefActive ? Int(reliefStrength * 1000.0) : 0
 
         // Prune buffer pools for removed instanced batches.
         for key in Array(instancedBatchPools.keys) where snapshot.instancedBatches[key] == nil {
@@ -1077,10 +1698,38 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         let anchorWorldModel = anchorWorldUniform.model
         let swapYZ = EndurePickMath.swapYZMatrix
 
-        for batch in snapshot.instancedBatches.values {
-            guard let asset = instancedAssetsGPU[batch.assetId], batch.instances.isEmpty == false else {
-                continue
+        // Pre-pass: compute per-tile building signatures ONCE per unique tile and per-tile total counts
+        // for cross-batch maximumPerTile=4000 cap (zero String allocations!).
+        tilePropTotalsScratch.removeAll(keepingCapacity: true)
+        buildingsSignatureByTileScratch.removeAll(keepingCapacity: true)
+        if buildingTileParsedKeys.count > snapshot.buildingTiles.count + 64 {
+            buildingTileParsedKeys.removeAll(keepingCapacity: true)
+        }
+        for (k, bt) in snapshot.buildingTiles where bt.buildingPickSpans.isEmpty == false {
+            let parsed: TilePropTileKey?
+            if let cached = buildingTileParsedKeys[k] {
+                parsed = cached
+            } else {
+                let pt = Self.parseTilePropKey(k).map { TilePropTileKey(z: $0.z, x: $0.x, y: $0.y) }
+                buildingTileParsedKeys[k] = pt
+                parsed = pt
             }
+            if let tileKey = parsed {
+                var h = Hasher()
+                h.combine(k)
+                h.combine(bt.revision)
+                buildingsSignatureByTileScratch[tileKey, default: 0] ^= h.finalize()
+            }
+        }
+        for (k, kt) in kitTiles where kt.buildingPickSpans.isEmpty == false {
+            let tileKey = TilePropTileKey(z: kt.tile.z, x: kt.tile.x, y: kt.tile.y)
+            var h = Hasher()
+            h.combine(k)
+            h.combine(kt.revision)
+            buildingsSignatureByTileScratch[tileKey, default: 0] ^= h.finalize()
+        }
+
+        for batch in snapshot.instancedBatches.values where batch.instances.isEmpty == false {
             let pool: InstancedBatchBufferPool
             if let existing = instancedBatchPools[batch.batchKey] {
                 pool = existing
@@ -1088,9 +1737,198 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 pool = InstancedBatchBufferPool()
                 instancedBatchPools[batch.batchKey] = pool
             }
+            guard resolveInstancedAsset(pool: pool, assetId: batch.assetId, detailLevel: detailLevel) != nil else {
+                continue
+            }
             pool.updateBoundsIfNeeded(batch: batch)
 
-            // 2a. Zoom prefix-thinning early-out.
+            if let tileKey = pool.resolveParsedTileKey(batchKey: batch.batchKey), pool.maxDrawDistanceMeters <= 700.0 {
+                let rawShare = Self.tilePropDensityShare(maxDrawDistanceMeters: pool.maxDrawDistanceMeters,
+                                                         zoom: frameContext.planningZoom)
+                if rawShare <= 0.0 && pool.staticTileProp == nil {
+                    continue
+                }
+                let bSig = buildingsSignatureByTileScratch[tileKey] ?? 0
+                let batchReliefSig = pool.hasRelativeToGround ? reliefSig : 0
+                let needsBuild: Bool
+                if let existing = pool.staticTileProp {
+                    needsBuild = existing.builtBatchRevision != batch.revision
+                        || existing.builtFootprintsSig != footprintsSig
+                        || existing.builtBuildingsSig != bSig
+                        || existing.builtReliefSig != batchReliefSig
+                } else {
+                    needsBuild = true
+                }
+                if needsBuild {
+                    pool.staticTileProp = buildTilePropStaticBatch(
+                        batch: batch,
+                        tile: (z: tileKey.z, x: tileKey.x, y: tileKey.y),
+                        snapshot: snapshot,
+                        flatState: flatState,
+                        groundPlacements: groundPlacements,
+                        relief: relief,
+                        reliefActive: reliefActive,
+                        reliefStrength: reliefStrength,
+                        archiveModelFootprints: archiveModelFootprints,
+                        footprintsSig: footprintsSig,
+                        buildingsSig: bSig,
+                        reliefSig: batchReliefSig
+                    )
+                }
+                if let st = pool.staticTileProp {
+                    tilePropTotalsScratch[tileKey, default: 0] += st.totalInstances
+                }
+            }
+        }
+
+        for batch in snapshot.instancedBatches.values {
+            guard batch.instances.isEmpty == false,
+                  let pool = instancedBatchPools[batch.batchKey],
+                  let asset = resolveInstancedAsset(pool: pool, assetId: batch.assetId, detailLevel: detailLevel) else {
+                continue
+            }
+
+            // Static 4-quarter tile-prop path (ZERO per-frame GPU instance buffer rebuilds!)
+            if let tileKey = pool.resolveParsedTileKey(batchKey: batch.batchKey), pool.maxDrawDistanceMeters <= 700.0 {
+                let rawShare = Self.tilePropDensityShare(maxDrawDistanceMeters: pool.maxDrawDistanceMeters,
+                                                         zoom: frameContext.planningZoom)
+                guard rawShare > 0.0, let st = pool.staticTileProp else { continue }
+                let tileTotal = tilePropTotalsScratch[tileKey] ?? 0
+                let capScale: Float = tileTotal > Self.tilePropMaximumPerTile
+                    ? Float(Self.tilePropMaximumPerTile) / Float(tileTotal)
+                    : 1.0
+                let effectiveShare = rawShare * capScale
+                guard effectiveShare > 0.0 else { continue }
+
+                // Shared per-tile TilePropCameraCache: compute tileModel, pvTile, eyeLocal,
+                // lightPVTile AT MOST ONCE per unique (z, x, y, hasRelGround) tile per frame (<= 4)!
+                let camKey = TilePropCameraKey(z: tileKey.z, x: tileKey.x, y: tileKey.y, hasRelativeToGround: pool.hasRelativeToGround)
+                let camIdx: Int
+                if let existingIdx = preparedTilePropCameraIndexByKey[camKey] {
+                    camIdx = existingIdx
+                } else {
+                    var tileWorldUniform = EndurePickMath.makeKitTileUniform(
+                        originLat: st.tileLat,
+                        originLng: st.tileLng,
+                        flatRenderPan: flatState.pan,
+                        renderMapSize: flatState.renderMapSize
+                    )
+                    let originZ: Float = (reliefActive && pool.hasRelativeToGround && reliefStrength > 0.001 && reliefUnits > 0)
+                        ? -reliefDatum * reliefStrength * reliefUnits
+                        : 0.0
+                    tileWorldUniform.model.columns.3.z = originZ
+                    let tileModel = tileWorldUniform.model
+                    let tileOriginWorld = SIMD3<Float>(tileWorldUniform.originAndScale.x, tileWorldUniform.originAndScale.y, originZ)
+                    let tileUpm = tileWorldUniform.originAndScale.w
+                    let invU: Float = tileUpm > 1e-9 ? (1.0 / tileUpm) : 1.0
+                    let eyeLocal = (cameraUniform.eye - tileOriginWorld) * invU
+                    let pvTile = cameraUniform.matrix * tileModel
+                    let camPosLocal = SIMD4<Float>(eyeLocal.x, eyeLocal.y, eyeLocal.z, 1.0)
+                    let worldCam = EndureKitCamera(
+                        projectionView: pvTile,
+                        cameraPos: camPosLocal,
+                        lightProjectionView: tileModel
+                    )
+                    let nearLightPVTile = frameContext.shadowFrameState?.lightProjectionView(for: .near).map { $0 * tileModel }
+                    let farLightPVTile = frameContext.shadowFrameState?.lightProjectionView(for: .far).map { $0 * tileModel }
+                    let casterCullPVTile = frameContext.shadowFrameState.map { $0.casterCullingProjectionView * tileModel }
+                    let nearShadowCam = nearLightPVTile.map {
+                        EndureKitCamera(projectionView: pvTile, cameraPos: camPosLocal, lightProjectionView: $0)
+                    }
+                    let farShadowCam = farLightPVTile.map {
+                        EndureKitCamera(projectionView: pvTile, cameraPos: camPosLocal, lightProjectionView: $0)
+                    }
+                    let stableId: UInt32
+                    if let existingId = tilePropCameraIdByKey[camKey] {
+                        stableId = existingId
+                    } else {
+                        stableId = nextTilePropCameraId
+                        nextTilePropCameraId &+= 1
+                        if nextTilePropCameraId == 0 { nextTilePropCameraId = 1 }
+                        tilePropCameraIdByKey[camKey] = stableId
+                    }
+                    let cache = TilePropCameraCache(
+                        id: stableId,
+                        tileModel: tileModel,
+                        tileOriginWorld: tileOriginWorld,
+                        tileUnitsPerMeter: tileUpm,
+                        eyeLocal: eyeLocal,
+                        pvTile: pvTile,
+                        worldCam: worldCam,
+                        nearShadowCam: nearShadowCam,
+                        farShadowCam: farShadowCam,
+                        nearLightPVTile: nearLightPVTile,
+                        farLightPVTile: farLightPVTile,
+                        casterCullPVTile: casterCullPVTile
+                    )
+                    camIdx = preparedTilePropCameras.count
+                    preparedTilePropCameras.append(cache)
+                    preparedTilePropCameraIndexByKey[camKey] = camIdx
+                }
+                let camCache = preparedTilePropCameras[camIdx]
+                let maxDistF = Float(pool.maxDrawDistanceMeters)
+                let reliefPadM: Float = (reliefActive && pool.hasRelativeToGround) ? 250.0 : 0.0
+
+                for q in 0..<4 {
+                    guard let quarter = st.quarters[q], quarter.count > 0 else { continue }
+                    guard Self.tileAABBWithinXYDistance(
+                        eyeLocal: camCache.eyeLocal,
+                        aabbMin: quarter.aabbMin,
+                        aabbMax: quarter.aabbMax,
+                        maxDrawDistanceMeters: maxDistF
+                    ) else {
+                        continue
+                    }
+                    let inView = Self.isTileAABBVisibleInClip(
+                        pvTile: camCache.pvTile,
+                        aabbMin: quarter.aabbMin,
+                        aabbMax: quarter.aabbMax,
+                        zPadMeters: reliefPadM
+                    )
+                    let inShadow: Bool
+                    if let cullPV = camCache.casterCullPVTile {
+                        inShadow = Self.isTileAABBVisibleInClip(
+                            pvTile: cullPV,
+                            aabbMin: quarter.aabbMin,
+                            aabbMax: quarter.aabbMax,
+                            zPadMeters: reliefPadM
+                        )
+                    } else if let nearPV = camCache.nearLightPVTile {
+                        inShadow = Self.isTileAABBVisibleInClip(
+                            pvTile: nearPV,
+                            aabbMin: quarter.aabbMin,
+                            aabbMax: quarter.aabbMax,
+                            zPadMeters: reliefPadM
+                        )
+                    } else {
+                        inShadow = false
+                    }
+                    if !inView && !inShadow {
+                        continue
+                    }
+                    let drawn = Self.tilePropQuarterDrawnCount(quarterLen: quarter.count, share: effectiveShare)
+                    if drawn > 0 {
+                        let drawItem = PreparedInstancedBatch(
+                            asset: asset,
+                            instanceBuffer: quarter.buffer,
+                            instanceCount: drawn,
+                            texSortId: asset.texSortId,
+                            meshId: asset.meshId,
+                            tileCamId: camCache.id,
+                            tileCameraIndex: camIdx
+                        )
+                        if inView {
+                            preparedInstancedDraws.append(drawItem)
+                        }
+                        if inShadow {
+                            preparedInstancedShadowDraws.append(drawItem)
+                        }
+                    }
+                }
+                continue
+            }
+
+            // 2a. Non-tile / landmark zoom prefix-thinning early-out.
             let share = Self.propDensityShare(maxDrawDistanceMeters: pool.maxDrawDistanceMeters,
                                               zoom: frameContext.planningZoom)
             let prefixCount = Self.propThinnedCount(instanceCount: batch.instances.count, share: share)
@@ -1234,12 +2072,29 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                     memcpy(instBuffer.contents(), base, byteCount)
                 }
             }
-            preparedInstancedDraws.append(PreparedInstancedBatch(
+            let drawItem = PreparedInstancedBatch(
                 asset: asset,
                 instanceBuffer: instBuffer,
-                instanceCount: instancedRecordsScratch.count
-            ))
+                instanceCount: instancedRecordsScratch.count,
+                texSortId: asset.texSortId,
+                meshId: asset.meshId,
+                tileCamId: 0,
+                tileCameraIndex: -1
+            )
+            preparedInstancedDraws.append(drawItem)
+            if frameContext.shadowFrameState != nil {
+                preparedInstancedShadowDraws.append(drawItem)
+            }
         }
+        let drawSort: (PreparedInstancedBatch, PreparedInstancedBatch) -> Bool = { a, b in
+            if a.texSortId != b.texSortId { return a.texSortId < b.texSortId }
+            if a.meshId != b.meshId { return a.meshId < b.meshId }
+            return a.tileCamId < b.tileCamId
+        }
+        preparedInstancedDraws.sort(by: drawSort)
+        preparedInstancedShadowDraws.sort(by: drawSort)
+        currentTilePropCameraRingSlot = ringSlot
+        uploadTilePropCamerasToBuffer(ringSlot: ringSlot)
         propGroundCache.endFrame()
         return propGroundMetersByBatch
     }
@@ -1264,6 +2119,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 return
             }
             encodeShadowCasters(encoder: encoder,
+                                slot: slot,
                                 lightProjectionView: lightPV,
                                 cameraUniform: frameContext.cameraUniform)
 
@@ -1284,10 +2140,11 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     // MARK: - Shadow Casters
 
     private func encodeShadowCasters(encoder: MTLRenderCommandEncoder,
+                                     slot: ShadowCascadeSlot,
                                      lightProjectionView: matrix_float4x4,
                                      cameraUniform: CameraUniform) {
         guard preparedBuildingDraws.isEmpty == false
-                || preparedInstancedDraws.isEmpty == false
+                || preparedInstancedShadowDraws.isEmpty == false
                 || preparedKitTileDraws.isEmpty == false else {
             return
         }
@@ -1366,14 +2223,47 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             }
         }
 
-        if preparedInstancedDraws.isEmpty == false {
+        if preparedInstancedShadowDraws.isEmpty == false {
             encoder.setRenderPipelineState(resources.instancedShadowPipeline)
             var env = currentEnvUniforms
-            encoder.setVertexBytes(&cam, length: MemoryLayout<EndureKitCamera>.stride, index: 2)
             encoder.setVertexBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 3)
-            for batch in preparedInstancedDraws {
+            var lastMeshId: UInt32 = .max
+            var lastTileCamId: UInt32 = .max - 1
+            for batch in preparedInstancedShadowDraws {
+                if batch.tileCamId != lastTileCamId {
+                    if batch.tileCameraIndex >= 0,
+                       batch.tileCameraIndex < preparedTilePropCameras.count,
+                       let camBuf = tilePropCameraBuffer,
+                       (slot == .near ? preparedTilePropCameras[batch.tileCameraIndex].nearShadowCam != nil : preparedTilePropCameras[batch.tileCameraIndex].farShadowCam != nil) {
+                        let subSlot = (slot == .near) ? 1 : 2
+                        let slotOffset = ((currentTilePropCameraRingSlot * tilePropCameraBufferCapacityPerRing + batch.tileCameraIndex)
+                            * Self.tilePropCameraSubSlots + subSlot) * Self.tilePropCameraStride
+                        encoder.setVertexBuffer(camBuf, offset: slotOffset, index: 2)
+                    } else {
+                        var drawCam: EndureKitCamera
+                        if batch.tileCameraIndex >= 0 && batch.tileCameraIndex < preparedTilePropCameras.count {
+                            let cache = preparedTilePropCameras[batch.tileCameraIndex]
+                            if let cached = (slot == .near ? cache.nearShadowCam : cache.farShadowCam) {
+                                drawCam = cached
+                            } else {
+                                drawCam = EndureKitCamera(
+                                    projectionView: cache.pvTile,
+                                    cameraPos: SIMD4<Float>(cache.eyeLocal.x, cache.eyeLocal.y, cache.eyeLocal.z, 1.0),
+                                    lightProjectionView: lightProjectionView * cache.tileModel
+                                )
+                            }
+                        } else {
+                            drawCam = cam
+                        }
+                        encoder.setVertexBytes(&drawCam, length: MemoryLayout<EndureKitCamera>.stride, index: 2)
+                    }
+                    lastTileCamId = batch.tileCamId
+                }
+                if batch.meshId != lastMeshId {
+                    encoder.setVertexBuffer(batch.asset.vertexBuffer, offset: 0, index: 0)
+                    lastMeshId = batch.meshId
+                }
                 var instBufSize = UInt32(batch.instanceBuffer.length)
-                encoder.setVertexBuffer(batch.asset.vertexBuffer, offset: 0, index: 0)
                 encoder.setVertexBuffer(batch.instanceBuffer, offset: 0, index: 4)
                 encoder.setVertexBytes(&instBufSize, length: MemoryLayout<UInt32>.stride, index: 5)
                 encoder.drawIndexedPrimitives(type: .triangle,
@@ -1505,17 +2395,45 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
 
         if preparedInstancedDraws.isEmpty == false {
             encoder.setRenderPipelineState(resources.instancedPipeline)
-            encoder.setVertexBytes(&cam, length: MemoryLayout<EndureKitCamera>.stride, index: 2)
             encoder.setVertexBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 3)
-            encoder.setFragmentBytes(&cam, length: MemoryLayout<EndureKitCamera>.stride, index: 0)
             encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
 
+            var lastTexId: UInt32 = .max
+            var lastMeshId: UInt32 = .max
+            var lastTileCamId: UInt32 = .max - 1
+
             for batch in preparedInstancedDraws {
+                if batch.texSortId != lastTexId {
+                    encoder.setFragmentTexture(batch.asset.texture ?? resources.fallbackWhiteTexture, index: 0)
+                    lastTexId = batch.texSortId
+                }
+                if batch.meshId != lastMeshId {
+                    encoder.setVertexBuffer(batch.asset.vertexBuffer, offset: 0, index: 0)
+                    lastMeshId = batch.meshId
+                }
+                if batch.tileCamId != lastTileCamId {
+                    if batch.tileCameraIndex >= 0,
+                       batch.tileCameraIndex < preparedTilePropCameras.count,
+                       let camBuf = tilePropCameraBuffer {
+                        let slotOffset = (currentTilePropCameraRingSlot * tilePropCameraBufferCapacityPerRing + batch.tileCameraIndex)
+                            * Self.tilePropCameraSubSlots * Self.tilePropCameraStride
+                        encoder.setVertexBuffer(camBuf, offset: slotOffset, index: 2)
+                        encoder.setFragmentBuffer(camBuf, offset: slotOffset, index: 0)
+                    } else {
+                        var drawCam: EndureKitCamera
+                        if batch.tileCameraIndex >= 0 && batch.tileCameraIndex < preparedTilePropCameras.count {
+                            drawCam = preparedTilePropCameras[batch.tileCameraIndex].worldCam
+                        } else {
+                            drawCam = cam
+                        }
+                        encoder.setVertexBytes(&drawCam, length: MemoryLayout<EndureKitCamera>.stride, index: 2)
+                        encoder.setFragmentBytes(&drawCam, length: MemoryLayout<EndureKitCamera>.stride, index: 0)
+                    }
+                    lastTileCamId = batch.tileCamId
+                }
                 var instBufSize = UInt32(batch.instanceBuffer.length)
-                encoder.setVertexBuffer(batch.asset.vertexBuffer, offset: 0, index: 0)
                 encoder.setVertexBuffer(batch.instanceBuffer, offset: 0, index: 4)
                 encoder.setVertexBytes(&instBufSize, length: MemoryLayout<UInt32>.stride, index: 5)
-                encoder.setFragmentTexture(batch.asset.texture ?? resources.fallbackWhiteTexture, index: 0)
                 encoder.drawIndexedPrimitives(type: .triangle,
                                               indexCount: batch.asset.indexCount,
                                               indexType: .uint32,
@@ -1831,13 +2749,31 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         }
     }
 
+    private func releaseSharedInstancedTexture(_ key: SharedInstancedTextureKey) {
+        guard var entry = sharedInstancedTextures[key] else { return }
+        entry.refCount -= 1
+        if entry.refCount <= 0 {
+            sharedInstancedTextures.removeValue(forKey: key)
+        } else {
+            sharedInstancedTextures[key] = entry
+        }
+    }
+
     private func syncInstancedAssets(_ payloads: [String: EndureInstancedAssetPayload]) {
+        var didMutate = false
         for key in Array(instancedAssetsGPU.keys) where payloads[key] == nil {
-            instancedAssetsGPU.removeValue(forKey: key)
+            didMutate = true
+            if let old = instancedAssetsGPU.removeValue(forKey: key), let texKey = old.sharedTextureKey {
+                releaseSharedInstancedTexture(texKey)
+            }
         }
         for (key, payload) in payloads {
             if let existing = instancedAssetsGPU[key], existing.revision == payload.revision {
                 continue
+            }
+            didMutate = true
+            if let old = instancedAssetsGPU.removeValue(forKey: key), let texKey = old.sharedTextureKey {
+                releaseSharedInstancedTexture(texKey)
             }
             guard payload.vertices.isEmpty == false,
                   payload.indices.isEmpty == false,
@@ -1847,34 +2783,68 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                       label: "EndureAssetV \(key)"
                   ),
                   let ib = makeWindingSwappedIndexBuffer(data: payload.indices, label: "EndureAssetI \(key)") else {
-                instancedAssetsGPU.removeValue(forKey: key)
                 continue
             }
             let texture: MTLTexture?
-            let texBytes: Int
-            if let texData = payload.textureRGBA, let size = payload.textureSize {
-                texture = EndureSharedResources.makeSRGBRGBA8Texture(
+            let sharedTexKey: SharedInstancedTextureKey?
+            let texSortId: UInt32
+            if let texData = payload.textureRGBA, let size = payload.textureSize, size.0 > 0, size.1 > 0 {
+                let dedupKey = SharedInstancedTextureKey.compute(data: texData, width: size.0, height: size.1)
+                if var existing = sharedInstancedTextures[dedupKey] {
+                    existing.refCount += 1
+                    sharedInstancedTextures[dedupKey] = existing
+                    texture = existing.texture
+                    sharedTexKey = dedupKey
+                    texSortId = existing.id
+                } else if let uploaded = EndureSharedResources.makeSRGBRGBA8Texture(
                     device: device,
                     data: texData,
                     width: size.0,
                     height: size.1,
                     label: "EndureAssetTex \(key)"
-                )
-                texBytes = texture != nil ? size.0 * size.1 * 4 : 0
+                ) {
+                    let bytes = size.0 * size.1 * 4
+                    let assignedId = nextSharedInstancedTextureId
+                    nextSharedInstancedTextureId &+= 1
+                    if nextSharedInstancedTextureId == 0 { nextSharedInstancedTextureId = 1 }
+                    sharedInstancedTextures[dedupKey] = SharedInstancedTexture(
+                        id: assignedId,
+                        texture: uploaded,
+                        byteSize: bytes,
+                        refCount: 1
+                    )
+                    texture = uploaded
+                    sharedTexKey = dedupKey
+                    texSortId = assignedId
+                } else {
+                    texture = nil
+                    sharedTexKey = nil
+                    texSortId = 0
+                }
             } else {
                 texture = nil
-                texBytes = 0
+                sharedTexKey = nil
+                texSortId = 0
             }
+            let meshId = nextInstancedAssetMeshId
+            nextInstancedAssetMeshId &+= 1
+            if nextInstancedAssetMeshId == 0 { nextInstancedAssetMeshId = 1 }
             instancedAssetsGPU[key] = InstancedAssetGPU(
+                meshId: meshId,
+                texSortId: texSortId,
                 assetId: key,
                 vertexBuffer: vb,
                 indexBuffer: ib,
                 indexCount: payload.indices.count / MemoryLayout<UInt32>.stride,
                 texture: texture,
+                sharedTextureKey: sharedTexKey,
                 revision: payload.revision,
-                bufferBytes: vb.length + ib.length,
-                textureBytes: texBytes
+                bufferBytes: vb.length + ib.length
             )
+        }
+        if didMutate {
+            instancedAssetRegistryVersion &+= 1
+            if instancedAssetRegistryVersion == 0 { instancedAssetRegistryVersion = 1 }
         }
     }
 
@@ -2492,16 +3462,22 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             propsAndOverlays += a.gpuBytes
             bufferCount += 2
             bufferBytes += a.bufferBytes
-            if a.texture != nil {
-                textureCount += 1
-                textureBytes += a.textureBytes
-            }
+        }
+        for sharedTex in sharedInstancedTextures.values {
+            propsAndOverlays += sharedTex.byteSize
+            textureCount += 1
+            textureBytes += sharedTex.byteSize
         }
         for pool in instancedBatchPools.values {
             let poolBytes = pool.totalBytes
             propsAndOverlays += poolBytes
             bufferCount += pool.bufferCount
             bufferBytes += poolBytes
+        }
+        if let camBuf = tilePropCameraBuffer {
+            propsAndOverlays += camBuf.length
+            bufferCount += 1
+            bufferBytes += camBuf.length
         }
         for r in routeMeshesGPU {
             propsAndOverlays += r.gpuBytes
@@ -2577,6 +3553,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             || waterTilesGPU.isEmpty == false
             || instancedAssetsGPU.isEmpty == false
             || instancedBatchPools.isEmpty == false
+            || tilePropCameraBuffer != nil
             || kitPalettes.isEmpty == false
             || kitModules.isEmpty == false
             || kitTiles.isEmpty == false
@@ -2594,7 +3571,16 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         buildingTilesGPU.removeAll()
         waterTilesGPU.removeAll()
         instancedAssetsGPU.removeAll()
+        instancedAssetRegistryVersion &+= 1
+        if instancedAssetRegistryVersion == 0 { instancedAssetRegistryVersion = 1 }
+        sharedInstancedTextures.removeAll()
         instancedBatchPools.removeAll()
+        buildingTileParsedKeys.removeAll()
+        buildingsSignatureByTileScratch.removeAll()
+        tilePropTotalsScratch.removeAll()
+        tilePropCameraBuffer = nil
+        tilePropCameraBufferCapacityPerRing = 0
+        currentTilePropCameraRingSlot = 0
         instancedRecordsScratch.removeAll()
 
         kitPalettes.removeAll()
@@ -2617,7 +3603,11 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
 
         currentSnapshot = nil
         preparedBuildingDraws.removeAll()
+        preparedTilePropCameras.removeAll()
+        preparedTilePropCameraIndexByKey.removeAll()
+        tilePropCameraIdByKey.removeAll()
         preparedInstancedDraws.removeAll()
+        preparedInstancedShadowDraws.removeAll()
         preparedKitTileDraws.removeAll()
         preparedKitActiveTileKeys.removeAll()
         preparedKitLiftsByTile.removeAll()
