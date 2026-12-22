@@ -98,6 +98,8 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         let texture: MTLTexture?
         let sharedTextureKey: SharedInstancedTextureKey?
         let revision: UInt64
+        /// Horizontal local half-extent `max_i hypot(v.x, v.z)` in metres (Y-up input mesh space).
+        let localRadiusXZ: Float
         let bufferBytes: Int
         var gpuBytes: Int { bufferBytes }
     }
@@ -161,6 +163,8 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         var builtFootprintsSig: Int
         var builtBuildingsSig: Int
         var builtReliefSig: Int
+        var builtLocalRadiusXZ: Float
+        var rejectedByBuildingClearance: Int
         var totalBytes: Int {
             buffer?.length ?? 0
         }
@@ -217,6 +221,12 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         var cachedAssetVersion: UInt64 = 0
         var cachedLod0Asset: InstancedAssetGPU? = nil
         var cachedLod1Asset: InstancedAssetGPU? = nil
+        var suppressedMask: [Bool] = []
+        var suppressedBatchRevision: UInt64 = 0
+        var suppressedFootprintsSig: Int = 0
+        var suppressedBuildingsSig: Int = 0
+        var suppressedLocalRadiusXZ: Float = -1
+        var rejectedByBuildingClearance: Int = 0
 
         func resolveParsedTileKey(batchKey: String) -> TilePropTileKey? {
             if !parsedTileKeyChecked {
@@ -398,6 +408,160 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     static func isLowGroundcoverAssetId(_ assetId: String) -> Bool {
         let lower = assetId.lowercased()
         return lower.contains("grass") || lower.contains("flower") || lower.contains("bush")
+    }
+
+    /// Returns `true` when `assetId` identifies foliage (trees, palms, bushes, shrubs, cacti,
+    /// grass, flowers) that enforces horizontal crown-radius clearance against every building
+    /// footprint (procedural, kit, and archive/landmark). Street furniture (benches, lamps,
+    /// café tables, umbrellas) returns `false` so props placed near building walls stay visible.
+    static func isEndureFoliageAssetId(_ assetId: String) -> Bool {
+        if isEndureTreeAssetId(assetId) || isLowGroundcoverAssetId(assetId) {
+            return true
+        }
+        let lower = assetId.lowercased()
+        return lower.contains("tree")
+            || lower.contains("palm")
+            || lower.contains("bush")
+            || lower.contains("shrub")
+            || lower.contains("cactus")
+            || lower.contains("saguaro")
+            || lower.contains("grass")
+            || lower.contains("flower")
+    }
+
+    /// Computes horizontal local half-extent `max_i hypot(v.x, v.z)` (metres) over a Y-up
+    /// interleaved instanced mesh vertex payload (`pos3` at byte offsets `0, 4, 8`).
+    static func computeVertexHorizontalRadiusXZ(data: Data, stride: Int) -> Float {
+        guard data.isEmpty == false, stride >= 12, data.count % stride == 0 else { return 0 }
+        let count = data.count / stride
+        var maxR2: Float = 0
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            for i in 0..<count {
+                let off = i * stride
+                let px = base.loadUnaligned(fromByteOffset: off, as: Float.self)
+                let pz = base.loadUnaligned(fromByteOffset: off + 8, as: Float.self)
+                if px.isFinite && pz.isFinite {
+                    let r2 = px * px + pz * pz
+                    if r2 > maxR2 { maxR2 = r2 }
+                }
+            }
+        }
+        return sqrt(maxR2)
+    }
+
+    /// Computes the horizontal building-clearance radius in metres for an instanced prop:
+    /// - Foliage (`isEndureFoliageAssetId(assetId)`): `max(0.5, localRadiusXZ * max(|sx|, |sz|))`.
+    /// - Non-foliage street furniture: `0.0` (exact origin-only test; preserves café tables near walls).
+    static func propBuildingClearanceRadiusMeters(assetId: String,
+                                                  localRadiusXZ: Float,
+                                                  scale: SIMD3<Float>) -> Float {
+        guard isEndureFoliageAssetId(assetId) else { return 0 }
+        let horizScale = max(abs(scale.x), abs(scale.z))
+        let safeScale = horizScale.isFinite ? horizScale : 1.0
+        let safeRadius = (localRadiusXZ.isFinite && localRadiusXZ > 0) ? localRadiusXZ : 0
+        return max(0.5, safeRadius * safeScale)
+    }
+
+    /// Precomputed tile-origin Mercator projection & local span envelope for O(1) cross-tile prechecks.
+    struct BuildingSpanBounds {
+        let oNx: Double
+        let oNy: Double
+        let mPerNorm: Double
+        let minX: Float
+        let maxX: Float
+        let minZ: Float
+        let maxZ: Float
+    }
+
+    static func computeBuildingSpanBounds(originLat: Double,
+                                          originLng: Double,
+                                          spans: [EndureBuildingPickSpan]) -> BuildingSpanBounds? {
+        guard spans.isEmpty == false else { return nil }
+        let oLatRad = originLat * .pi / 180.0
+        let oNorm = ImmersiveMapProjection.worldMercator(latitude: oLatRad, longitude: originLng * .pi / 180.0)
+        let mPerNorm = 40_075_016.686 * max(abs(cos(oLatRad)), 1e-6)
+        var minX: Float = .infinity
+        var maxX: Float = -.infinity
+        var minZ: Float = .infinity
+        var maxZ: Float = -.infinity
+        for s in spans {
+            minX = min(minX, min(s.minMeters.x, s.maxMeters.x))
+            maxX = max(maxX, max(s.minMeters.x, s.maxMeters.x))
+            minZ = min(minZ, min(s.minMeters.z, s.maxMeters.z))
+            maxZ = max(maxZ, max(s.minMeters.z, s.maxMeters.z))
+        }
+        guard minX.isFinite, maxX.isFinite, minZ.isFinite, maxZ.isFinite else { return nil }
+        return BuildingSpanBounds(oNx: oNorm.x, oNy: oNorm.y, mPerNorm: mPerNorm, minX: minX, maxX: maxX, minZ: minZ, maxZ: maxZ)
+    }
+
+    static func buildingSpansHitExpanded(instNx: Double,
+                                         instNy: Double,
+                                         crownRM: Float,
+                                         bounds: BuildingSpanBounds,
+                                         spans: [EndureBuildingPickSpan]) -> Bool {
+        var dnx = instNx - bounds.oNx
+        if dnx > 0.5 { dnx -= 1.0 } else if dnx < -0.5 { dnx += 1.0 }
+        let eastM = Float(dnx * bounds.mPerNorm)
+        let northM = Float((bounds.oNy - instNy) * bounds.mPerNorm)
+        let r = max(0, crownRM)
+        if eastM < bounds.minX - r || eastM > bounds.maxX + r ||
+           northM < bounds.minZ - r || northM > bounds.maxZ + r {
+            return false
+        }
+        for s in spans {
+            let minX = min(s.minMeters.x, s.maxMeters.x) - r
+            let maxX = max(s.minMeters.x, s.maxMeters.x) + r
+            let minZ = min(s.minMeters.z, s.maxMeters.z) - r
+            let maxZ = max(s.minMeters.z, s.maxMeters.z) + r
+            if eastM >= minX && eastM <= maxX && northM >= minZ && northM <= maxZ {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Pure building-clearance predicate across archive/landmark footprints and arbitrary
+    /// procedural/kit building span sources (cross-tile, crown-radius expanded for foliage).
+    /// Landmarks (`input.isLandmark == true`) are never suppressed.
+    static func isInstanceSuppressedByBuildingClearance(
+        assetId: String,
+        localRadiusXZ: Float,
+        input: EndureInstanceInput,
+        isStaticTileProp: Bool,
+        flatRenderPan: SIMD2<Double>,
+        renderMapSize: Double,
+        archiveFootprints: ArchiveModelFootprintIndex,
+        buildingSpanSources: [(bounds: BuildingSpanBounds?, spans: [EndureBuildingPickSpan])]
+    ) -> Bool {
+        guard input.isLandmark == false else { return false }
+        let isFoliage = isEndureFoliageAssetId(assetId)
+        let crownRM = propBuildingClearanceRadiusMeters(assetId: assetId, localRadiusXZ: localRadiusXZ, scale: input.scale)
+
+        if archiveFootprints.isEmpty == false && shouldSuppressInstancedProp(
+            latitude: input.latitude,
+            longitude: input.longitude,
+            flatRenderPan: flatRenderPan,
+            renderMapSize: renderMapSize,
+            archiveFootprints: archiveFootprints,
+            crownRadiusMeters: Double(crownRM)
+        ) {
+            return true
+        }
+
+        if (isStaticTileProp || isFoliage) && buildingSpanSources.isEmpty == false {
+            let instNorm = ImmersiveMapProjection.worldMercator(
+                latitude: input.latitude * .pi / 180.0,
+                longitude: input.longitude * .pi / 180.0
+            )
+            for src in buildingSpanSources {
+                if let bounds = src.bounds,
+                   buildingSpansHitExpanded(instNx: instNorm.x, instNy: instNorm.y, crownRM: crownRM, bounds: bounds, spans: src.spans) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     /// Computes G3 selective upstream-tree suppression sets from resident Endure tree prop batches:
@@ -812,21 +976,30 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     /// Most recent procedural building buffer validation error rejected by `syncBuildingTiles`.
     private(set) var lastBuildingBufferError: EndureBuildingBufferError?
 
-    /// Returns true when an instanced prop at `(latitude, longitude)` lies inside any
-    /// active archive model's flat-world 2D footprint/AABB and must be suppressed.
+    /// Returns true when an instanced prop at `(latitude, longitude)` (expanded horizontally by
+    /// `crownRadiusMeters` for foliage) lies inside any active archive model's flat-world 2D footprint/AABB.
     static func shouldSuppressInstancedProp(latitude: Double,
                                             longitude: Double,
                                             flatRenderPan: SIMD2<Double>,
                                             renderMapSize: Double,
-                                            archiveFootprints: ArchiveModelFootprintIndex) -> Bool {
+                                            archiveFootprints: ArchiveModelFootprintIndex,
+                                            crownRadiusMeters: Double = 0.0) -> Bool {
         guard archiveFootprints.isEmpty == false else { return false }
+        let latRad = latitude * .pi / 180.0
         let xy = ImmersiveMapProjection.flatWorldPosition(
-            latitude: latitude * .pi / 180.0,
+            latitude: latRad,
             longitude: longitude * .pi / 180.0,
             flatRenderPan: flatRenderPan,
             renderMapSize: renderMapSize
         )
-        return archiveFootprints.contains(flatWorldXY: xy)
+        let padWorld: Float
+        if crownRadiusMeters > 0.0 {
+            let upm = ImmersiveMapProjection.worldUnitsPerMeter(latitudeRadians: latRad, renderMapSize: renderMapSize)
+            padWorld = Float(crownRadiusMeters * upm)
+        } else {
+            padWorld = 0
+        }
+        return archiveFootprints.contains(flatWorldXY: xy, padWorld: padWorld)
     }
 
     private var buildingTilesGPU: [String: BuildingTileGPU] = [:]
@@ -851,6 +1024,9 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     private(set) var instancedBufferAllocationsTotal: UInt64 = 0
     private(set) var instancedBatchRebuildsTotal: UInt64 = 0
     var sharedInstancedTextureCount: Int { sharedInstancedTextures.count }
+    var rejectedByBuildingClearanceCount: Int {
+        instancedBatchPools.values.reduce(0) { $0 + $1.rejectedByBuildingClearance }
+    }
     var preparedInstancedDrawCount: Int { preparedInstancedDraws.count }
     var preparedInstancedInstanceCount: Int { preparedInstancedDraws.reduce(0) { $0 + $1.instanceCount } }
     var drawnInstancedPropCount: Int { preparedInstancedInstanceCount }
@@ -892,6 +1068,8 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     private var lastSyncedSnapshotVersion: UInt64 = .max
     private var cachedProceduralCoveredTiles: Set<Tile> = []
     private var cachedBuildingsSignatureByTile: [TilePropTileKey: Int] = [:]
+    private var cachedGlobalBuildingsSig: Int = 0
+    private var cachedBuildingSpanSources: [(bounds: BuildingSpanBounds?, spans: [EndureBuildingPickSpan])] = []
     private var cachedBuildingsSigVersion: UInt64 = 0
     private var cachedInstancedEntriesKey: CachedInstancedEntriesKey? = nil
     private var cachedTilePropEntries: [CachedTilePropEntry] = []
@@ -1046,12 +1224,23 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             syncInstancedAssets(snapshot.instancedAssets)
             syncKitResources(snapshot: snapshot)
 
-            // Recompute per-tile building-clearance signatures ONCE per snapshot mutation.
+            // Recompute cross-tile building-clearance span bounds & global signature ONCE per snapshot mutation.
             cachedBuildingsSignatureByTile.removeAll(keepingCapacity: true)
+            cachedBuildingSpanSources.removeAll(keepingCapacity: true)
+            var globalBuildingsSig: Int = 0
             if buildingTileParsedKeys.count > snapshot.buildingTiles.count + 64 {
                 buildingTileParsedKeys.removeAll(keepingCapacity: true)
             }
             for (k, bt) in snapshot.buildingTiles where bt.buildingPickSpans.isEmpty == false {
+                var h = Hasher()
+                h.combine("b")
+                h.combine(k)
+                h.combine(bt.revision)
+                let tileHash = h.finalize()
+                globalBuildingsSig ^= tileHash
+                if let bounds = Self.computeBuildingSpanBounds(originLat: bt.tileLat, originLng: bt.tileLng, spans: bt.buildingPickSpans) {
+                    cachedBuildingSpanSources.append((bounds: bounds, spans: bt.buildingPickSpans))
+                }
                 let parsed: TilePropTileKey?
                 if let cached = buildingTileParsedKeys[k] {
                     parsed = cached
@@ -1061,20 +1250,26 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                     parsed = pt
                 }
                 if let tileKey = parsed {
-                    var h = Hasher()
-                    h.combine(k)
-                    h.combine(bt.revision)
-                    cachedBuildingsSignatureByTile[tileKey, default: 0] ^= h.finalize()
+                    cachedBuildingsSignatureByTile[tileKey, default: 0] ^= tileHash
                 }
             }
             for (k, kt) in kitTiles where kt.buildingPickSpans.isEmpty == false {
-                let tileKey = TilePropTileKey(z: kt.tile.z, x: kt.tile.x, y: kt.tile.y)
                 var h = Hasher()
+                h.combine("k")
                 h.combine(k)
                 h.combine(kt.revision)
-                cachedBuildingsSignatureByTile[tileKey, default: 0] ^= h.finalize()
+                let tileHash = h.finalize()
+                globalBuildingsSig ^= tileHash
+                if let bounds = Self.computeBuildingSpanBounds(originLat: kt.tileLat, originLng: kt.tileLng, spans: kt.buildingPickSpans) {
+                    cachedBuildingSpanSources.append((bounds: bounds, spans: kt.buildingPickSpans))
+                }
+                let tileKey = TilePropTileKey(z: kt.tile.z, x: kt.tile.x, y: kt.tile.y)
+                cachedBuildingsSignatureByTile[tileKey, default: 0] ^= tileHash
             }
-            cachedBuildingsSigVersion &+= 1
+            if globalBuildingsSig != cachedGlobalBuildingsSig {
+                cachedGlobalBuildingsSig = globalBuildingsSig
+                cachedBuildingsSigVersion &+= 1
+            }
         }
 
         // Feed hidden building IDs, procedurally covered tiles (including active kit tiles),
@@ -1694,55 +1889,10 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         }
     }
 
-    private func isSuppressedByTileBuildings(tile: (z: Int, x: Int, y: Int),
-                                             input: EndureInstanceInput,
-                                             snapshot: EndureWorldSnapshot) -> Bool {
-        guard input.isLandmark == false else { return false }
-        let instNorm = ImmersiveMapProjection.worldMercator(
-            latitude: input.latitude * .pi / 180.0,
-            longitude: input.longitude * .pi / 180.0
-        )
-        func hitsSpans(originLat: Double, originLng: Double, spans: [EndureBuildingPickSpan]) -> Bool {
-            guard spans.isEmpty == false else { return false }
-            let oLatRad = originLat * .pi / 180.0
-            let oNorm = ImmersiveMapProjection.worldMercator(latitude: oLatRad, longitude: originLng * .pi / 180.0)
-            let mPerNorm = 40_075_016.686 * max(abs(cos(oLatRad)), 1e-6)
-            var dnx = instNorm.x - oNorm.x
-            if dnx > 0.5 { dnx -= 1.0 } else if dnx < -0.5 { dnx += 1.0 }
-            let eastM = Float(dnx * mPerNorm)
-            let northM = Float((oNorm.y - instNorm.y) * mPerNorm)
-            for s in spans {
-                let minX = min(s.minMeters.x, s.maxMeters.x)
-                let maxX = max(s.minMeters.x, s.maxMeters.x)
-                let minZ = min(s.minMeters.z, s.maxMeters.z)
-                let maxZ = max(s.minMeters.z, s.maxMeters.z)
-                if eastM >= minX && eastM <= maxX && northM >= minZ && northM <= maxZ {
-                    return true
-                }
-            }
-            return false
-        }
-        for (k, bt) in snapshot.buildingTiles where bt.buildingPickSpans.isEmpty == false {
-            if let pt = Self.parseTilePropKey(k), pt.z == tile.z && pt.x == tile.x && pt.y == tile.y {
-                if hitsSpans(originLat: bt.tileLat, originLng: bt.tileLng, spans: bt.buildingPickSpans) {
-                    return true
-                }
-            }
-        }
-        for kt in kitTiles.values where kt.buildingPickSpans.isEmpty == false {
-            if kt.tile.z == tile.z && kt.tile.x == tile.x && kt.tile.y == tile.y {
-                if hitsSpans(originLat: kt.tileLat, originLng: kt.tileLng, spans: kt.buildingPickSpans) {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
     private func buildTilePropStaticBatch(
         batch: EndureInstancedBatchPayload,
+        localRadiusXZ: Float,
         tile: (z: Int, x: Int, y: Int),
-        snapshot: EndureWorldSnapshot,
         flatState: FlatRenderState,
         groundPlacements: [PlaceTile],
         relief: GroundReliefFrame?,
@@ -1764,6 +1914,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         var outQuarters: [TilePropQuarterMeta?] = Array(repeating: nil, count: 4)
         var allRecords: [EndureInstanceRecord] = []
         allRecords.reserveCapacity(partitioned.quarterStarts[4])
+        var rejectedCount = 0
 
         for q in 0..<4 {
             let src = partitioned.quarters[q]
@@ -1776,16 +1927,17 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             var maxScaleY: Float = 0.0
 
             for input in src {
-                if input.isLandmark == false && Self.shouldSuppressInstancedProp(
-                    latitude: input.latitude,
-                    longitude: input.longitude,
+                if Self.isInstanceSuppressedByBuildingClearance(
+                    assetId: batch.assetId,
+                    localRadiusXZ: localRadiusXZ,
+                    input: input,
+                    isStaticTileProp: true,
                     flatRenderPan: flatState.pan,
                     renderMapSize: flatState.renderMapSize,
-                    archiveFootprints: archiveModelFootprints
+                    archiveFootprints: archiveModelFootprints,
+                    buildingSpanSources: cachedBuildingSpanSources
                 ) {
-                    continue
-                }
-                if isSuppressedByTileBuildings(tile: tile, input: input, snapshot: snapshot) {
+                    rejectedCount += 1
                     continue
                 }
 
@@ -1891,7 +2043,9 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             builtBatchRevision: batch.revision,
             builtFootprintsSig: footprintsSig,
             builtBuildingsSig: buildingsSig,
-            builtReliefSig: reliefSig
+            builtReliefSig: reliefSig,
+            builtLocalRadiusXZ: localRadiusXZ,
+            rejectedByBuildingClearance: rejectedCount
         )
     }
 
@@ -1991,22 +2145,24 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                         }
                         continue
                     }
-                    let bSig = cachedBuildingsSignatureByTile[tileKey] ?? 0
+                    let bSig = cachedGlobalBuildingsSig
                     let batchReliefSig = pool.hasRelativeToGround ? reliefSig : 0
+                    let localRadiusXZ = lod0Asset?.localRadiusXZ ?? 0
                     let needsBuild: Bool
                     if let existing = pool.staticTileProp {
                         needsBuild = existing.builtBatchRevision != batch.revision
                             || existing.builtFootprintsSig != footprintsSig
                             || existing.builtBuildingsSig != bSig
                             || existing.builtReliefSig != batchReliefSig
+                            || existing.builtLocalRadiusXZ != localRadiusXZ
                     } else {
                         needsBuild = true
                     }
                     if needsBuild {
                         pool.staticTileProp = buildTilePropStaticBatch(
                             batch: batch,
+                            localRadiusXZ: localRadiusXZ,
                             tile: (z: tileKey.z, x: tileKey.x, y: tileKey.y),
-                            snapshot: snapshot,
                             flatState: flatState,
                             groundPlacements: groundPlacements,
                             relief: relief,
@@ -2019,6 +2175,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                         )
                     }
                     if let st = pool.staticTileProp {
+                        pool.rejectedByBuildingClearance = st.rejectedByBuildingClearance
                         tilePropTotalsScratch[tileKey, default: 0] += st.totalInstances
                         stagedTileProps.append((batch, pool, tileKey, st, lod0Asset, lod1Asset))
                     }
@@ -2249,6 +2406,35 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 guard let asset = (detailLevel >= 1 ? (lod1Asset ?? lod0Asset) : (lod0Asset ?? lod1Asset)) else {
                     continue
                 }
+                let localRadiusXZ = lod0Asset?.localRadiusXZ ?? 0
+                if pool.suppressedBatchRevision != batch.revision
+                    || pool.suppressedFootprintsSig != footprintsSig
+                    || pool.suppressedBuildingsSig != cachedGlobalBuildingsSig
+                    || pool.suppressedLocalRadiusXZ != localRadiusXZ
+                    || pool.suppressedMask.count != batch.instances.count {
+                    pool.suppressedMask.removeAll(keepingCapacity: true)
+                    pool.suppressedMask.reserveCapacity(batch.instances.count)
+                    var rejected = 0
+                    for input in batch.instances {
+                        let sup = Self.isInstanceSuppressedByBuildingClearance(
+                            assetId: batch.assetId,
+                            localRadiusXZ: localRadiusXZ,
+                            input: input,
+                            isStaticTileProp: false,
+                            flatRenderPan: flatState.pan,
+                            renderMapSize: flatState.renderMapSize,
+                            archiveFootprints: archiveModelFootprints,
+                            buildingSpanSources: cachedBuildingSpanSources
+                        )
+                        pool.suppressedMask.append(sup)
+                        if sup { rejected += 1 }
+                    }
+                    pool.suppressedBatchRevision = batch.revision
+                    pool.suppressedFootprintsSig = footprintsSig
+                    pool.suppressedBuildingsSig = cachedGlobalBuildingsSig
+                    pool.suppressedLocalRadiusXZ = localRadiusXZ
+                    pool.rejectedByBuildingClearance = rejected
+                }
 
                 // 2a. Non-tile / landmark zoom prefix-thinning early-out.
                 let share = Self.propDensityShare(maxDrawDistanceMeters: pool.maxDrawDistanceMeters,
@@ -2306,14 +2492,10 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 let windActive = snapshot.environment.windSpeedMps > 0.1
 
                 for idx in 0..<prefixCount {
-                    let input = batch.instances[idx]
-                    if Self.shouldSuppressInstancedProp(latitude: input.latitude,
-                                                        longitude: input.longitude,
-                                                        flatRenderPan: flatState.pan,
-                                                        renderMapSize: flatState.renderMapSize,
-                                                        archiveFootprints: archiveModelFootprints) {
+                    if pool.suppressedMask[idx] {
                         continue
                     }
+                    let input = batch.instances[idx]
                     let overrideUpMeters: Double?
                     if input.relativeToGround {
                         if let relief, relief.isActive, reliefStrength > 0.001, reliefUnits > 0 {
@@ -3209,6 +3391,10 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             let meshId = nextInstancedAssetMeshId
             nextInstancedAssetMeshId &+= 1
             if nextInstancedAssetMeshId == 0 { nextInstancedAssetMeshId = 1 }
+            let localRadiusXZ = Self.computeVertexHorizontalRadiusXZ(
+                data: payload.vertices,
+                stride: MemoryLayout<EndureInstancedVertex>.stride
+            )
             instancedAssetsGPU[key] = InstancedAssetGPU(
                 meshId: meshId,
                 texSortId: texSortId,
@@ -3219,6 +3405,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 texture: texture,
                 sharedTextureKey: sharedTexKey,
                 revision: payload.revision,
+                localRadiusXZ: localRadiusXZ,
                 bufferBytes: vb.length + ib.length
             )
         }

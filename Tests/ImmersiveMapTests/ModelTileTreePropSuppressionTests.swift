@@ -335,4 +335,143 @@ final class ModelTileTreePropSuppressionTests: XCTestCase {
 
         print("TREE_SUPPRESSION_PROOF suppressed_inside_px=\(insideCountSuppressed) preserved_outside_px=\(outsideCountSuppressed) restored_inside_px=\(insideCountRestored) restored_outside_px=\(outsideCountRestored)")
     }
+
+    /// Verifies crown-radius foliage clearance across procedural, kit, and archive/landmark footprints,
+    /// non-tile prop_* batches, non-foliage street furniture preservation, and landmark immunity.
+    func testFoliageCrownRadiusClearanceCoversProceduralKitArchiveNonTileFurnitureAndLandmarks() {
+        let tileCenter = EndureWorldRenderSubsystem.tileCenterGeo(z: 15, x: 5269, y: 12708)
+        let kitCenter = EndureWorldRenderSubsystem.tileCenterGeo(z: 15, x: 5268, y: 12708)
+
+        func geoOffset(originLat: Double, originLng: Double, eastM: Double, northM: Double) -> (lat: Double, lng: Double) {
+            let oLatRad = originLat * .pi / 180.0
+            let oNorm = ImmersiveMapProjection.worldMercator(latitude: oLatRad, longitude: originLng * .pi / 180.0)
+            let mPerNorm = 40_075_016.686 * max(abs(cos(oLatRad)), 1e-6)
+            let nx = oNorm.x + eastM / mPerNorm
+            let ny = oNorm.y - northM / mPerNorm
+            let lat = atan(sinh(.pi * (1.0 - 2.0 * ny))) * 180.0 / .pi
+            let lng = (nx - 0.5) * 360.0
+            return (lat, lng)
+        }
+
+        // Y-up input vertices with horizontal crown radius 4.0 m (`hypot(4, 0) = 4.0` in X/Z plane).
+        let verts: [EndureInstancedVertex] = [
+            EndureInstancedVertex(pos: SIMD3<Float>(0, 0, 0), normal: SIMD3<Float>(0, 1, 0), uv: .zero, windFlex: 0),
+            EndureInstancedVertex(pos: SIMD3<Float>(4, 8, 0), normal: SIMD3<Float>(0, 1, 0), uv: SIMD2<Float>(1, 0), windFlex: 1),
+            EndureInstancedVertex(pos: SIMD3<Float>(0, 8, -4), normal: SIMD3<Float>(0, 1, 0), uv: SIMD2<Float>(0, 1), windFlex: 1),
+        ]
+        let vertData = verts.withUnsafeBytes { Data($0) }
+        let localR = EndureWorldRenderSubsystem.computeVertexHorizontalRadiusXZ(
+            data: vertData,
+            stride: MemoryLayout<EndureInstancedVertex>.stride
+        )
+        XCTAssertEqual(localR, 4.0, accuracy: 1e-5)
+        XCTAssertTrue(EndureWorldRenderSubsystem.isEndureFoliageAssetId("h4bp_tree_oak_m_flat"))
+        XCTAssertTrue(EndureWorldRenderSubsystem.isEndureFoliageAssetId("tp_palm_tall"))
+        XCTAssertTrue(EndureWorldRenderSubsystem.isEndureFoliageAssetId("bush_round"))
+        XCTAssertTrue(EndureWorldRenderSubsystem.isEndureFoliageAssetId("shrub_01"))
+        XCTAssertTrue(EndureWorldRenderSubsystem.isEndureFoliageAssetId("cactus_saguaro"))
+        XCTAssertFalse(EndureWorldRenderSubsystem.isEndureFoliageAssetId("wisl_53_table"))
+        XCTAssertFalse(EndureWorldRenderSubsystem.isEndureFoliageAssetId("bench_wood_01"))
+        XCTAssertEqual(
+            EndureWorldRenderSubsystem.propBuildingClearanceRadiusMeters(assetId: "h4bp_tree_oak_m_flat", localRadiusXZ: localR, scale: SIMD3<Float>(1, 1, 1)),
+            4.0,
+            accuracy: 1e-5
+        )
+        XCTAssertEqual(
+            EndureWorldRenderSubsystem.propBuildingClearanceRadiusMeters(assetId: "wisl_53_table", localRadiusXZ: 1.2, scale: SIMD3<Float>(1, 1, 1)),
+            0.0,
+            accuracy: 1e-6
+        )
+
+        // Procedural building span [-10, +10] east x [-10, +10] north (Y-up: X east, Y up, Z north).
+        let procSpan = EndureBuildingPickSpan(
+            osmId: 1001,
+            seed: 1.0,
+            minMeters: SIMD3<Float>(-10, 0, -10),
+            maxMeters: SIMD3<Float>(10, 20, 10)
+        )
+        let kitSpan = EndureBuildingPickSpan(
+            osmId: 2002,
+            seed: 2.0,
+            minMeters: SIMD3<Float>(-8, 0, -8),
+            maxMeters: SIMD3<Float>(8, 16, 8)
+        )
+        let procBounds = EndureWorldRenderSubsystem.computeBuildingSpanBounds(
+            originLat: tileCenter.lat, originLng: tileCenter.lng, spans: [procSpan]
+        )
+        let kitBounds = EndureWorldRenderSubsystem.computeBuildingSpanBounds(
+            originLat: kitCenter.lat, originLng: kitCenter.lng, spans: [kitSpan]
+        )
+        let procSources: [(bounds: EndureWorldRenderSubsystem.BuildingSpanBounds?, spans: [EndureBuildingPickSpan])] = [(procBounds, [procSpan])]
+        let kitSources: [(bounds: EndureWorldRenderSubsystem.BuildingSpanBounds?, spans: [EndureBuildingPickSpan])] = [(kitBounds, [kitSpan])]
+        let bothSources = procSources + kitSources
+
+        // Archive model / landmark footprint covering [-5, +5] east x [55, 65] north from tileCenter.
+        let renderMapSize = 512.0 * pow(2.0, 15.0)
+        let centerMerc = ImmersiveMapProjection.worldMercator(latitude: tileCenter.lat * .pi / 180.0, longitude: tileCenter.lng * .pi / 180.0)
+        let flatPan = ImmersiveMapProjection.flatPan(fromCenterWorldMercator: centerMerc)
+        let arcSW = geoOffset(originLat: tileCenter.lat, originLng: tileCenter.lng, eastM: -5, northM: 55)
+        let arcNE = geoOffset(originLat: tileCenter.lat, originLng: tileCenter.lng, eastM: 5, northM: 65)
+        let swXY = ImmersiveMapProjection.flatWorldPosition(latitude: arcSW.lat * .pi / 180.0, longitude: arcSW.lng * .pi / 180.0, flatRenderPan: flatPan, renderMapSize: renderMapSize)
+        let neXY = ImmersiveMapProjection.flatWorldPosition(latitude: arcNE.lat * .pi / 180.0, longitude: arcNE.lng * .pi / 180.0, flatRenderPan: flatPan, renderMapSize: renderMapSize)
+        var archiveFootprints = ArchiveModelFootprintIndex.empty
+        archiveFootprints.boxes.append(SIMD4<Float>(min(swXY.x, neXY.x), min(swXY.y, neXY.y), max(swXY.x, neXY.x), max(swXY.y, neXY.y)))
+
+        // 1. Tree with trunk 2.0 m outside procedural building (east = 12.0 m) & crown_r = 4.0 m -> SUPPRESSED!
+        let pos2m = geoOffset(originLat: tileCenter.lat, originLng: tileCenter.lng, eastM: 12.0, northM: 0.0)
+        let tree2m = EndureInstanceInput(id: "t-2m", latitude: pos2m.lat, longitude: pos2m.lng)
+        XCTAssertTrue(EndureWorldRenderSubsystem.isInstanceSuppressedByBuildingClearance(
+            assetId: "h4bp_tree_oak_m_flat", localRadiusXZ: localR, input: tree2m, isStaticTileProp: true,
+            flatRenderPan: flatPan, renderMapSize: renderMapSize, archiveFootprints: .empty, buildingSpanSources: procSources
+        ))
+
+        // 2. Tree with trunk 5.5 m outside procedural building (east = 15.5 m) & crown_r = 4.0 m -> KEPT!
+        let pos55m = geoOffset(originLat: tileCenter.lat, originLng: tileCenter.lng, eastM: 15.5, northM: 0.0)
+        let tree55m = EndureInstanceInput(id: "t-55m", latitude: pos55m.lat, longitude: pos55m.lng)
+        XCTAssertFalse(EndureWorldRenderSubsystem.isInstanceSuppressedByBuildingClearance(
+            assetId: "h4bp_tree_oak_m_flat", localRadiusXZ: localR, input: tree55m, isStaticTileProp: true,
+            flatRenderPan: flatPan, renderMapSize: renderMapSize, archiveFootprints: .empty, buildingSpanSources: procSources
+        ))
+
+        // 3. Tree overlapping kit building span by crown radius (cross-tile) -> SUPPRESSED!
+        let posKit = geoOffset(originLat: kitCenter.lat, originLng: kitCenter.lng, eastM: 10.0, northM: 0.0)
+        let treeKit = EndureInstanceInput(id: "t-kit", latitude: posKit.lat, longitude: posKit.lng)
+        XCTAssertTrue(EndureWorldRenderSubsystem.isInstanceSuppressedByBuildingClearance(
+            assetId: "h4bp_tree_oak_m_flat", localRadiusXZ: localR, input: treeKit, isStaticTileProp: true,
+            flatRenderPan: flatPan, renderMapSize: renderMapSize, archiveFootprints: .empty, buildingSpanSources: kitSources
+        ))
+
+        // 4. Tree overlapping archive model / landmark footprint by crown radius -> SUPPRESSED!
+        let posArc = geoOffset(originLat: tileCenter.lat, originLng: tileCenter.lng, eastM: 7.0, northM: 60.0)
+        let treeArc = EndureInstanceInput(id: "t-arc", latitude: posArc.lat, longitude: posArc.lng)
+        XCTAssertTrue(EndureWorldRenderSubsystem.isInstanceSuppressedByBuildingClearance(
+            assetId: "h4bp_tree_oak_m_flat", localRadiusXZ: localR, input: treeArc, isStaticTileProp: true,
+            flatRenderPan: flatPan, renderMapSize: renderMapSize, archiveFootprints: archiveFootprints, buildingSpanSources: []
+        ))
+
+        // 5. Non-tile prop_* tree batch overlapping procedural building -> SUPPRESSED!
+        XCTAssertTrue(EndureWorldRenderSubsystem.isInstanceSuppressedByBuildingClearance(
+            assetId: "h4bp_tree_oak_m_flat", localRadiusXZ: localR, input: tree2m, isStaticTileProp: false,
+            flatRenderPan: flatPan, renderMapSize: renderMapSize, archiveFootprints: .empty, buildingSpanSources: bothSources
+        ))
+
+        // 6. Café table (wisl_53_table, non-foliage) 0.7 m from building wall -> NOT SUPPRESSED!
+        let posTable = geoOffset(originLat: tileCenter.lat, originLng: tileCenter.lng, eastM: 10.7, northM: 0.0)
+        let cafeTable = EndureInstanceInput(id: "tbl", latitude: posTable.lat, longitude: posTable.lng)
+        XCTAssertFalse(EndureWorldRenderSubsystem.isInstanceSuppressedByBuildingClearance(
+            assetId: "wisl_53_table", localRadiusXZ: 1.2, input: cafeTable, isStaticTileProp: true,
+            flatRenderPan: flatPan, renderMapSize: renderMapSize, archiveFootprints: archiveFootprints, buildingSpanSources: bothSources
+        ))
+        XCTAssertFalse(EndureWorldRenderSubsystem.isInstanceSuppressedByBuildingClearance(
+            assetId: "wisl_53_table", localRadiusXZ: 1.2, input: cafeTable, isStaticTileProp: false,
+            flatRenderPan: flatPan, renderMapSize: renderMapSize, archiveFootprints: archiveFootprints, buildingSpanSources: bothSources
+        ))
+
+        // 7. Landmark (`isLandmark == true`) -> NEVER SUPPRESSED!
+        let landmark = EndureInstanceInput(id: "lmk", latitude: tileCenter.lat, longitude: tileCenter.lng, isLandmark: true)
+        XCTAssertFalse(EndureWorldRenderSubsystem.isInstanceSuppressedByBuildingClearance(
+            assetId: "h4bp_tree_oak_m_flat", localRadiusXZ: localR, input: landmark, isStaticTileProp: true,
+            flatRenderPan: flatPan, renderMapSize: renderMapSize, archiveFootprints: archiveFootprints, buildingSpanSources: bothSources
+        ))
+    }
 }

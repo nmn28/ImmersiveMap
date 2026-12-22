@@ -215,9 +215,14 @@ struct ArchiveModelFootprintIndex: Equatable, Sendable {
     }
 
     func contains(flatWorldXY point: SIMD2<Float>) -> Bool {
+        contains(flatWorldXY: point, padWorld: 0)
+    }
+
+    func contains(flatWorldXY point: SIMD2<Float>, padWorld: Float) -> Bool {
+        let pad = max(0, padWorld)
         for box in boxes {
-            if point.x >= box.x && point.x <= box.z &&
-               point.y >= box.y && point.y <= box.w {
+            if point.x >= box.x - pad && point.x <= box.z + pad &&
+               point.y >= box.y - pad && point.y <= box.w + pad {
                 return true
             }
         }
