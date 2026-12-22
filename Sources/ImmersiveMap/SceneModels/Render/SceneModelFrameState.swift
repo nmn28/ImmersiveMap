@@ -237,6 +237,123 @@ struct ArchiveModelFootprintIndex: Equatable, Sendable {
     }
 }
 
+/// Normalized Web Mercator `[0, 1]` 2D clearance box around a sparse Endure tree placement.
+struct EndureTreeFootprint: Equatable, Sendable {
+    let minX: Double
+    let minY: Double
+    let maxX: Double
+    let maxY: Double
+
+    @inline(__always)
+    func contains(nx: Double, ny: Double) -> Bool {
+        nx >= minX && nx <= maxX && ny >= minY && ny <= maxY
+    }
+
+    @inline(__always)
+    func overlaps(minX rectMinX: Double, minY rectMinY: Double, maxX rectMaxX: Double, maxY rectMaxY: Double) -> Bool {
+        maxX >= rectMinX && minX <= rectMaxX && maxY >= rectMinY && minY <= rectMaxY
+    }
+}
+
+/// G3 Selective Upstream-Tree Suppression state published by `EndureWorldRenderSubsystem`
+/// BEFORE `TreeRenderSubsystem` updates:
+/// - Uncovered `z15` tiles (`0` Endure trees): nothing suppressed.
+/// - Sparse `z15` tiles (`1..29` Endure trees): `8.0 m` normalized Mercator clearance boxes applied on `z >= 15`.
+/// - Dense CHM-covered `z15` tiles (`>= 30` Endure trees): O(1) whole-tile suppression on `z >= 15` (`z14` untouched).
+struct EndureTreeSuppressionState: Equatable, Sendable {
+    static let empty = EndureTreeSuppressionState()
+    static let minimumZoom: Int = 15
+
+    var version: UInt64 = 0
+    var coveredZ15Tiles: Set<Tile> = []
+    var sparseFootprints: [EndureTreeFootprint] = []
+
+    /// O(1) check whether upstream basemap trees in `tile` are wholly suppressed by a dense CHM-covered z15 tile.
+    /// Always returns `false` for `tile.z < 15` so `z14` overview forests stay intact.
+    func isTileCovered(_ tile: Tile) -> Bool {
+        guard tile.z >= Self.minimumZoom, tile.x >= 0, tile.y >= 0, coveredZ15Tiles.isEmpty == false else {
+            return false
+        }
+        let shift = tile.z - 15
+        guard shift < 31 else { return false }
+        return coveredZ15Tiles.contains(Tile(x: tile.x >> shift, y: tile.y >> shift, z: 15))
+    }
+
+    /// Filters a tile's `TreeInstance` buffer against G3 Endure tree suppression using a 16x16 tile-local
+    /// spatial grid. Returns `nil` when zero trees are suppressed (fast path: draw original buffer).
+    func filterTrees(
+        _ trees: UnsafeBufferPointer<TreeInstance>,
+        tile: Tile,
+        quarterStarts: [Int]
+    ) -> (trees: [TreeInstance], quarterStarts: [Int])? {
+        guard tile.z >= Self.minimumZoom, trees.isEmpty == false, tile.z <= 24, tile.x >= 0, tile.y >= 0 else {
+            return nil
+        }
+        if isTileCovered(tile) {
+            let emptyStarts = quarterStarts.count == TileQuarters.count + 1
+                ? Array(repeating: 0, count: TileQuarters.count + 1)
+                : []
+            return ([], emptyStarts)
+        }
+        guard sparseFootprints.isEmpty == false else { return nil }
+
+        let tilesPerAxis = Double(1 << tile.z)
+        let tileMinX = Double(tile.x) / tilesPerAxis
+        let tileMaxX = Double(tile.x + 1) / tilesPerAxis
+        let tileMinY = Double(tile.y) / tilesPerAxis
+        let tileMaxY = Double(tile.y + 1) / tilesPerAxis
+
+        var overlapping: [EndureTreeFootprint] = []
+        for fp in sparseFootprints where fp.overlaps(minX: tileMinX, minY: tileMinY, maxX: tileMaxX, maxY: tileMaxY) {
+            overlapping.append(fp)
+        }
+        guard overlapping.isEmpty == false else { return nil }
+
+        // 16x16 tile-local spatial grid for O(1) lookup per upstream tree.
+        let gridDim = 16
+        var grid = Array(repeating: [Int](), count: gridDim * gridDim)
+        let invTileSpan = tilesPerAxis
+        for (fpIdx, fp) in overlapping.enumerated() {
+            let cMinX = max(0, min(gridDim - 1, Int(floor((fp.minX - tileMinX) * invTileSpan * Double(gridDim)))))
+            let cMaxX = max(0, min(gridDim - 1, Int(floor((fp.maxX - tileMinX) * invTileSpan * Double(gridDim)))))
+            let cMinY = max(0, min(gridDim - 1, Int(floor((fp.minY - tileMinY) * invTileSpan * Double(gridDim)))))
+            let cMaxY = max(0, min(gridDim - 1, Int(floor((fp.maxY - tileMinY) * invTileSpan * Double(gridDim)))))
+            for cy in cMinY...cMaxY {
+                let row = cy * gridDim
+                for cx in cMinX...cMaxX {
+                    grid[row + cx].append(fpIdx)
+                }
+            }
+        }
+
+        let isSuppressed: (SIMD2<Float>) -> Bool = { pos in
+            let nx = (Double(tile.x) + Double(pos.x) / 4096.0) / tilesPerAxis
+            let ny = (Double(tile.y) + 1.0 - Double(pos.y) / 4096.0) / tilesPerAxis
+            let cx = max(0, min(gridDim - 1, Int(floor((nx - tileMinX) * invTileSpan * Double(gridDim)))))
+            let cy = max(0, min(gridDim - 1, Int(floor((ny - tileMinY) * invTileSpan * Double(gridDim)))))
+            let cell = grid[cy * gridDim + cx]
+            for fpIdx in cell {
+                if overlapping[fpIdx].contains(nx: nx, ny: ny) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        // Fast check: avoid allocating a filtered buffer if zero trees collide.
+        var anySuppressed = false
+        for tree in trees {
+            if isSuppressed(tree.position) {
+                anySuppressed = true
+                break
+            }
+        }
+        guard anySuppressed else { return nil }
+
+        return TreeBuildingClearance.clear(trees, quarterStarts: quarterStarts, covered: isSuppressed)
+    }
+}
+
 struct SceneModelFrameState {
     static let empty = SceneModelFrameState(hasActiveAnimations: false,
                                             hasShadowCasters: false,
@@ -275,6 +392,9 @@ struct SceneModelFrameState {
     /// Flat-world 2D footprints/AABBs of all active archive models on this frame,
     /// used to suppress overlapping built-in trees and Endure instanced props.
     var archiveModelFootprints: ArchiveModelFootprintIndex = .empty
+    /// G3 selective upstream-tree suppression populated by `EndureWorldRenderSubsystem`
+    /// BEFORE `TreeRenderSubsystem` updates (version-cached; 0 per-frame rebuild churn).
+    var endureTreeSuppression: EndureTreeSuppressionState = .empty
 }
 
 extension SceneModelFrameState: FrameState {

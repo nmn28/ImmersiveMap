@@ -2643,19 +2643,19 @@ final class EndureWorldTests: XCTestCase {
         XCTAssertEqual(subsystem.preparedInstancedDrawCount, 0)
         XCTAssertEqual(subsystem.instancedBufferAllocationsTotal, 0)
 
-        // At z=16.0 (share = 2^(16.0-18.2) ≈ 0.2176 -> ceil(10 * 0.2176) = 3 priority instances),
+        // At z=16.0 (share = 2^(16.0-18.4) ≈ 0.1895 -> ceil(10 * 0.1895) = 2 priority instances),
         // near tile builds its static quarter buffer ONCE (1 allocation); far tile early-outs.
         subsystem.update(frameContext: makeContext(zoom: 16.0, frameIndex: 2))
         XCTAssertEqual(subsystem.preparedInstancedDrawCount, 1)
-        XCTAssertEqual(subsystem.preparedInstancedInstanceCount, 3)
+        XCTAssertEqual(subsystem.preparedInstancedInstanceCount, 2)
         let allocsAfterBuild = subsystem.instancedBufferAllocationsTotal
         let rebuildsAfterBuild = subsystem.instancedBatchRebuildsTotal
         XCTAssertEqual(allocsAfterBuild, 2, "Each of the 2 uploaded tile batches allocates 1 static quarter buffer ONCE")
         XCTAssertEqual(rebuildsAfterBuild, 2, "Each of the 2 uploaded tile batches builds ONCE")
 
-        // Zoom to 18.2 (100% density = 10 instances) and render 10 steady-state frames -> ZERO additional allocations or rebuilds!
+        // Zoom to 18.4 (100% density = 10 instances) and render 10 steady-state frames -> ZERO additional allocations or rebuilds!
         for f in UInt64(3)...UInt64(15) {
-            subsystem.update(frameContext: makeContext(zoom: 18.2, frameIndex: f))
+            subsystem.update(frameContext: makeContext(zoom: 18.4, frameIndex: f))
             XCTAssertEqual(subsystem.preparedInstancedDrawCount, 1, "Only near tile draws (1 draw call); far tile early-outs")
             XCTAssertEqual(subsystem.preparedInstancedInstanceCount, 10)
         }
@@ -2667,28 +2667,28 @@ final class EndureWorldTests: XCTestCase {
 
     func testStep2BUpstreamTreeQuarterRunsShareLodDedupAndZeroRebuilds() throws {
         XCTAssertEqual(EndureWorldRenderSubsystem.tilePropMinimumZoom, 14.0)
-        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropFullDensityZoom, 18.2)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropFullDensityZoom, 18.4)
         XCTAssertEqual(EndureWorldRenderSubsystem.tilePropNearDetailZoom, 16.5)
         XCTAssertEqual(EndureWorldRenderSubsystem.tilePropMaximumPerTile, 4000)
 
         XCTAssertEqual(EndureWorldRenderSubsystem.tilePropDensityShare(maxDrawDistanceMeters: 250, zoom: 13.99), 0.0)
         let share159 = EndureWorldRenderSubsystem.tilePropDensityShare(maxDrawDistanceMeters: 250, zoom: 15.9)
         let share161 = EndureWorldRenderSubsystem.tilePropDensityShare(maxDrawDistanceMeters: 250, zoom: 16.1)
-        let share162 = EndureWorldRenderSubsystem.tilePropDensityShare(maxDrawDistanceMeters: 250, zoom: 16.2)
-        let share172 = EndureWorldRenderSubsystem.tilePropDensityShare(maxDrawDistanceMeters: 250, zoom: 17.2)
-        let share182 = EndureWorldRenderSubsystem.tilePropDensityShare(maxDrawDistanceMeters: 250, zoom: 18.2)
-        XCTAssertEqual(share159, Float(pow(2.0, 15.9 - 18.2)), accuracy: 1e-5)
-        XCTAssertEqual(share161, Float(pow(2.0, 16.1 - 18.2)), accuracy: 1e-5)
-        XCTAssertEqual(share162, 0.25, accuracy: 1e-5)
-        XCTAssertEqual(share172, 0.5, accuracy: 1e-5)
-        XCTAssertEqual(share182, 1.0, accuracy: 1e-5)
+        let share164 = EndureWorldRenderSubsystem.tilePropDensityShare(maxDrawDistanceMeters: 250, zoom: 16.4)
+        let share174 = EndureWorldRenderSubsystem.tilePropDensityShare(maxDrawDistanceMeters: 250, zoom: 17.4)
+        let share184 = EndureWorldRenderSubsystem.tilePropDensityShare(maxDrawDistanceMeters: 250, zoom: 18.4)
+        XCTAssertEqual(share159, Float(pow(2.0, 15.9 - 18.4)), accuracy: 1e-5)
+        XCTAssertEqual(share161, Float(pow(2.0, 16.1 - 18.4)), accuracy: 1e-5)
+        XCTAssertEqual(share164, 0.25, accuracy: 1e-5)
+        XCTAssertEqual(share174, 0.5, accuracy: 1e-5)
+        XCTAssertEqual(share184, 1.0, accuracy: 1e-5)
         XCTAssertGreaterThan(share161, share159)
         XCTAssertLessThan(share161 - share159, 0.12)
 
         XCTAssertEqual(EndureWorldRenderSubsystem.tilePropDetailLevel(zoom: 16.49), 1)
         XCTAssertEqual(EndureWorldRenderSubsystem.tilePropDetailLevel(zoom: 16.5), 0)
-        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDrawnCount(quarterLen: 100, share: share162), 25)
-        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDrawnCount(quarterLen: 100, share: share172), 50)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDrawnCount(quarterLen: 100, share: share164), 25)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDrawnCount(quarterLen: 100, share: share174), 50)
         XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDrawnCount(quarterLen: 100, share: 0.001), 1)
         XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDrawnCount(quarterLen: 0, share: 1.0), 0)
 
@@ -2887,25 +2887,71 @@ final class EndureWorldTests: XCTestCase {
         XCTAssertLessThan(drawn164, 80)
         XCTAssertEqual(subsystem.drawnInstancedTriangleCount, drawn164)
 
-        // z16.6 -> detail 0 (4 tris/instance), still thinned below fullDensityZoom (18.2)
+        // z16.6 -> detail 0 (4 tris/instance), still thinned below fullDensityZoom (18.4)
         subsystem.update(frameContext: makeCtx(lat: center.lat, lng: center.lng, zoom: 16.6, frameIndex: 4))
         let drawn166 = subsystem.drawnInstancedPropCount
         XCTAssertGreaterThan(drawn166, drawn164)
         XCTAssertLessThan(drawn166, 80)
         XCTAssertEqual(subsystem.drawnInstancedTriangleCount, drawn166 * 4)
 
-        // z18.2 -> detail 0 (4 tris/instance) at 100% density
-        subsystem.update(frameContext: makeCtx(lat: center.lat, lng: center.lng, zoom: 18.2, frameIndex: 5))
-        let drawn182 = subsystem.drawnInstancedPropCount
-        XCTAssertEqual(drawn182, 80)
-        XCTAssertEqual(subsystem.drawnInstancedTriangleCount, drawn182 * 4)
+        // z18.4 -> detail 0 (4 tris/instance) at 100% density
+        let ctx184 = makeCtx(lat: center.lat, lng: center.lng, zoom: 18.4, frameIndex: 5)
+        subsystem.update(frameContext: ctx184)
+        let drawn184 = subsystem.drawnInstancedPropCount
+        XCTAssertEqual(drawn184, 80)
+        XCTAssertEqual(subsystem.drawnInstancedTriangleCount, drawn184 * 4)
+
+        // Static tile props must NEVER mark hasMovingShadowCasters = true on a static camera,
+        // and must use _lod1 (1 tri/instance) for shadow passes even when world pass uses d0 (4 tris/instance)!
+        func makeCtxWithShadows(lat: Double, lng: Double, zoom: Double, frameIndex: UInt64) -> FrameContext {
+            let base = makeCtx(lat: lat, lng: lng, zoom: zoom, frameIndex: frameIndex)
+            let wideShadowPV = Matrix.scaleMatrix(sx: 1e-6, sy: 1e-6, sz: 1e-6)
+            let shadowState = ShadowFrameState(
+                lightProjectionView: wideShadowPV,
+                farLightProjectionView: wideShadowPV,
+                shadowUniform: ShadowUniform.disabled,
+                mapResolution: 2048
+            )
+            return FrameContext(
+                frameIndex: frameIndex,
+                time: base.time,
+                deltaTime: base.deltaTime,
+                drawSize: base.drawSize,
+                viewport: base.viewport,
+                cameraMatrices: base.cameraMatrices,
+                cameraEye: base.cameraUniform.eye,
+                commandBuffer: nil,
+                services: base.services,
+                planningZoom: zoom,
+                resolvedPresentation: base.resolvedPresentation,
+                visibleContent: base.visibleContent,
+                shadowFrameState: shadowState,
+                diagnostics: base.diagnostics
+            )
+        }
+        let sCtx1 = makeCtxWithShadows(lat: center.lat, lng: center.lng, zoom: 18.4, frameIndex: 20)
+        subsystem.update(frameContext: sCtx1)
+        let sm1 = sCtx1.state[SceneModelFrameState.self]
+        XCTAssertTrue(sm1.hasShadowCasters)
+        XCTAssertFalse(sm1.hasMovingShadowCasters, "Static tile props must NOT invalidate shadow-map reuse")
+        XCTAssertNotNil(sm1.endureShadowSignature)
+        XCTAssertEqual(subsystem.drawnInstancedTriangleCount, 80 * 4, "World pass at z18.4 uses d0 (4 tris/inst)")
+        XCTAssertEqual(subsystem.preparedInstancedNearShadowTriangleCount, 80, "Near shadow cascade uses _lod1 (1 tri/inst)")
+        XCTAssertEqual(subsystem.preparedInstancedFarShadowTriangleCount, 0, "Static tile props never cast FarShadowCasters")
+
+        let sCtx2 = makeCtxWithShadows(lat: center.lat, lng: center.lng, zoom: 18.4, frameIndex: 21)
+        subsystem.update(frameContext: sCtx2)
+        let sm2 = sCtx2.state[SceneModelFrameState.self]
+        XCTAssertFalse(sm2.hasMovingShadowCasters)
+        XCTAssertEqual(sm1.endureShadowSignature, sm2.endureShadowSignature,
+                       "Static camera + static tile props must produce identical endureShadowSignature across frames")
 
         // Pan across 5 frames -> ZERO rebuilds!
         for step in 0..<5 {
             subsystem.update(frameContext: makeCtx(
                 lat: center.lat + Double(step) * 1e-5,
                 lng: center.lng + Double(step) * 1e-5,
-                zoom: 18.2,
+                zoom: 18.4,
                 frameIndex: UInt64(6 + step)
             ))
         }
@@ -2936,5 +2982,141 @@ final class EndureWorldTests: XCTestCase {
         let farMax = SIMD3<Float>(900, 40, 15)
         XCTAssertFalse(EndureWorldRenderSubsystem.tileAABBWithinXYDistance(eyeLocal: SIMD3<Float>(0, 0, 50), aabbMin: farMin, aabbMax: farMax, maxDrawDistanceMeters: 600))
         XCTAssertTrue(EndureWorldRenderSubsystem.tileAABBWithinXYDistance(eyeLocal: SIMD3<Float>(200, 0, 50), aabbMin: farMin, aabbMax: farMax, maxDrawDistanceMeters: 600))
+    }
+
+    func testG2PerQuarterDistanceAwareLODThresholdsAndAABBDistance() {
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropFullDetailZoom, 17.5)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterLod0MaxDistanceMeters, 180.0)
+
+        // z < 16.5 -> always d1
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDetailLevel(zoom: 14.0, quarterDistMeters: 0.0), 1)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDetailLevel(zoom: 16.49, quarterDistMeters: 10.0), 1)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDetailLevel(zoom: 16.49, quarterDistMeters: 500.0), 1)
+
+        // 16.5 <= z < 17.5 -> d0 for <= 180 m center distance, d1 for > 180 m
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDetailLevel(zoom: 16.5, quarterDistMeters: 0.0), 0)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDetailLevel(zoom: 17.0, quarterDistMeters: 120.0), 0)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDetailLevel(zoom: 17.0, quarterDistMeters: 180.0), 0)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDetailLevel(zoom: 17.0, quarterDistMeters: 180.01), 1)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDetailLevel(zoom: 17.49, quarterDistMeters: 250.0), 1)
+
+        // z >= 17.5 -> always d0 out to full draw distance
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDetailLevel(zoom: 17.5, quarterDistMeters: 0.0), 0)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDetailLevel(zoom: 17.5, quarterDistMeters: 500.0), 0)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDetailLevel(zoom: 18.5, quarterDistMeters: 600.0), 0)
+
+        XCTAssertEqual(EndureWorldRenderSubsystem.tileAABBXYDistance(
+            eyeLocal: SIMD3<Float>(0, 0, 50),
+            aabbMin: SIMD3<Float>(-10, -10, 0),
+            aabbMax: SIMD3<Float>(10, 10, 15)
+        ), 0.0, accuracy: 1e-4)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tileAABBXYDistance(
+            eyeLocal: SIMD3<Float>(0, 0, 50),
+            aabbMin: SIMD3<Float>(180, 0, 0),
+            aabbMax: SIMD3<Float>(220, 40, 15)
+        ), 180.0, accuracy: 1e-4)
+        // Quarter spanning [0..486, 0..486]: closest point is 0 m, center is (243, 243) -> ~343.65 m (> 180 m -> d1 at z17).
+        XCTAssertEqual(EndureWorldRenderSubsystem.tileAABBXYDistance(
+            eyeLocal: SIMD3<Float>(0, 0, 50),
+            aabbMin: SIMD3<Float>(0, 0, 0),
+            aabbMax: SIMD3<Float>(486, 486, 15)
+        ), 0.0, accuracy: 1e-4)
+        let centerDist = EndureWorldRenderSubsystem.tileAABBCenterXYDistance(
+            eyeLocal: SIMD3<Float>(0, 0, 50),
+            aabbMin: SIMD3<Float>(0, 0, 0),
+            aabbMax: SIMD3<Float>(486, 486, 15)
+        )
+        XCTAssertEqual(centerDist, hypot(Float(243.0), Float(243.0)), accuracy: 1e-3)
+        XCTAssertEqual(EndureWorldRenderSubsystem.tilePropQuarterDetailLevel(zoom: 17.0, quarterDistMeters: Double(centerDist)), 1)
+
+        // Fix C1 low-groundcover shadow skip filter.
+        XCTAssertTrue(EndureWorldRenderSubsystem.isLowGroundcoverAssetId("bush_01"))
+        XCTAssertTrue(EndureWorldRenderSubsystem.isLowGroundcoverAssetId("h4bp_bush_m_flat"))
+        XCTAssertTrue(EndureWorldRenderSubsystem.isLowGroundcoverAssetId("itc1_Bush_01"))
+        XCTAssertTrue(EndureWorldRenderSubsystem.isLowGroundcoverAssetId("h4bp_grass_s_flat"))
+        XCTAssertTrue(EndureWorldRenderSubsystem.isLowGroundcoverAssetId("h4bp_flowers_01"))
+        XCTAssertFalse(EndureWorldRenderSubsystem.isLowGroundcoverAssetId("tree_oak"))
+        XCTAssertFalse(EndureWorldRenderSubsystem.isLowGroundcoverAssetId("h4bp_tree_oak_m_flat"))
+        XCTAssertFalse(EndureWorldRenderSubsystem.isLowGroundcoverAssetId("tp_tree_pine_l"))
+        XCTAssertFalse(EndureWorldRenderSubsystem.isLowGroundcoverAssetId("bench_park"))
+        XCTAssertFalse(EndureWorldRenderSubsystem.isLowGroundcoverAssetId("lamp_street"))
+        XCTAssertFalse(EndureWorldRenderSubsystem.isLowGroundcoverAssetId("table_picnic"))
+    }
+
+    func testG3SelectiveUpstreamTreeSuppressionUncoveredSparseAndCHMCovered() {
+        XCTAssertTrue(EndureWorldRenderSubsystem.isEndureTreeAssetId("tree_oak"))
+        XCTAssertTrue(EndureWorldRenderSubsystem.isEndureTreeAssetId("h4bp_tree_oak_m_flat"))
+        XCTAssertTrue(EndureWorldRenderSubsystem.isEndureTreeAssetId("tp_tree_pine_l"))
+        XCTAssertFalse(EndureWorldRenderSubsystem.isEndureTreeAssetId("h4bp_bush_boxwood"))
+        XCTAssertFalse(EndureWorldRenderSubsystem.isEndureTreeAssetId("grass_tuft_a"))
+        XCTAssertFalse(EndureWorldRenderSubsystem.isEndureTreeAssetId("flower_bed"))
+        XCTAssertFalse(EndureWorldRenderSubsystem.isEndureTreeAssetId("bench_park"))
+        XCTAssertFalse(EndureWorldRenderSubsystem.isEndureTreeAssetId("table_picnic"))
+        XCTAssertFalse(EndureWorldRenderSubsystem.isEndureTreeAssetId("chair_cafe"))
+        XCTAssertFalse(EndureWorldRenderSubsystem.isEndureTreeAssetId("umbrella_patio"))
+        XCTAssertFalse(EndureWorldRenderSubsystem.isEndureTreeAssetId("playground_slide"))
+
+        func tilePointGeo(z: Int, x: Int, y: Int, tx: Double, ty: Double) -> (lng: Double, lat: Double) {
+            let n = Double(1 << z)
+            let nx = (Double(x) + tx / 4096.0) / n
+            let ny = (Double(y) + 1.0 - ty / 4096.0) / n
+            let lng = ImmersiveMapProjection.longitude(fromNormalizedWorldX: nx) * 180.0 / .pi
+            let lat = ImmersiveMapProjection.latitude(fromNormalizedWorldY: ny) * 180.0 / .pi
+            return (lng, lat)
+        }
+
+        let pSparse1 = tilePointGeo(z: 15, x: 5268, y: 12708, tx: 2048.0, ty: 2048.0)
+        let pSparse2 = tilePointGeo(z: 15, x: 5268, y: 12708, tx: 3000.0, ty: 3000.0)
+        let sparseBatch = [
+            EndureInstanceInput(latitude: pSparse1.lat, longitude: pSparse1.lng),
+            EndureInstanceInput(latitude: pSparse2.lat, longitude: pSparse2.lng),
+        ]
+        let chmBatch: [EndureInstanceInput] = (0..<35).map { i in
+            let p = tilePointGeo(z: 15, x: 5269, y: 12708, tx: 500.0 + Double(i) * 80.0, ty: 1500.0)
+            return EndureInstanceInput(latitude: p.lat, longitude: p.lng)
+        }
+
+        let (coveredZ15, sparseFps) = EndureWorldRenderSubsystem.buildEndureTreeSuppression(
+            treeBatches: [sparseBatch, chmBatch]
+        )
+        XCTAssertTrue(coveredZ15.contains(Tile(x: 5269, y: 12708, z: 15)))
+        XCTAssertFalse(coveredZ15.contains(Tile(x: 5268, y: 12708, z: 15)))
+        XCTAssertFalse(coveredZ15.contains(Tile(x: 5267, y: 12710, z: 15)))
+        XCTAssertEqual(sparseFps.count, 2)
+
+        let suppression = EndureTreeSuppressionState(
+            version: 1,
+            coveredZ15Tiles: coveredZ15,
+            sparseFootprints: sparseFps
+        )
+        let upstreamTrees = [
+            TreeInstance(position: SIMD2<Float>(2048, 2048), height: 15, rotation: 0.1, tint: 0.5),
+            TreeInstance(position: SIMD2<Float>(2064, 2048), height: 15, rotation: 0.2, tint: 0.5),
+            TreeInstance(position: SIMD2<Float>(2500, 2048), height: 15, rotation: 0.3, tint: 0.5),
+        ]
+        let qstarts = [0, 0, 1, 1, 3]
+
+        upstreamTrees.withUnsafeBufferPointer { buf in
+            // Case 1: Uncovered tile (Rancho San Antonio, 0 Endure trees) -> 0 upstream trees suppressed!
+            XCTAssertNil(suppression.filterTrees(buf, tile: Tile(x: 5267, y: 12710, z: 15), quarterStarts: qstarts))
+
+            // Case 2: Sparse tile (2 Endure trees) -> only colliding trees within 8 m suppressed!
+            let sparseResult = suppression.filterTrees(buf, tile: Tile(x: 5268, y: 12708, z: 15), quarterStarts: qstarts)
+            XCTAssertNotNil(sparseResult)
+            XCTAssertEqual(sparseResult?.trees.count, 1)
+            XCTAssertEqual(sparseResult?.trees.first?.position.x, 2500)
+            // Untouched at z14!
+            XCTAssertNil(suppression.filterTrees(buf, tile: Tile(x: 2634, y: 6354, z: 14), quarterStarts: qstarts))
+
+            // Case 3: CHM-covered z15 tile (SA, >= 30 Endure trees) -> suppressed at z >= 15, untouched at z14!
+            XCTAssertTrue(suppression.isTileCovered(Tile(x: 5269, y: 12708, z: 15)))
+            XCTAssertTrue(suppression.isTileCovered(Tile(x: 5269 * 2, y: 12708 * 2, z: 16)))
+            XCTAssertFalse(suppression.isTileCovered(Tile(x: 2634, y: 6354, z: 14)))
+            let chmZ15 = suppression.filterTrees(buf, tile: Tile(x: 5269, y: 12708, z: 15), quarterStarts: qstarts)
+            XCTAssertEqual(chmZ15?.trees.count, 0)
+            let chmZ16 = suppression.filterTrees(buf, tile: Tile(x: 5269 * 2, y: 12708 * 2, z: 16), quarterStarts: qstarts)
+            XCTAssertEqual(chmZ16?.trees.count, 0)
+            XCTAssertNil(suppression.filterTrees(buf, tile: Tile(x: 2634, y: 6354, z: 14), quarterStarts: qstarts))
+        }
     }
 }

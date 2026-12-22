@@ -35,9 +35,19 @@ final class TreeRenderSubsystem: RenderSubsystem {
     private var riseSeconds: TimeInterval
     private var rise = ExtrusionRise<VisibleTile>()
     private var items: [TreeDrawer.Item] = []
+    private struct EndureTreeFilterEntry {
+        weak var tile: MetalTile?
+        let suppressionVersion: UInt64
+        let sourceBufferId: ObjectIdentifier
+        let sourceOffset: Int
+        let trees: TreeBuildingClearance.Trees?
+    }
+
     private var suppressionFootprints: ArchiveModelFootprintIndex = .empty
     private var level = 0
     private let buildingClearance = TreeBuildingClearance()
+    private var endureTreeFilterCache: [ObjectIdentifier: EndureTreeFilterEntry] = [:]
+    private var endureTreeFilterVersion: UInt64 = 0
 
     init(modelStore: TreeModelStore,
          pipeline: TreePipeline,
@@ -78,15 +88,39 @@ final class TreeRenderSubsystem: RenderSubsystem {
         let share = Float(min(1, pow(2.0, zoom - settings.fullDensityZoom)))
         level = zoom >= settings.nearDetailZoom ? 0 : 1
 
-        // Archive model footprints populated earlier this frame by ModelTileRenderSubsystem.
-        suppressionFootprints = frameContext.state[SceneModelFrameState.self].archiveModelFootprints
+        // Archive model footprints and G3 Endure tree suppression populated earlier this frame.
+        let sceneModelState = frameContext.state[SceneModelFrameState.self]
+        suppressionFootprints = sceneModelState.archiveModelFootprints
+        let endureTreeSuppression = sceneModelState.endureTreeSuppression
+        if endureTreeSuppression.version != endureTreeFilterVersion {
+            endureTreeFilterCache.removeAll(keepingCapacity: true)
+            endureTreeFilterVersion = endureTreeSuppression.version
+        }
         let roofs = frameContext.state[BuildingFrameState.self].roofs
         items.removeAll(keepingCapacity: true)
         for (index, placement) in placements.enumerated() {
             guard let key = drawnKeys[index] else { continue }
             let scale = rise.heightScale(of: key, time: time)
             guard scale > 0 else { continue }
-            guard let trees = buildingClearance.trees(of: placement.metalTile, off: roofs) else { continue }
+            // G3 O(1) fast path: skip whole z >= 15 tile covered by dense Endure CHM trees (`>= 30` trees).
+            if endureTreeSuppression.isTileCovered(placement.metalTile.tile) {
+                continue
+            }
+            guard let cleared = buildingClearance.trees(of: placement.metalTile, off: roofs) else { continue }
+            let trees: TreeBuildingClearance.Trees
+            if placement.metalTile.tile.z >= EndureTreeSuppressionState.minimumZoom
+                && endureTreeSuppression.sparseFootprints.isEmpty == false {
+                guard let filtered = filterTreesAgainstEndureSparse(
+                    tile: placement.metalTile,
+                    source: cleared,
+                    suppression: endureTreeSuppression
+                ) else {
+                    continue
+                }
+                trees = filtered
+            } else {
+                trees = cleared
+            }
             let ranges = TreeDrawer.Item.instanceRanges(count: trees.instances.count,
                                                         starts: trees.quarterStarts,
                                                         quarters: placement.quarters,
@@ -97,6 +131,58 @@ final class TreeRenderSubsystem: RenderSubsystem {
                                          instances: trees.instances, instanceRanges: ranges, riseScale: scale))
         }
         frameContext.state[ExtrusionRiseFrameState.self].isRising = frameContext.state[ExtrusionRiseFrameState.self].isRising || rise.isAnimating
+    }
+
+    private func filterTreesAgainstEndureSparse(
+        tile: MetalTile,
+        source: TreeBuildingClearance.Trees,
+        suppression: EndureTreeSuppressionState
+    ) -> TreeBuildingClearance.Trees? {
+        let tileObjId = ObjectIdentifier(tile)
+        let sourceBufId = ObjectIdentifier(source.instances.buffer)
+        if let entry = endureTreeFilterCache[tileObjId],
+           entry.tile === tile,
+           entry.suppressionVersion == suppression.version,
+           entry.sourceBufferId == sourceBufId,
+           entry.sourceOffset == source.instances.offset {
+            return entry.trees
+        }
+        let raw = UnsafeBufferPointer(
+            start: (source.instances.buffer.contents() + source.instances.offset)
+                .assumingMemoryBound(to: TreeInstance.self),
+            count: source.instances.count
+        )
+        let result: TreeBuildingClearance.Trees?
+        if let kept = suppression.filterTrees(raw, tile: tile.tile, quarterStarts: source.quarterStarts) {
+            if kept.trees.isEmpty {
+                result = nil
+            } else if let buffer = source.instances.buffer.device.makeBuffer(
+                bytes: kept.trees,
+                length: kept.trees.count * MemoryLayout<TreeInstance>.stride,
+                options: .storageModeShared
+            ) {
+                buffer.label = "Trees \(tile.tile.z)/\(tile.tile.x)/\(tile.tile.y) off Endure trees"
+                result = TreeBuildingClearance.Trees(
+                    instances: TileBufferView(buffer: buffer, offset: 0, count: kept.trees.count),
+                    quarterStarts: kept.quarterStarts
+                )
+            } else {
+                result = source
+            }
+        } else {
+            result = source
+        }
+        endureTreeFilterCache[tileObjId] = EndureTreeFilterEntry(
+            tile: tile,
+            suppressionVersion: suppression.version,
+            sourceBufferId: sourceBufId,
+            sourceOffset: source.instances.offset,
+            trees: result
+        )
+        if endureTreeFilterCache.count > 64 {
+            endureTreeFilterCache = endureTreeFilterCache.filter { $0.value.tile != nil }
+        }
+        return result
     }
 
     /// Whether two squares share ground: one of them holds the other, in

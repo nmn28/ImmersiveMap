@@ -366,6 +366,8 @@ private final class EndureControllerStateBox: @unchecked Sendable {
     private var continuousRenderingEnabled: Bool = false
     private var revisionCounter: UInt64 = 0
     private var snapshotVersion: UInt64 = 0
+    private var cachedSnapshot: EndureWorldSnapshot?
+    private var cachedSnapshotVersion: UInt64 = .max
     private var reportedGpuBytes: Int = 0
     private var reportedGpuStats: EndureGpuStats = .zero
     private var modelArchiveReplacedOsmIds: Set<UInt64> = []
@@ -612,6 +614,8 @@ private final class EndureControllerStateBox: @unchecked Sendable {
         let count = contents.modules.count
         lock.withLock {
             immKitPacks[packName] = LoadedImmKitPack(contents: contents, data: data)
+            cachedSnapshot = nil
+            cachedSnapshotVersion = .max
         }
         return count
     }
@@ -651,6 +655,8 @@ private final class EndureControllerStateBox: @unchecked Sendable {
     func unloadKitPackImmKit(packName: String) {
         lock.withLock {
             _ = immKitPacks.removeValue(forKey: packName)
+            cachedSnapshot = nil
+            cachedSnapshotVersion = .max
         }
     }
 
@@ -689,6 +695,7 @@ private final class EndureControllerStateBox: @unchecked Sendable {
     func markKitModulesGpuResident(_ uploaded: [(key: String, revision: UInt64)]) {
         guard uploaded.isEmpty == false else { return }
         lock.withLock {
+            var changed = false
             for item in uploaded {
                 if let current = kitModules[item.key], current.revision == item.revision {
                     kitModules[item.key] = EndureKitModulePayload(
@@ -697,7 +704,12 @@ private final class EndureControllerStateBox: @unchecked Sendable {
                         geometry: .gpuResident,
                         revision: current.revision
                     )
+                    changed = true
                 }
+            }
+            if changed {
+                cachedSnapshot = nil
+                cachedSnapshotVersion = .max
             }
         }
     }
@@ -709,10 +721,16 @@ private final class EndureControllerStateBox: @unchecked Sendable {
     func evictKitModules(_ evicted: [(key: String, revision: UInt64)]) {
         guard evicted.isEmpty == false else { return }
         lock.withLock {
+            var changed = false
             for item in evicted {
                 if let current = kitModules[item.key], current.revision == item.revision {
                     kitModules.removeValue(forKey: item.key)
+                    changed = true
                 }
+            }
+            if changed {
+                cachedSnapshot = nil
+                cachedSnapshotVersion = .max
             }
         }
     }
@@ -921,8 +939,11 @@ private final class EndureControllerStateBox: @unchecked Sendable {
 
     func makeSnapshot() -> EndureWorldSnapshot {
         lock.withLock {
+            if let cached = cachedSnapshot, cachedSnapshotVersion == snapshotVersion {
+                return cached
+            }
             let cpuPackBytes = immKitPacks.values.reduce(UInt64(0)) { $0 &+ UInt64($1.data.count) }
-            return EndureWorldSnapshot(
+            let snap = EndureWorldSnapshot(
                 environment: environment,
                 weather: weather,
                 textures: textures,
@@ -948,6 +969,9 @@ private final class EndureControllerStateBox: @unchecked Sendable {
                 isContinuousRenderingRequested: continuousRenderingEnabled,
                 version: snapshotVersion
             )
+            cachedSnapshot = snap
+            cachedSnapshotVersion = snapshotVersion
+            return snap
         }
     }
 
