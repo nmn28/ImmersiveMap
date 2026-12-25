@@ -7,13 +7,22 @@ import Metal
 /// textures for all Endure 3D World Subsystems. Built once per sample count by
 /// `SharedRenderResources` off the main thread.
 struct EndureSharedResources: SharedGPUResources {
+    let pixelFormat: MTLPixelFormat
     let buildingPipeline: MTLRenderPipelineState
+    let buildingDayPipeline: MTLRenderPipelineState
+    let buildingNightPipeline: MTLRenderPipelineState
+    let buildingReflPipeline: MTLRenderPipelineState
+    let buildingDayReflPipeline: MTLRenderPipelineState
+    let buildingNightReflPipeline: MTLRenderPipelineState
     let buildingShadowPipeline: MTLRenderPipelineState
     let contactPipeline: MTLRenderPipelineState
     let instancedPipeline: MTLRenderPipelineState
+    let instancedReflPipeline: MTLRenderPipelineState
     let instancedShadowPipeline: MTLRenderPipelineState
     let kitTilePipeline: MTLRenderPipelineState
     let kitTileNightPipeline: MTLRenderPipelineState
+    let kitTileReflPipeline: MTLRenderPipelineState
+    let kitTileNightReflPipeline: MTLRenderPipelineState
     let kitTileShadowPipeline: MTLRenderPipelineState
     let waterPipeline: MTLRenderPipelineState
     let precipPipeline: MTLRenderPipelineState
@@ -23,18 +32,26 @@ struct EndureSharedResources: SharedGPUResources {
     let volumePipeline: MTLRenderPipelineState
     let rasterOverlayPipeline: MTLRenderPipelineState
     let userLocationPipeline: MTLRenderPipelineState
+    let postSsaoPipeline: MTLRenderPipelineState
+    let postBloomBlurPipeline: MTLRenderPipelineState
+    let postBloomCompositePipeline: MTLRenderPipelineState
+    let lightsPipeline: MTLRenderPipelineState
 
     /// Scene depth write + raises `TileSourceStencilPriority.surfaceMaskBit` (0x80)
     /// so horizon haze & flat roads respect Endure procedural buildings & kits.
     let surfaceMaskState: MTLDepthStencilState
     /// Depth test (`.lessEqual`), no depth write: contact rings, water, routes, volumes, weather.
     let depthReadOnlyState: MTLDepthStencilState
-    /// Depth test & write, no stencil: shadow caster passes.
+    /// Depth test & write, no stencil: shadow caster & planar reflection passes.
     let shadowDepthState: MTLDepthStencilState
 
     /// 1x1 white RGBA fallback texture bound when a custom palette, facade atlas,
     /// or prop texture has not been uploaded yet.
     let fallbackWhiteTexture: MTLTexture
+    /// 1x1 opaque black RGBA fallback texture bound to bloom aux when bloom is off.
+    let fallbackBlackTexture: MTLTexture
+    /// 1x1 transparent black RGBA fallback texture bound to water reflection when inactive.
+    let fallbackTransparentTexture: MTLTexture
     /// 1x1 neutral facade atlas fallback (opaque warm gray wall, alpha = 0 = non-glass).
     let fallbackFacadeTexture: MTLTexture
     /// 1x1 white sRGB fallback texture bound when a kit palette has not been uploaded yet.
@@ -96,6 +113,19 @@ struct EndureSharedResources: SharedGPUResources {
             return desc
         }
 
+        func makeReflectionDescriptor(vertex: String,
+                                      fragment: String,
+                                      vertexDescriptor: MTLVertexDescriptor?) -> MTLRenderPipelineDescriptor {
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = library.makeFunction(name: vertex)
+            desc.fragmentFunction = library.makeFunction(name: fragment)
+            desc.vertexDescriptor = vertexDescriptor
+            desc.rasterSampleCount = 1
+            desc.colorAttachments[0].pixelFormat = pixelFormat
+            desc.depthAttachmentPixelFormat = .depth32Float
+            return desc
+        }
+
         let buildingVD = EndureVertexDescriptors.building()
         let instancedVD = EndureVertexDescriptors.instanced()
         let kitTileVD = EndureVertexDescriptors.kitTile()
@@ -105,12 +135,35 @@ struct EndureSharedResources: SharedGPUResources {
         let cloudDomeVD = EndureVertexDescriptors.cloudDome()
         let rasterOverlayVD = EndureVertexDescriptors.rasterOverlay()
         let lightningVD = EndureVertexDescriptors.lightning()
+        let lightInstVD = EndureVertexDescriptors.lightInstance()
 
         let buildingPipeline = try! device.makeRenderPipelineState(
             descriptor: makeWorldDescriptor(vertex: "endure_buildings_vs_main",
                                             fragment: "endure_buildings_fs_main",
                                             vertexDescriptor: buildingVD,
                                             blending: false))
+        let buildingDayPipeline = try! device.makeRenderPipelineState(
+            descriptor: makeWorldDescriptor(vertex: "endure_buildings_vs_main",
+                                            fragment: "endure_buildings_day_fs_main",
+                                            vertexDescriptor: buildingVD,
+                                            blending: false))
+        let buildingNightPipeline = try! device.makeRenderPipelineState(
+            descriptor: makeWorldDescriptor(vertex: "endure_buildings_vs_main",
+                                            fragment: "endure_buildings_night_fs_main",
+                                            vertexDescriptor: buildingVD,
+                                            blending: false))
+        let buildingReflPipeline = try! device.makeRenderPipelineState(
+            descriptor: makeReflectionDescriptor(vertex: "endure_buildings_vs_main",
+                                                 fragment: "endure_buildings_fs_main",
+                                                 vertexDescriptor: buildingVD))
+        let buildingDayReflPipeline = try! device.makeRenderPipelineState(
+            descriptor: makeReflectionDescriptor(vertex: "endure_buildings_vs_main",
+                                                 fragment: "endure_buildings_day_fs_main",
+                                                 vertexDescriptor: buildingVD))
+        let buildingNightReflPipeline = try! device.makeRenderPipelineState(
+            descriptor: makeReflectionDescriptor(vertex: "endure_buildings_vs_main",
+                                                 fragment: "endure_buildings_night_fs_main",
+                                                 vertexDescriptor: buildingVD))
         let buildingShadowPipeline = try! device.makeRenderPipelineState(
             descriptor: makeShadowDescriptor(vertex: "endure_buildings_vs_shadow",
                                              vertexDescriptor: buildingVD))
@@ -124,6 +177,10 @@ struct EndureSharedResources: SharedGPUResources {
                                             fragment: "endure_kits_fs_main",
                                             vertexDescriptor: instancedVD,
                                             blending: false))
+        let instancedReflPipeline = try! device.makeRenderPipelineState(
+            descriptor: makeReflectionDescriptor(vertex: "endure_kits_vs_main",
+                                                 fragment: "endure_kits_fs_main",
+                                                 vertexDescriptor: instancedVD))
         let instancedShadowPipeline = try! device.makeRenderPipelineState(
             descriptor: makeShadowDescriptor(vertex: "endure_kits_vs_shadow",
                                              vertexDescriptor: instancedVD))
@@ -137,6 +194,14 @@ struct EndureSharedResources: SharedGPUResources {
                                             fragment: "endure_kit_tiles_night_fs_main",
                                             vertexDescriptor: kitTileVD,
                                             blending: false))
+        let kitTileReflPipeline = try! device.makeRenderPipelineState(
+            descriptor: makeReflectionDescriptor(vertex: "endure_kit_tiles_vs_main",
+                                                 fragment: "endure_kit_tiles_fs_main",
+                                                 vertexDescriptor: kitTileVD))
+        let kitTileNightReflPipeline = try! device.makeRenderPipelineState(
+            descriptor: makeReflectionDescriptor(vertex: "endure_kit_tiles_vs_main",
+                                                 fragment: "endure_kit_tiles_night_fs_main",
+                                                 vertexDescriptor: kitTileVD))
         let kitTileShadowPipeline = try! device.makeRenderPipelineState(
             descriptor: makeShadowDescriptor(vertex: "endure_kit_tiles_vs_shadow",
                                              vertexDescriptor: kitTileVD))
@@ -182,6 +247,51 @@ struct EndureSharedResources: SharedGPUResources {
                                             vertexDescriptor: nil,
                                             blending: true))
 
+        // Post-processing pipelines (`endure_post.metal`: SSAO multiply, separable bloom blur, bloom composite)
+        let ssaoDesc = MTLRenderPipelineDescriptor()
+        ssaoDesc.vertexFunction = library.makeFunction(name: "endure_post_vs_fullscreen")
+        ssaoDesc.fragmentFunction = library.makeFunction(name: "endure_post_fs_ssao")
+        ssaoDesc.rasterSampleCount = 1
+        ssaoDesc.colorAttachments[0].pixelFormat = pixelFormat
+        ssaoDesc.colorAttachments[0].isBlendingEnabled = true
+        ssaoDesc.colorAttachments[0].rgbBlendOperation = .add
+        ssaoDesc.colorAttachments[0].alphaBlendOperation = .add
+        ssaoDesc.colorAttachments[0].sourceRGBBlendFactor = .destinationColor
+        ssaoDesc.colorAttachments[0].destinationRGBBlendFactor = .zero
+        ssaoDesc.colorAttachments[0].sourceAlphaBlendFactor = .zero
+        ssaoDesc.colorAttachments[0].destinationAlphaBlendFactor = .one
+        let postSsaoPipeline = try! device.makeRenderPipelineState(descriptor: ssaoDesc)
+
+        let bloomBlurDesc = MTLRenderPipelineDescriptor()
+        bloomBlurDesc.vertexFunction = library.makeFunction(name: "endure_post_vs_fullscreen")
+        bloomBlurDesc.fragmentFunction = library.makeFunction(name: "endure_post_fs_bloom_blur")
+        bloomBlurDesc.rasterSampleCount = 1
+        bloomBlurDesc.colorAttachments[0].pixelFormat = .rgba8Unorm
+        let postBloomBlurPipeline = try! device.makeRenderPipelineState(descriptor: bloomBlurDesc)
+
+        let bloomCompDesc = MTLRenderPipelineDescriptor()
+        bloomCompDesc.vertexFunction = library.makeFunction(name: "endure_post_vs_fullscreen")
+        bloomCompDesc.fragmentFunction = library.makeFunction(name: "endure_post_fs_bloom_composite")
+        bloomCompDesc.rasterSampleCount = 1
+        bloomCompDesc.colorAttachments[0].pixelFormat = pixelFormat
+        let postBloomCompositePipeline = try! device.makeRenderPipelineState(descriptor: bloomCompDesc)
+
+        // Night lamp light pools (`endure_lights.metal`, additive blend onto resolved scene color)
+        let lightsDesc = MTLRenderPipelineDescriptor()
+        lightsDesc.vertexFunction = library.makeFunction(name: "endure_lights_vs_main")
+        lightsDesc.fragmentFunction = library.makeFunction(name: "endure_lights_fs_main")
+        lightsDesc.vertexDescriptor = lightInstVD
+        lightsDesc.rasterSampleCount = 1
+        lightsDesc.colorAttachments[0].pixelFormat = pixelFormat
+        lightsDesc.colorAttachments[0].isBlendingEnabled = true
+        lightsDesc.colorAttachments[0].rgbBlendOperation = .add
+        lightsDesc.colorAttachments[0].alphaBlendOperation = .add
+        lightsDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        lightsDesc.colorAttachments[0].destinationRGBBlendFactor = .one
+        lightsDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        lightsDesc.colorAttachments[0].destinationAlphaBlendFactor = .one
+        let lightsPipeline = try! device.makeRenderPipelineState(descriptor: lightsDesc)
+
         // Depth-stencil states matching world pass & shadow passes.
         let surfaceMaskDesc = CommonDepthStates.sceneDescriptor()
         surfaceMaskDesc.frontFaceStencil = TilePriorityDepthStates.surfaceMaskWriteStencil(compare: .always)
@@ -191,6 +301,8 @@ struct EndureSharedResources: SharedGPUResources {
         let shadowDepthState = device.makeDepthStencilState(descriptor: CommonDepthStates.sceneDescriptor())!
 
         let fallbackWhiteTexture = makeSolidRGBA8Texture(device: device, rgba: [255, 255, 255, 255], label: "EndureFallbackWhite")
+        let fallbackBlackTexture = makeSolidRGBA8Texture(device: device, rgba: [0, 0, 0, 255], label: "EndureFallbackBlack")
+        let fallbackTransparentTexture = makeSolidRGBA8Texture(device: device, rgba: [0, 0, 0, 0], label: "EndureFallbackTransparent")
         let fallbackFacadeTexture = makeSRGBRGBA8Texture(device: device,
                                                          data: Data([200, 196, 188, 0]),
                                                          width: 1,
@@ -214,13 +326,22 @@ struct EndureSharedResources: SharedGPUResources {
         let rasterQuadVB = makeRasterQuadBuffer(device: device)
 
         return EndureSharedResources(
+            pixelFormat: pixelFormat,
             buildingPipeline: buildingPipeline,
+            buildingDayPipeline: buildingDayPipeline,
+            buildingNightPipeline: buildingNightPipeline,
+            buildingReflPipeline: buildingReflPipeline,
+            buildingDayReflPipeline: buildingDayReflPipeline,
+            buildingNightReflPipeline: buildingNightReflPipeline,
             buildingShadowPipeline: buildingShadowPipeline,
             contactPipeline: contactPipeline,
             instancedPipeline: instancedPipeline,
+            instancedReflPipeline: instancedReflPipeline,
             instancedShadowPipeline: instancedShadowPipeline,
             kitTilePipeline: kitTilePipeline,
             kitTileNightPipeline: kitTileNightPipeline,
+            kitTileReflPipeline: kitTileReflPipeline,
+            kitTileNightReflPipeline: kitTileNightReflPipeline,
             kitTileShadowPipeline: kitTileShadowPipeline,
             waterPipeline: waterPipeline,
             precipPipeline: precipPipeline,
@@ -230,10 +351,16 @@ struct EndureSharedResources: SharedGPUResources {
             volumePipeline: volumePipeline,
             rasterOverlayPipeline: rasterOverlayPipeline,
             userLocationPipeline: userLocationPipeline,
+            postSsaoPipeline: postSsaoPipeline,
+            postBloomBlurPipeline: postBloomBlurPipeline,
+            postBloomCompositePipeline: postBloomCompositePipeline,
+            lightsPipeline: lightsPipeline,
             surfaceMaskState: surfaceMaskState,
             depthReadOnlyState: depthReadOnlyState,
             shadowDepthState: shadowDepthState,
             fallbackWhiteTexture: fallbackWhiteTexture,
+            fallbackBlackTexture: fallbackBlackTexture,
+            fallbackTransparentTexture: fallbackTransparentTexture,
             fallbackFacadeTexture: fallbackFacadeTexture,
             fallbackKitPaletteTexture: fallbackKitPaletteTexture,
             fallbackReliefTexture: fallbackReliefTexture,

@@ -41,6 +41,9 @@ final class RenderFramePassEncoder {
                                        target: target,
                                        renderGraph: renderGraph)
 
+        let endureHooks = frameContext.state[EndureFrameHooksState.self]
+        endureHooks.encodeBeforeWorld?(commandBuffer)
+
         let signposter = MapSignposts.render
         for passNode in passNodes {
             guard let descriptor = passNode.descriptorProvider.makeRenderPassDescriptor(frameContext: frameContext,
@@ -71,6 +74,24 @@ final class RenderFramePassEncoder {
             frameContext.diagnostics.recordMetalPass(passNode.name,
                                                      duration: CACurrentMediaTime() - passStart)
             signposter.endInterval("encodePass", passSignpostState)
+
+            if passNode.name == .world,
+               endureHooks.wantsPostProcessing,
+               let encodePost = endureHooks.encodePostProcessing,
+               let sceneColor = attachments.currentPostProcessingInputTexture {
+                let destTexture: MTLTexture
+                if settings.postProcessing.fxaaEnabled,
+                   let postOut = attachments.ensureEndurePostOutputTexture(drawSize: frameContext.drawSize,
+                                                                           pixelFormat: target.texture.pixelFormat) {
+                    destTexture = postOut
+                } else {
+                    destTexture = target.texture
+                }
+                encodePost(commandBuffer,
+                           sceneColor,
+                           frameContext.state[SceneDepthFrameState.self].texture,
+                           destTexture)
+            }
         }
 
         return target

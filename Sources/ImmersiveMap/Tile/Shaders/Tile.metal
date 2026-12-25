@@ -159,6 +159,8 @@ struct VertexOut {
     float2 widthAxis [[function_constant(kTileCoverageFields)]];
     // The point's place in the terrain texture, for the slopes' shading.
     float2 reliefUV [[function_constant(kTileGroundReliefShade)]];
+    // Major-road night avenue emissive factor (0 = minor/non-road, >0 = motorway..tertiary).
+    half roadNightEmissive [[flat, function_constant(kTileRoadRibbons)]];
     // No near cut: the depth is the projection's, so the hardware clips
     // at the near plane. The one distance cuts a road ribbon invisible
     // this frame whole.
@@ -177,6 +179,7 @@ struct FragmentIn {
     float deferredEdgePx [[flat, function_constant(kTileCoverageFields)]];
     float2 widthAxis [[function_constant(kTileCoverageFields)]];
     float2 reliefUV [[function_constant(kTileGroundReliefShade)]];
+    half roadNightEmissive [[flat, function_constant(kTileRoadRibbons)]];
 };
 
 vertex VertexOut tileVertexShader(VertexIn vertexIn [[stage_in]],
@@ -347,6 +350,17 @@ vertex VertexOut tileVertexShader(VertexIn vertexIn [[stage_in]],
         out.color = tileStyleColor(styles, palette, vertexIn.styleIndex);
         out.color.a *= tileStyleFade(styleZoomFades[vertexIn.styleIndex], overviewFade);
         out.color.a *= half(tilePointWidthRampAlpha(lineStyles[vertexIn.styleIndex], overviewFade.cameraZoom));
+        // Major road night avenue glow (MIT License, Copyright (c) 2026 Tiltshift contributors,
+        // reference: road branch in src/gl/shaders.ts). Fixed BasemapColor::Road indices:
+        // motorway=72, trunk=75, primary=78, secondary=81, tertiary=84.
+        uint palIdx = styles[vertexIn.styleIndex].paletteIndex;
+        half roadGlow = 0.0h;
+        if (palIdx == 72u) { roadGlow = 1.0h; }
+        else if (palIdx == 75u) { roadGlow = 0.85h; }
+        else if (palIdx == 78u) { roadGlow = 0.72h; }
+        else if (palIdx == 81u) { roadGlow = 0.45h; }
+        else if (palIdx == 84u) { roadGlow = 0.25h; }
+        out.roadNightEmissive = roadGlow;
         // A road that is invisible this frame is cut whole, so it writes no
         // rank over the roads under it.
         if (out.color.a <= 0.0h) {
@@ -528,6 +542,12 @@ fragment half4 tileRoadFragmentShader(FragmentIn in [[stage_in]],
                                       depth2d_array<float> shadowMap [[texture(0), function_constant(kSamplesShadowCascades)]],
                                       texture2d<half> groundShadowMask [[texture(1), function_constant(kGroundShadowMaskEnabled)]]) {
     half4 color = tileRoadFragmentColor(in, alphaScale, shadow, lineDash, lineStyles, shadowMap, groundShadowMask);
+    // Nighttime major-road emissive avenue glow (carried via groundFog.startSoftness.w = nightFactor).
+    half roadEmissive = clamp(half(groundFog.startSoftness.w), 0.0h, 1.0h) * in.roadNightEmissive;
+    if (roadEmissive > 0.001h) {
+        half3 avenueGlow = half3(0.68h, 0.44h, 0.21h);
+        color.rgb = mix(color.rgb, max(color.rgb, avenueGlow), roadEmissive * 0.65h);
+    }
     color.rgb = applyGroundFog(color.rgb, in.worldPos, groundFog);
     return color;
 }

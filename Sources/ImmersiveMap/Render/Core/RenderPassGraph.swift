@@ -230,9 +230,10 @@ final class RenderPassGraph {
               attachments: FrameAttachmentStore,
               target: FrameRenderTarget,
               renderGraph: RenderGraph) -> [RenderPassNode] {
-        // A label layer that reads the world's depth (the road names under
-        // the buildings) keeps it past the world pass, on those frames only.
-        let keepsSceneDepth = frameContext.state[SceneDepthFrameState.self].isRequestedForLabels
+        // A label layer or Endure post-processing (SSAO / night lamp lights)
+        // that reads the world's depth keeps it past the world pass, on those frames only.
+        let endureHooks = frameContext.state[EndureFrameHooksState.self]
+        let keepsSceneDepth = (frameContext.state[SceneDepthFrameState.self].isRequestedForLabels || endureHooks.wantsSceneDepth)
             && attachments.supportsSceneDepth
         let depthTexture = attachments.ensureDepthTexture(drawSize: frameContext.drawSize,
                                                           keptForLabels: keepsSceneDepth)
@@ -291,8 +292,10 @@ final class RenderPassGraph {
         let overlayLayers = layerPlan.filter(Self.isOverlayLayer)
         let outputPlan = RenderFrameOutputPlanner.plan(
             fxaaEnabled: settings.postProcessing.fxaaEnabled,
+            endurePostEnabled: endureHooks.wantsPostProcessing,
             renderSampleCount: attachments.sampleCount
         )
+        attachments.setEndurePostOutputActive(endureHooks.wantsPostProcessing && settings.postProcessing.fxaaEnabled)
 
         nodes.append(RenderPassNode(name: .world,
                                     descriptorProvider: WorldDescriptorProvider(clearColor: clearColor,

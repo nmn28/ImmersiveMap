@@ -53,3 +53,16 @@ struct SceneDepthFrameState: FrameState {
     /// far plane, farther than anything real.
     var texture: MTLTexture?
 }
+
+/// Per-frame hooks published by `EndureWorldRenderSubsystem` during `update`
+/// so `RenderPassGraph` and `RenderFramePassEncoder` can schedule gated
+/// pre-world planar water reflections, scene-depth retention, and post-world
+/// SSAO / lamp light pools / night emissive bloom without hard-coupling `Render`
+/// to Endure internals.
+struct EndureFrameHooksState: FrameState {
+    var nightFactor: Float = 0
+    var wantsPostProcessing: Bool = false
+    var wantsSceneDepth: Bool = false
+    var encodeBeforeWorld: ((MTLCommandBuffer) -> Void)?
+    var encodePostProcessing: ((MTLCommandBuffer, MTLTexture, MTLTexture?, MTLTexture) -> Void)?
+}

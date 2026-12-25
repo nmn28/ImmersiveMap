@@ -204,7 +204,7 @@ final class RenderFrameEngine {
                                                               settings: settings,
                                                               debugOverlayControls: debugOverlayControls,
                                                               postProcessingInputTextureProvider: { [attachments] in
-                                                                  attachments.currentPostProcessingInputTexture
+                                                                  attachments.currentFXAAInputTexture
                                                               },
                                                               shadowMapTextureProvider: { [attachments] in
                                                                   attachments.currentShadowMapTexture

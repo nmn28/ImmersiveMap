@@ -75,7 +75,9 @@ struct GroundFogUniform {
                         onGroundRelief: Bool = false,
                         datumMetres: Float = 0,
                         mountainousness: Float = 0,
-                        forBuildings: Bool = false) -> GroundFogUniform {
+                        forBuildings: Bool = false,
+                        nightFactor: Float = 0) -> GroundFogUniform {
+        let clampedNight = min(max(nightFactor, 0), 1)
         let sky = settings.scene.fog
         var air = Air(fog: settings.scene.groundFog, sky: sky, zoom: zoom, onGroundRelief: onGroundRelief)
         if let mountainFog = settings.scene.mountainGroundFog, mountainousness > 0 {
@@ -92,6 +94,11 @@ struct GroundFogUniform {
               maximumOpacity > 0,
               worldUnitsPerMeter > 0,
               worldUnitsPerMeter.isFinite else {
+            if renderSurfaceMode == .flat && clampedNight > 0.001 {
+                var u = GroundFogUniform.disabled
+                u.startSoftness.w = clampedNight
+                return u
+            }
             return .disabled
         }
         return GroundFogUniform(colorAndDensity: SIMD4<Float>(air.color, air.densityPerMeter),
@@ -104,7 +111,7 @@ struct GroundFogUniform {
                                 startSoftness: SIMD4<Float>(air.startSoftnessMeters,
                                                             air.datumShare * datumMetres,
                                                             air.baseAltitudeMeters,
-                                                            0))
+                                                            clampedNight))
     }
 
     /// One air at a zoom, as numbers: every curve read there and every
@@ -218,7 +225,8 @@ struct GroundFogUniform {
                        // How mountainous the country around the camera reads,
                        // nil off the terrain: the plain's air then.
                        mountainousness: frameContext.terrainSurroundings?.mountainousness ?? 0,
-                       forBuildings: forBuildings)
+                       forBuildings: forBuildings,
+                       nightFactor: frameContext.state[EndureFrameHooksState.self].nightFactor)
     }
 
     /// How much of the fog is in at a camera zoom, by the globe's morph: 1

@@ -48,6 +48,10 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         let vertexBuffer: MTLBuffer
         let indexBuffer: MTLBuffer
         let indexCount: Int
+        let hasAnimatedWater: Bool
+        let waterAreaM2: Double
+        let waterCentroidLocal: SIMD3<Double>
+        let waterRadiusM: Double
         let revision: UInt64
         let gpuBytes: Int
     }
@@ -1106,6 +1110,39 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     private var needsSceneModelsLayer: Bool = false
     private var needsAppLayersLayer: Bool = false
 
+    // Item 2 (iOS post-processing: SSAO + half-res night bloom)
+    private var bloomTexA: MTLTexture?
+    private var bloomTexB: MTLTexture?
+    private var bloomWidth: Int = 0
+    private var bloomHeight: Int = 0
+
+    // Item 4 (night streetlamp & stadium-lamp additive light pools)
+    private var lampLightBuffer: MTLBuffer?
+    private var lampLightCapacity: Int = 0
+    private var preparedLampLightCount: Int = 0
+    private var preparedLampLightCamera = EndureLightCamera(
+        projectionView: matrix_identity_float4x4,
+        eyeAndMetersPerUnit: .zero,
+        camRightAndFovX: .zero,
+        camUpAndFovY: .zero,
+        camForwardAndNear: .zero,
+        farViewportAndNight: .zero
+    )
+
+    // Item 5 (gated half-res planar water reflection)
+    private var waterReflectionActive: Bool = false
+    private var waterReflectionParams: SIMD4<Float> = .zero
+    private var waterReflMirrorPV: simd_float4x4 = matrix_identity_float4x4
+    private var waterReflMirrorEye: SIMD3<Float> = .zero
+    private var waterReflClipZ: Float = 0
+    private var waterReflColorTex: MTLTexture?
+    private var waterReflDepthTex: MTLTexture?
+    private var waterReflWidth: Int = 0
+    private var waterReflHeight: Int = 0
+    private var lastCameraEyeWorld: SIMD3<Float> = .zero
+    private var lastNearPlane: Float = 0.001
+    private var lastFarPlane: Float = 1000.0
+
     init(device: MTLDevice,
          source: EndureRenderSource,
          resources: EndureSharedResources,
@@ -1143,6 +1180,9 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         preparedWeatherCamera = nil
         preparedLightningBuffer = nil
         preparedLightningVertexCount = 0
+        preparedLampLightCount = 0
+        waterReflectionActive = false
+        waterReflectionParams = .zero
         lastPreparedPickState = nil
         lastSeenArchiveFootprints = .empty
         lastSeenDrawnArchiveTiles = []
@@ -1759,6 +1799,44 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             }
             needsAppLayersLayer = true
         }
+
+        // 9. Update gated half-res planar water reflection (Item 5), night lamp light pools (Item 4),
+        //    and publish per-frame Endure hooks (Items 2, 4, 5) on FrameStateBoard.
+        lastCameraEyeWorld = cameraUniform.eye
+        lastNearPlane = RenderCamera.nearPlane
+        lastFarPlane = RenderCamera.gpuFarPlane
+        if frameContext.renderSurfaceMode == .flat {
+            updateWaterReflectionState(frameContext: frameContext)
+            updateLampLights(snapshot: snapshot, frameContext: frameContext, flatState: flatState, elevSampler: elevSampler, reliefDatum: reliefDatum, reliefStrength: reliefStrength, reliefUnits: reliefUnits)
+            let nightFactor = min(max(currentEnvUniforms.sunDirAndNight.w, 0), 1)
+            let hasSsao = currentEnvUniforms.fxParams.y > 0.001
+            let hasBloom = nightFactor > 0.12 && currentEnvUniforms.fxParams.x > 0.001
+            let hasLights = nightFactor > 0.02 && preparedLampLightCount > 0
+            if !hasBloom {
+                releaseBloomTextures()
+            }
+            var hooks = EndureFrameHooksState()
+            hooks.nightFactor = nightFactor
+            hooks.wantsPostProcessing = hasSsao || hasBloom || hasLights
+            hooks.wantsSceneDepth = hasSsao || hasLights
+            if waterReflectionActive {
+                hooks.encodeBeforeWorld = { [weak self] commandBuffer in
+                    self?.encodeWaterReflectionPass(commandBuffer: commandBuffer)
+                }
+            }
+            if hooks.wantsPostProcessing {
+                hooks.encodePostProcessing = { [weak self] commandBuffer, sceneColor, sceneDepth, destination in
+                    self?.encodePostProcessing(commandBuffer: commandBuffer,
+                                               sceneColor: sceneColor,
+                                               sceneDepth: sceneDepth,
+                                               destination: destination)
+                }
+            }
+            frameContext.state[EndureFrameHooksState.self] = hooks
+        } else {
+            releaseBloomTextures()
+            frameContext.state[EndureFrameHooksState.self] = EndureFrameHooksState()
+        }
     }
 
     /// Runs after all subsystems' `update(frameContext:)` (including `ModelTileRenderSubsystem`),
@@ -2260,11 +2338,17 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 let worldCam = EndureKitCamera(
                     projectionView: pvTile,
                     cameraPos: camPosLocal,
-                    lightProjectionView: tileModel
+                    lightProjectionView: tileModel,
+                    shadowWorldOriginScale: SIMD4<Float>(tileOriginWorld.x, tileOriginWorld.y, tileOriginWorld.z, tileUpm)
                 )
                 let nearLightPVTile = nearLightPV.map { $0 * tileModel }
                 let nearShadowCam = nearLightPVTile.map {
-                    EndureKitCamera(projectionView: pvTile, cameraPos: camPosLocal, lightProjectionView: $0)
+                    EndureKitCamera(
+                        projectionView: pvTile,
+                        cameraPos: camPosLocal,
+                        lightProjectionView: $0,
+                        shadowWorldOriginScale: SIMD4<Float>(tileOriginWorld.x, tileOriginWorld.y, tileOriginWorld.z, tileUpm)
+                    )
                 }
                 let stableId: UInt32
                 if let existingId = tilePropCameraIdByKey[entry.camKey] {
@@ -2732,7 +2816,12 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
 
         if preparedKitTileDraws.isEmpty == false {
             encoder.setRenderPipelineState(resources.kitTileShadowPipeline)
-            encoder.setVertexBytes(&cam, length: MemoryLayout<EndureBuildingCamera>.stride, index: 2)
+            var kitCam = EndureKitCamera(
+                projectionView: cam.projectionView,
+                cameraPos: cam.cameraPos,
+                lightProjectionView: cam.lightProjectionView
+            )
+            encoder.setVertexBytes(&kitCam, length: MemoryLayout<EndureKitCamera>.stride, index: 2)
             let instanceStride = MemoryLayout<EndureKitTileInstance>.stride
             for item in preparedKitTileDraws {
                 var tileUniform = item.uniform
@@ -2804,7 +2893,11 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                                 )
                             }
                         } else {
-                            drawCam = cam
+                            drawCam = EndureKitCamera(
+                                projectionView: cam.projectionView,
+                                cameraPos: cam.cameraPos,
+                                lightProjectionView: cam.lightProjectionView
+                            )
                         }
                         encoder.setVertexBytes(&drawCam, length: MemoryLayout<EndureKitCamera>.stride, index: 2)
                     }
@@ -2846,10 +2939,23 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
 
         var env = currentEnvUniforms
         let cameraUniform = frameContext.cameraUniform
+        let shadowBinding = ShadowReceiverBinding.resolve(
+            frameContext: frameContext,
+            shadowMapTexture: shadowMapTextureProvider(),
+            fallbackTexture: shadowFallbackTexture
+        )
+        var endureShadow = EndureShadowUniform(from: shadowBinding.uniform)
         var cam = EndureBuildingCamera(
             projectionView: cameraUniform.matrix,
             cameraPos: SIMD4<Float>(cameraUniform.eye.x, cameraUniform.eye.y, cameraUniform.eye.z, currentMetersPerUnit),
-            lightProjectionView: matrix_identity_float4x4
+            lightProjectionView: matrix_identity_float4x4,
+            clipPlane: .zero
+        )
+        var kitCam = EndureKitCamera(
+            projectionView: cameraUniform.matrix,
+            cameraPos: cam.cameraPos,
+            lightProjectionView: matrix_identity_float4x4,
+            shadowWorldOriginScale: SIMD4<Float>(0, 0, 0, 1)
         )
 
         // Raise surfaceMaskBit (0x80) so flat roads & horizon ground haze skip standing geometry.
@@ -2859,12 +2965,24 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         encoder.setCullMode(.none)
 
         if preparedBuildingDraws.isEmpty == false {
-            encoder.setRenderPipelineState(resources.buildingPipeline)
+            let bldgPipeline: MTLRenderPipelineState
+            if env.fxParams.w < -1.5 {
+                bldgPipeline = resources.buildingPipeline
+            } else if env.sunDirAndNight.w <= 0.001 {
+                bldgPipeline = resources.buildingDayPipeline
+            } else if env.sunDirAndNight.w >= 0.999 {
+                bldgPipeline = resources.buildingNightPipeline
+            } else {
+                bldgPipeline = resources.buildingPipeline
+            }
+            encoder.setRenderPipelineState(bldgPipeline)
             encoder.setVertexBytes(&cam, length: MemoryLayout<EndureBuildingCamera>.stride, index: 2)
             encoder.setFragmentBytes(&cam, length: MemoryLayout<EndureBuildingCamera>.stride, index: 0)
             encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
+            encoder.setFragmentBytes(&endureShadow, length: MemoryLayout<EndureShadowUniform>.stride, index: 2)
             encoder.setFragmentTexture(paletteTexture ?? resources.fallbackWhiteTexture, index: 0)
             encoder.setFragmentTexture(facadeAtlasTexture ?? resources.fallbackFacadeTexture, index: 1)
+            encoder.setFragmentTexture(shadowBinding.texture, index: 2)
 
             for item in preparedBuildingDraws {
                 guard let idxBuf = item.tile.opaqueIndexBuffer, item.tile.opaqueIndexCount > 0 else { continue }
@@ -2885,9 +3003,11 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         }
 
         if preparedKitTileDraws.isEmpty == false {
-            encoder.setVertexBytes(&cam, length: MemoryLayout<EndureBuildingCamera>.stride, index: 2)
-            encoder.setFragmentBytes(&cam, length: MemoryLayout<EndureBuildingCamera>.stride, index: 0)
+            encoder.setVertexBytes(&kitCam, length: MemoryLayout<EndureKitCamera>.stride, index: 2)
+            encoder.setFragmentBytes(&kitCam, length: MemoryLayout<EndureKitCamera>.stride, index: 0)
             encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
+            encoder.setFragmentBytes(&endureShadow, length: MemoryLayout<EndureShadowUniform>.stride, index: 2)
+            encoder.setFragmentTexture(shadowBinding.texture, index: 0)
 
             let instanceStride = MemoryLayout<EndureKitTileInstance>.stride
             var boundPaletteId: String?
@@ -2912,7 +3032,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                     if boundPaletteId != module.paletteId {
                         boundPaletteId = module.paletteId
                         let tex = kitPalettes[module.paletteId]?.texture ?? resources.fallbackKitPaletteTexture
-                        encoder.setFragmentTexture(tex, index: 0)
+                        encoder.setFragmentTexture(tex, index: 1)
                     }
 
                     encoder.setVertexBuffer(module.buffer, offset: module.vertexOffset, index: 0)
@@ -2953,6 +3073,8 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             encoder.setRenderPipelineState(resources.instancedPipeline)
             encoder.setVertexBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 3)
             encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
+            encoder.setFragmentBytes(&endureShadow, length: MemoryLayout<EndureShadowUniform>.stride, index: 2)
+            encoder.setFragmentTexture(shadowBinding.texture, index: 0)
 
             var lastTexId: UInt32 = .max
             var lastMeshId: UInt32 = .max
@@ -2961,7 +3083,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
 
             for batch in preparedInstancedDraws {
                 if batch.texSortId != lastTexId {
-                    encoder.setFragmentTexture(batch.asset.texture ?? resources.fallbackWhiteTexture, index: 0)
+                    encoder.setFragmentTexture(batch.asset.texture ?? resources.fallbackWhiteTexture, index: 1)
                     lastTexId = batch.texSortId
                 }
                 if batch.meshId != lastMeshId {
@@ -2981,7 +3103,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                         if batch.tileCameraIndex >= 0 && batch.tileCameraIndex < preparedTilePropCameras.count {
                             drawCam = preparedTilePropCameras[batch.tileCameraIndex].worldCam
                         } else {
-                            drawCam = cam
+                            drawCam = kitCam
                         }
                         encoder.setVertexBytes(&drawCam, length: MemoryLayout<EndureKitCamera>.stride, index: 2)
                         encoder.setFragmentBytes(&drawCam, length: MemoryLayout<EndureKitCamera>.stride, index: 0)
@@ -3015,7 +3137,6 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                                                      frameContext: FrameContext) {
         guard needsSceneModelsLayer else { return }
 
-        var env = currentEnvUniforms
         let cameraUniform = frameContext.cameraUniform
 
         encoder.setFrontFacing(.counterClockwise)
@@ -3069,8 +3190,10 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             let cameraUniform = frameContext.cameraUniform
             var waterCam = EndureWaterCamera(
                 projectionView: cameraUniform.matrix,
-                cameraPos: SIMD4<Float>(cameraUniform.eye.x, cameraUniform.eye.y, cameraUniform.eye.z, currentMetersPerUnit)
+                cameraPos: SIMD4<Float>(cameraUniform.eye.x, cameraUniform.eye.y, cameraUniform.eye.z, currentMetersPerUnit),
+                reflectionParams: waterReflectionActive ? waterReflectionParams : .zero
             )
+            let reflTex = (waterReflectionActive ? waterReflColorTex : nil) ?? resources.fallbackTransparentTexture
 
             encoder.setDepthStencilState(resources.depthReadOnlyState)
             encoder.setDepthBias(-1, slopeScale: -1, clamp: 0)
@@ -3078,6 +3201,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             encoder.setVertexBytes(&waterCam, length: MemoryLayout<EndureWaterCamera>.stride, index: 2)
             encoder.setFragmentBytes(&waterCam, length: MemoryLayout<EndureWaterCamera>.stride, index: 0)
             encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
+            encoder.setFragmentTexture(reflTex, index: 0)
 
             for item in preparedWaterDraws {
                 var tileUniform = item.tileUniform
@@ -3296,6 +3420,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             }
             let count = payload.indices.count / MemoryLayout<UInt32>.stride
             let tile = EndureReliefResolver.tileForEndureKey(key, swLat: payload.originLat, swLng: payload.originLng)
+            let stats = Self.computeWaterSurfaceStats(vertexBuffer: vb, indexBuffer: ib, indexCount: count)
             waterTilesGPU[key] = WaterTileGPU(
                 key: key,
                 tile: tile,
@@ -3305,6 +3430,10 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                 vertexBuffer: vb,
                 indexBuffer: ib,
                 indexCount: count,
+                hasAnimatedWater: stats.hasAnimatedWater,
+                waterAreaM2: stats.areaM2,
+                waterCentroidLocal: stats.centroid,
+                waterRadiusM: stats.radiusM,
                 revision: payload.revision,
                 gpuBytes: vb.length + ib.length
             )
@@ -4198,14 +4327,681 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         preparedWeatherCamera = nil
         preparedLightningBuffer = nil
         preparedLightningVertexCount = 0
+        preparedLampLightCount = 0
+        waterReflectionActive = false
+        waterReflectionParams = .zero
         lastPreparedPickState = nil
         lastSeenArchiveFootprints = .empty
         lastSeenDrawnArchiveTiles = []
         needsSceneModelsLayer = false
         needsAppLayersLayer = false
+        releaseBloomTextures()
+        releaseWaterReflectionTextures()
+        lampLightBuffer = nil
+        lampLightCapacity = 0
+        preparedLampLightCount = 0
+        waterReflectionActive = false
+        waterReflectionParams = .zero
 
         if hadAnyResources {
             source.reportGpuStats(computeGpuStats())
+        }
+    }
+
+    // MARK: - Items 2, 4, 5: Post-Processing (SSAO + Night Bloom), Lamp Lights & Planar Water Reflection
+
+    private static func classifyLampAssetId(_ assetId: String) -> Int {
+        let lower = assetId.lowercased()
+        if lower.contains("stadium_lamp") || lower.contains("stadium-lamp") || lower.contains("floodlight") {
+            return 2 // stadium
+        }
+        if (lower.contains("lamp") || lower.contains("streetlight")) && !lower.contains("clamp") {
+            return 1 // street
+        }
+        return 0
+    }
+
+    private static func reflectZProjectionView(_ pv: simd_float4x4, planeZ: Float) -> simd_float4x4 {
+        var out = pv
+        let m2 = pv.columns.2
+        out.columns.2 = -m2
+        out.columns.3 = pv.columns.3 + (2.0 * planeZ) * m2
+        return out
+    }
+
+    private static func unprojectNDC(_ invPV: simd_float4x4, _ ndc: SIMD3<Float>) -> SIMD3<Float> {
+        let v = invPV * SIMD4<Float>(ndc.x, ndc.y, ndc.z, 1.0)
+        let invW: Float = abs(v.w) > 1e-12 ? (1.0 / v.w) : 1.0
+        return SIMD3<Float>(v.x * invW, v.y * invW, v.z * invW)
+    }
+
+    private static func computeWaterSurfaceStats(
+        vertexBuffer: MTLBuffer,
+        indexBuffer: MTLBuffer,
+        indexCount: Int
+    ) -> (hasAnimatedWater: Bool, areaM2: Double, centroid: SIMD3<Double>, radiusM: Double) {
+        let stride = MemoryLayout<EndureWaterVertex>.stride
+        let vertCount = vertexBuffer.length / stride
+        guard vertCount > 0, indexCount >= 3 else {
+            return (false, 0, .zero, 0)
+        }
+        let vPtr = vertexBuffer.contents()
+        let iPtr = indexBuffer.contents().bindMemory(to: UInt32.self, capacity: indexCount)
+        var hasAnimated = false
+        var areaSum: Double = 0
+        var cxSum: Double = 0
+        var cySum: Double = 0
+        var czSum: Double = 0
+        var minX = Double.infinity
+        var maxX = -Double.infinity
+        var minY = Double.infinity
+        var maxY = -Double.infinity
+
+        var t = 0
+        while t + 2 < indexCount {
+            let i0 = Int(iPtr[t])
+            let i1 = Int(iPtr[t + 1])
+            let i2 = Int(iPtr[t + 2])
+            t += 3
+            guard i0 < vertCount, i1 < vertCount, i2 < vertCount else { continue }
+            let b0 = i0 * stride
+            let matF = vPtr.loadUnaligned(fromByteOffset: b0 + 36, as: Float.self)
+            let matId = UInt32(max(matF, 0) + 0.5)
+            guard matId == 16 || matId == 17 || matId == 39 || matId == 40 || matId == 41 else { continue }
+            hasAnimated = true
+            let b1 = i1 * stride
+            let b2 = i2 * stride
+            let p0 = SIMD3<Double>(
+                Double(vPtr.loadUnaligned(fromByteOffset: b0, as: Float.self)),
+                Double(vPtr.loadUnaligned(fromByteOffset: b0 + 4, as: Float.self)),
+                Double(vPtr.loadUnaligned(fromByteOffset: b0 + 8, as: Float.self))
+            )
+            let p1 = SIMD3<Double>(
+                Double(vPtr.loadUnaligned(fromByteOffset: b1, as: Float.self)),
+                Double(vPtr.loadUnaligned(fromByteOffset: b1 + 4, as: Float.self)),
+                Double(vPtr.loadUnaligned(fromByteOffset: b1 + 8, as: Float.self))
+            )
+            let p2 = SIMD3<Double>(
+                Double(vPtr.loadUnaligned(fromByteOffset: b2, as: Float.self)),
+                Double(vPtr.loadUnaligned(fromByteOffset: b2 + 4, as: Float.self)),
+                Double(vPtr.loadUnaligned(fromByteOffset: b2 + 8, as: Float.self))
+            )
+            let c = simd_cross(p1 - p0, p2 - p0)
+            let area = 0.5 * simd_length(c)
+            guard area > 1e-6, area.isFinite else { continue }
+            areaSum += area
+            let mid = (p0 + p1 + p2) / 3.0
+            cxSum += mid.x * area
+            cySum += mid.y * area
+            czSum += mid.z * area
+            minX = min(minX, p0.x, p1.x, p2.x)
+            maxX = max(maxX, p0.x, p1.x, p2.x)
+            minY = min(minY, p0.y, p1.y, p2.y)
+            maxY = max(maxY, p0.y, p1.y, p2.y)
+        }
+        guard areaSum > 1e-3 else {
+            return (hasAnimated, 0, .zero, 0)
+        }
+        let centroid = SIMD3<Double>(cxSum / areaSum, cySum / areaSum, czSum / areaSum)
+        let radius = 0.5 * hypot(maxX - minX, maxY - minY)
+        return (hasAnimated, areaSum, centroid, radius)
+    }
+
+    private func updateWaterReflectionState(frameContext: FrameContext) {
+        waterReflectionActive = false
+        waterReflectionParams = .zero
+        guard preparedWaterDraws.isEmpty == false else { return }
+
+        let pitchDeg = frameContext.mapCameraState.pitch * 180.0 / .pi
+        let zoom = frameContext.mapCameraState.zoom
+        let latRad = ImmersiveMapProjection.latitude(fromNormalizedWorldY: frameContext.mapCameraState.centerWorldMercator.y)
+        let mpp = (156_543.03392 * max(cos(latRad), 0.01)) / pow(2.0, zoom)
+        #if os(iOS)
+        let limit = 1.78
+        #else
+        let limit = 3.15
+        #endif
+        guard pitchDeg >= 12.0, mpp < limit else { return }
+
+        let pv = frameContext.cameraUniform.matrix
+        let invPV = simd_inverse(pv)
+        let eye = frameContext.cameraUniform.eye
+        let nearC = Self.unprojectNDC(invPV, SIMD3<Float>(0, 0, 0))
+        let farC = Self.unprojectNDC(invPV, SIMD3<Float>(0, 0, 1))
+        let fwdVec = farC - nearC
+        let fwdLen = simd_length(fwdVec)
+        guard fwdLen > 1e-9 else { return }
+        let camFwd = fwdVec / fwdLen
+        let midC = Self.unprojectNDC(invPV, SIMD3<Float>(0, 0, 0.5))
+        let midT = Self.unprojectNDC(invPV, SIMD3<Float>(0, 1, 0.5))
+        let midD = max(simd_length(midC - eye), 1e-6)
+        let tanFovY = Double(min(max(simd_length(midT - midC) / midD, 0.05), 4.0))
+        let dw = max(Double(frameContext.drawSize.width), 1.0)
+        let dh = max(Double(frameContext.drawSize.height), 1.0)
+        let focalPx = (dh * 0.5) / tanFovY
+        let screenPx2 = dw * dh
+        let metersPerUnit = Double(currentMetersPerUnit)
+        let eyeZM = Double(eye.z) * metersPerUnit
+
+        var totalArea: Double = 0
+        var bestScore: Double = 0
+        var bestLevelM: Double = 0
+        var levelVotes: [Int: Double] = [:]
+
+        for item in preparedWaterDraws {
+            let w = item.water
+            guard w.hasAnimatedWater, w.waterAreaM2 > 1.0 else { continue }
+            let localP = SIMD4<Float>(Float(w.waterCentroidLocal.x), Float(w.waterCentroidLocal.y), Float(w.waterCentroidLocal.z), 1.0)
+            let wc4 = item.tileUniform.model * localP
+            let wc = SIMD3<Float>(wc4.x, wc4.y, wc4.z)
+            let rel = wc - eye
+            let distM = Double(simd_length(rel)) * metersPerUnit
+            if distM > 900.0 + w.waterRadiusM { continue }
+            let depthM = Double(simd_dot(rel, camFwd)) * metersPerUnit
+            if depthM + w.waterRadiusM <= 1.0 { continue }
+            let clip = pv * SIMD4<Float>(wc.x, wc.y, wc.z, 1.0)
+            if clip.w <= 1e-6 { continue }
+            let effDepthM = max(depthM, 10.0)
+            let scale = focalPx / effDepthM
+            let ndcPad = min(max((w.waterRadiusM * scale) / (min(dw, dh) * 0.5), 0.25), 2.0)
+            if abs(Double(clip.x / clip.w)) > 1.0 + ndcPad || abs(Double(clip.y / clip.w)) > 1.0 + ndcPad { continue }
+            let zM = Double(wc.z) * metersPerUnit
+            let obliquity = min(1.0, abs(eyeZM - zM) / effDepthM)
+            let sizePx2 = w.waterAreaM2 * scale * scale * obliquity
+            totalArea += sizePx2
+            let hBucket = Int((zM * 2.0).rounded())
+            let score = (levelVotes[hBucket] ?? 0) + sizePx2
+            levelVotes[hBucket] = score
+            if score > bestScore {
+                bestScore = score
+                bestLevelM = Double(hBucket) * 0.5
+            }
+        }
+
+        let areaTerm: Double = min(max((totalArea / screenPx2 - 0.003) * 45.0, 0.0), 1.0)
+        let mppTerm: Double = min(max((limit - mpp) * 1.4, 0.0), 1.0)
+        let pitchTerm: Double = min(max((Double(pitchDeg) - 12.0) / 18.0, 0.0), 1.0)
+        let strength: Double = areaTerm * mppTerm * pitchTerm
+        guard strength >= 0.025 else { return }
+
+        let u = metersPerUnit > 1e-12 ? (1.0 / metersPerUnit) : 1.0
+        let planeZWorld = Float(bestLevelM * u)
+        ensureWaterReflectionTextures(drawSize: frameContext.drawSize)
+        waterReflMirrorPV = Self.reflectZProjectionView(pv, planeZ: planeZWorld)
+        waterReflMirrorEye = SIMD3<Float>(eye.x, eye.y, 2.0 * planeZWorld - eye.z)
+        waterReflClipZ = planeZWorld - Float(0.15 * u)
+        waterReflectionParams = SIMD4<Float>(Float(strength), planeZWorld, Float(1.0 / dw), Float(1.0 / dh))
+        waterReflectionActive = true
+    }
+
+    private func ensureWaterReflectionTextures(drawSize: CGSize) {
+        let rw = max(1, Int(drawSize.width) / 2)
+        let rh = max(1, Int(drawSize.height) / 2)
+        if waterReflColorTex != nil, waterReflWidth == rw, waterReflHeight == rh { return }
+        let colorDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: resources.pixelFormat,
+            width: rw,
+            height: rh,
+            mipmapped: false
+        )
+        colorDesc.usage = [.renderTarget, .shaderRead]
+        colorDesc.storageMode = .private
+        waterReflColorTex = device.makeTexture(descriptor: colorDesc)
+        waterReflColorTex?.label = "EndureWaterReflectionColor"
+
+        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float,
+            width: rw,
+            height: rh,
+            mipmapped: false
+        )
+        depthDesc.usage = [.renderTarget]
+        depthDesc.storageMode = .private
+        waterReflDepthTex = device.makeTexture(descriptor: depthDesc)
+        waterReflDepthTex?.label = "EndureWaterReflectionDepth"
+        waterReflWidth = rw
+        waterReflHeight = rh
+    }
+
+    private func releaseWaterReflectionTextures() {
+        waterReflColorTex = nil
+        waterReflDepthTex = nil
+        waterReflWidth = 0
+        waterReflHeight = 0
+    }
+
+    private func encodeWaterReflectionPass(commandBuffer: MTLCommandBuffer) {
+        guard waterReflectionActive,
+              let colorTex = waterReflColorTex,
+              let depthTex = waterReflDepthTex else {
+            return
+        }
+        let desc = MTLRenderPassDescriptor()
+        desc.colorAttachments[0].texture = colorTex
+        desc.colorAttachments[0].loadAction = .clear
+        desc.colorAttachments[0].storeAction = .store
+        desc.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        desc.depthAttachment.texture = depthTex
+        desc.depthAttachment.loadAction = .clear
+        desc.depthAttachment.storeAction = .dontCare
+        desc.depthAttachment.clearDepth = 1.0
+
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: desc) else { return }
+        encoder.label = "EndureWaterPlanarReflection"
+        encoder.setDepthStencilState(resources.shadowDepthState)
+        encoder.setFrontFacing(.counterClockwise)
+        encoder.setCullMode(.none)
+
+        var env = currentEnvUniforms
+        var disabledShadow = EndureShadowUniform.disabled
+        var bldgCam = EndureBuildingCamera(
+            projectionView: waterReflMirrorPV,
+            cameraPos: SIMD4<Float>(waterReflMirrorEye.x, waterReflMirrorEye.y, waterReflMirrorEye.z, currentMetersPerUnit),
+            lightProjectionView: matrix_identity_float4x4,
+            clipPlane: SIMD4<Float>(waterReflClipZ, 1.0, 0, 0)
+        )
+        var kitCam = EndureKitCamera(
+            projectionView: waterReflMirrorPV,
+            cameraPos: bldgCam.cameraPos,
+            lightProjectionView: matrix_identity_float4x4,
+            shadowWorldOriginScale: SIMD4<Float>(0, 0, 0, 1)
+        )
+
+        // 1. Procedural buildings (mirrored, clipped below water plane, local metro distance cull)
+        if preparedBuildingDraws.isEmpty == false {
+            let bldgPipeline: MTLRenderPipelineState
+            if env.fxParams.w < -1.5 {
+                bldgPipeline = resources.buildingReflPipeline
+            } else if env.sunDirAndNight.w <= 0.001 {
+                bldgPipeline = resources.buildingDayReflPipeline
+            } else if env.sunDirAndNight.w >= 0.999 {
+                bldgPipeline = resources.buildingNightReflPipeline
+            } else {
+                bldgPipeline = resources.buildingReflPipeline
+            }
+            encoder.setRenderPipelineState(bldgPipeline)
+            encoder.setVertexBytes(&bldgCam, length: MemoryLayout<EndureBuildingCamera>.stride, index: 2)
+            encoder.setFragmentBytes(&bldgCam, length: MemoryLayout<EndureBuildingCamera>.stride, index: 0)
+            encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
+            encoder.setFragmentBytes(&disabledShadow, length: MemoryLayout<EndureShadowUniform>.stride, index: 2)
+            encoder.setFragmentTexture(paletteTexture ?? resources.fallbackWhiteTexture, index: 0)
+            encoder.setFragmentTexture(facadeAtlasTexture ?? resources.fallbackFacadeTexture, index: 1)
+            encoder.setFragmentTexture(shadowFallbackTexture, index: 2)
+
+            for item in preparedBuildingDraws {
+                guard let idxBuf = item.tile.opaqueIndexBuffer, item.tile.opaqueIndexCount > 0 else { continue }
+                let ox = item.tileUniform.originAndScale.x
+                let oy = item.tileUniform.originAndScale.y
+                let distM = hypot(ox - lastCameraEyeWorld.x, oy - lastCameraEyeWorld.y) * currentMetersPerUnit
+                if distM > 3200.0 { continue }
+                var tileUniform = item.tileUniform
+                var reliefUniforms = item.reliefUniforms
+                var liftBufSize = UInt32(item.liftBuffer.length)
+                encoder.setVertexBuffer(item.tile.vertexBuffer, offset: 0, index: 0)
+                encoder.setVertexBytes(&tileUniform, length: MemoryLayout<EndureBuildingTile>.stride, index: 3)
+                encoder.setVertexBuffer(item.liftBuffer, offset: 0, index: 4)
+                encoder.setVertexBytes(&reliefUniforms, length: MemoryLayout<EndureBuildingReliefUniforms>.stride, index: 5)
+                encoder.setVertexBytes(&liftBufSize, length: MemoryLayout<UInt32>.stride, index: 6)
+                encoder.drawIndexedPrimitives(type: .triangle,
+                                              indexCount: item.tile.opaqueIndexCount,
+                                              indexType: .uint32,
+                                              indexBuffer: idxBuf,
+                                              indexBufferOffset: 0)
+            }
+        }
+
+        // 2. Kit-tile buildings (mirrored)
+        if preparedKitTileDraws.isEmpty == false {
+            encoder.setVertexBytes(&kitCam, length: MemoryLayout<EndureKitCamera>.stride, index: 2)
+            encoder.setFragmentBytes(&kitCam, length: MemoryLayout<EndureKitCamera>.stride, index: 0)
+            encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
+            encoder.setFragmentBytes(&disabledShadow, length: MemoryLayout<EndureShadowUniform>.stride, index: 2)
+            encoder.setFragmentTexture(shadowFallbackTexture, index: 0)
+
+            let instanceStride = MemoryLayout<EndureKitTileInstance>.stride
+            var boundPaletteId: String?
+            var currentIsNight: Bool?
+            for item in preparedKitTileDraws {
+                var tileUniform = item.uniform
+                var reliefUniforms = item.reliefUniforms
+                encoder.setVertexBytes(&tileUniform, length: MemoryLayout<EndureKitTileUniform>.stride, index: 3)
+                encoder.setVertexBytes(&reliefUniforms, length: MemoryLayout<EndureKitReliefUniforms>.stride, index: 4)
+                encoder.setVertexTexture(item.reliefTexture, index: 0)
+                for (rangeIndex, drawnCount) in item.thinnedRanges {
+                    guard item.tile.ranges.indices.contains(rangeIndex) else { continue }
+                    let range = item.tile.ranges[rangeIndex]
+                    guard drawnCount > 0,
+                          range.firstInstance >= 0,
+                          range.firstInstance + drawnCount <= item.tile.instanceCount,
+                          let module = kitModules[range.moduleKey] else { continue }
+                    if boundPaletteId != module.paletteId {
+                        boundPaletteId = module.paletteId
+                        let tex = kitPalettes[module.paletteId]?.texture ?? resources.fallbackKitPaletteTexture
+                        encoder.setFragmentTexture(tex, index: 1)
+                    }
+                    encoder.setVertexBuffer(module.buffer, offset: module.vertexOffset, index: 0)
+                    encoder.setVertexBuffer(item.tile.instanceBuffer, offset: range.firstInstance * instanceStride, index: 1)
+                    if module.stdIndexCount > 0 {
+                        if currentIsNight != false {
+                            encoder.setRenderPipelineState(resources.kitTileReflPipeline)
+                            currentIsNight = false
+                        }
+                        encoder.drawIndexedPrimitives(type: .triangle, indexCount: module.stdIndexCount, indexType: .uint32, indexBuffer: module.buffer, indexBufferOffset: module.stdIndexOffset, instanceCount: drawnCount)
+                    }
+                    if module.nightIndexCount > 0 {
+                        if currentIsNight != true {
+                            encoder.setRenderPipelineState(resources.kitTileNightReflPipeline)
+                            currentIsNight = true
+                        }
+                        encoder.drawIndexedPrimitives(type: .triangle, indexCount: module.nightIndexCount, indexType: .uint32, indexBuffer: module.buffer, indexBufferOffset: module.nightIndexOffset, instanceCount: drawnCount)
+                    }
+                }
+            }
+        }
+
+        // 3. World-space instanced kits & landmarks (mirrored)
+        if preparedInstancedDraws.isEmpty == false {
+            var bound = false
+            var lastTexId: UInt32 = .max
+            var lastMeshId: UInt32 = .max
+            var lastInstId: ObjectIdentifier? = nil
+            for batch in preparedInstancedDraws where batch.tileCameraIndex < 0 {
+                if !bound {
+                    encoder.setRenderPipelineState(resources.instancedReflPipeline)
+                    encoder.setVertexBytes(&kitCam, length: MemoryLayout<EndureKitCamera>.stride, index: 2)
+                    encoder.setVertexBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 3)
+                    encoder.setFragmentBytes(&kitCam, length: MemoryLayout<EndureKitCamera>.stride, index: 0)
+                    encoder.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
+                    encoder.setFragmentBytes(&disabledShadow, length: MemoryLayout<EndureShadowUniform>.stride, index: 2)
+                    encoder.setFragmentTexture(shadowFallbackTexture, index: 0)
+                    bound = true
+                }
+                if batch.texSortId != lastTexId {
+                    encoder.setFragmentTexture(batch.asset.texture ?? resources.fallbackWhiteTexture, index: 1)
+                    lastTexId = batch.texSortId
+                }
+                if batch.meshId != lastMeshId {
+                    encoder.setVertexBuffer(batch.asset.vertexBuffer, offset: 0, index: 0)
+                    lastMeshId = batch.meshId
+                }
+                if batch.instanceBufferId != lastInstId {
+                    var instBufSize = UInt32(batch.instanceBuffer.length)
+                    encoder.setVertexBuffer(batch.instanceBuffer, offset: 0, index: 4)
+                    encoder.setVertexBytes(&instBufSize, length: MemoryLayout<UInt32>.stride, index: 5)
+                    lastInstId = batch.instanceBufferId
+                }
+                encoder.drawIndexedPrimitives(type: .triangle,
+                                              indexCount: batch.asset.indexCount,
+                                              indexType: .uint32,
+                                              indexBuffer: batch.asset.indexBuffer,
+                                              indexBufferOffset: 0,
+                                              instanceCount: batch.instanceCount,
+                                              baseVertex: 0,
+                                              baseInstance: batch.baseInstance)
+            }
+        }
+
+        encoder.endEncoding()
+    }
+
+    private func updateLampLights(snapshot: EndureWorldSnapshot,
+                                  frameContext: FrameContext,
+                                  flatState: FlatRenderState,
+                                  elevSampler: (Double, Double) -> Double?,
+                                  reliefDatum: Float,
+                                  reliefStrength: Float,
+                                  reliefUnits: Float) {
+        preparedLampLightCount = 0
+        let night = min(max(currentEnvUniforms.sunDirAndNight.w, 0), 1)
+        guard night > 0.02 else { return }
+
+        let eye = frameContext.cameraUniform.eye
+        let metersPerUnit = currentMetersPerUnit
+        var lights: [EndureLightInstance] = []
+        let maxLights = 2048
+
+        for batch in snapshot.instancedBatches.values {
+            let kind = Self.classifyLampAssetId(batch.assetId)
+            guard kind > 0 else { continue }
+            let isStadium = (kind == 2)
+            let maxDistM: Float = isStadium ? 900.0 : 420.0
+            for inst in batch.instances {
+                if lights.count >= maxLights { break }
+                let latRad = inst.latitude * .pi / 180.0
+                let lngRad = inst.longitude * .pi / 180.0
+                let posXY = ImmersiveMapProjection.flatWorldPosition(
+                    latitude: latRad,
+                    longitude: lngRad,
+                    flatRenderPan: flatState.pan,
+                    renderMapSize: flatState.renderMapSize
+                )
+                let upm = Float(ImmersiveMapProjection.worldUnitsPerMeter(
+                    latitudeRadians: latRad,
+                    renderMapSize: flatState.renderMapSize
+                ))
+                var groundZ: Float = 0
+                if inst.relativeToGround, reliefStrength > 0.001, reliefUnits > 0,
+                   let elevM = elevSampler(inst.longitude, inst.latitude) {
+                    groundZ = (Float(elevM) - reliefDatum) * reliefUnits * reliefStrength
+                }
+                let baseZ = groundZ + Float(inst.elevationMeters) * upm
+                let scaleY = max(inst.scale.y, 0.1)
+                let bulbHeightM: Float = isStadium ? max(12.0, 18.0 * scaleY) : max(3.8, 6.2 * scaleY)
+                let wz = baseZ + bulbHeightM * upm
+                let distM = simd_length(SIMD3<Float>(posXY.x, posXY.y, wz) - eye) * metersPerUnit
+                if distM > maxDistM { continue }
+                let distFade = 1.0 - min(max((distM - maxDistM * 0.65) / (maxDistM * 0.35), 0.0), 1.0)
+                let radiusW = (isStadium ? 32.0 : 12.5) * upm
+                let brightness = (isStadium ? 1.55 : 1.05) * night * distFade
+                if brightness <= 0.01 { continue }
+                let color = isStadium ? SIMD3<Float>(0.94, 0.96, 1.0) : SIMD3<Float>(1.0, 0.78, 0.46)
+                lights.append(EndureLightInstance(
+                    originAndRadius: SIMD4<Float>(posXY.x, posXY.y, wz, radiusW),
+                    colorAndIntensity: SIMD4<Float>(color.x * brightness, color.y * brightness, color.z * brightness, isStadium ? 1.0 : 0.65)
+                ))
+            }
+            if lights.count >= maxLights { break }
+        }
+        guard lights.isEmpty == false else { return }
+
+        let pv = frameContext.cameraUniform.matrix
+        let invPV = simd_inverse(pv)
+        let nearC = Self.unprojectNDC(invPV, SIMD3<Float>(0, 0, 0))
+        let farC = Self.unprojectNDC(invPV, SIMD3<Float>(0, 0, 1))
+        let camFwd = simd_normalize(farC - nearC)
+        let midC = Self.unprojectNDC(invPV, SIMD3<Float>(0, 0, 0.5))
+        let midR = Self.unprojectNDC(invPV, SIMD3<Float>(1, 0, 0.5))
+        let midT = Self.unprojectNDC(invPV, SIMD3<Float>(0, 1, 0.5))
+        let midD = max(simd_length(midC - eye), 1e-6)
+        let rVec = midR - midC
+        let uVec = midT - midC
+        let rLen = max(simd_length(rVec), 1e-6)
+        let uLen = max(simd_length(uVec), 1e-6)
+        let tanFovX = min(max(rLen / midD, 0.05), 4.0)
+        let tanFovY = min(max(uLen / midD, 0.05), 4.0)
+
+        preparedLampLightCamera = EndureLightCamera(
+            projectionView: pv,
+            eyeAndMetersPerUnit: SIMD4<Float>(eye.x, eye.y, eye.z, metersPerUnit),
+            camRightAndFovX: SIMD4<Float>(rVec.x / rLen, rVec.y / rLen, rVec.z / rLen, tanFovX),
+            camUpAndFovY: SIMD4<Float>(uVec.x / uLen, uVec.y / uLen, uVec.z / uLen, tanFovY),
+            camForwardAndNear: SIMD4<Float>(camFwd.x, camFwd.y, camFwd.z, lastNearPlane),
+            farViewportAndNight: SIMD4<Float>(lastFarPlane, max(Float(frameContext.drawSize.width), 1), max(Float(frameContext.drawSize.height), 1), night)
+        )
+
+        if lights.count > lampLightCapacity || lampLightBuffer == nil {
+            var cap = max(32, lampLightCapacity)
+            while cap < lights.count { cap *= 2 }
+            lampLightBuffer = device.makeBuffer(length: cap * MemoryLayout<EndureLightInstance>.stride, options: .storageModeShared)
+            lampLightBuffer?.label = "EndureLampLightInstances"
+            lampLightCapacity = cap
+        }
+        if let buf = lampLightBuffer {
+            lights.withUnsafeBytes { raw in
+                guard let src = raw.baseAddress else { return }
+                buf.contents().copyMemory(from: src, byteCount: raw.count)
+            }
+            preparedLampLightCount = lights.count
+        }
+    }
+
+    private func ensureBloomTextures(width: Int, height: Int) {
+        let bw = max(1, width / 2)
+        let bh = max(1, height / 2)
+        if bloomTexA != nil, bloomTexB != nil, bloomWidth == bw, bloomHeight == bh { return }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: bw, height: bh, mipmapped: false)
+        desc.usage = [.renderTarget, .shaderRead]
+        desc.storageMode = .private
+        bloomTexA = device.makeTexture(descriptor: desc)
+        bloomTexA?.label = "EndureBloomHalfA"
+        bloomTexB = device.makeTexture(descriptor: desc)
+        bloomTexB?.label = "EndureBloomHalfB"
+        bloomWidth = bw
+        bloomHeight = bh
+    }
+
+    private func releaseBloomTextures() {
+        bloomTexA = nil
+        bloomTexB = nil
+        bloomWidth = 0
+        bloomHeight = 0
+    }
+
+    /// Mirrors WebGPU `encodePostProcessing` (Item 2 + Item 4):
+    /// 0. Night lamp light pools (`endure_lights_fs_main`, additive onto sceneColor before bloom)
+    /// 1. Depth-based 12-tap Vogel-disk SSAO (`endure_post_fs_ssao`, strength 0.35, radius 12px)
+    /// 2. Separable half-res Gaussian emissive bloom (`endure_post_fs_bloom_blur`, strength 0.48 ONLY when night > 0.12)
+    /// 3. Composite (`endure_post_fs_bloom_composite`) into destination texture.
+    private func encodePostProcessing(commandBuffer: MTLCommandBuffer,
+                                      sceneColor: MTLTexture,
+                                      sceneDepth: MTLTexture?,
+                                      destination: MTLTexture) {
+        let w = max(sceneColor.width, 1)
+        let h = max(sceneColor.height, 1)
+        var env = currentEnvUniforms
+        let nightFactor = min(max(env.sunDirAndNight.w, 0), 1)
+        let ssaoStrength = env.fxParams.y
+        let bloomStrength = env.fxParams.x
+        let hasLights = nightFactor > 0.02 && preparedLampLightCount > 0 && sceneDepth != nil && lampLightBuffer != nil
+        let hasSsao = ssaoStrength > 0.001 && sceneDepth != nil
+        let hasBloom = nightFactor > 0.12 && bloomStrength > 0.001
+
+        // 0. Night lamp additive light pools reading scene depth
+        if hasLights, let depthTex = sceneDepth, let instBuf = lampLightBuffer {
+            let desc = MTLRenderPassDescriptor()
+            desc.colorAttachments[0].texture = sceneColor
+            desc.colorAttachments[0].loadAction = .load
+            desc.colorAttachments[0].storeAction = .store
+            if let enc = commandBuffer.makeRenderCommandEncoder(descriptor: desc) {
+                enc.label = "EndureNightLampLights"
+                var lightCam = preparedLampLightCamera
+                enc.setRenderPipelineState(resources.lightsPipeline)
+                enc.setVertexBuffer(instBuf, offset: 0, index: 0)
+                enc.setVertexBytes(&lightCam, length: MemoryLayout<EndureLightCamera>.stride, index: 2)
+                enc.setFragmentBytes(&lightCam, length: MemoryLayout<EndureLightCamera>.stride, index: 0)
+                enc.setFragmentTexture(depthTex, index: 0)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: preparedLampLightCount)
+                enc.endEncoding()
+            }
+        }
+
+        // 1. Depth-based 12-tap Vogel-disk SSAO multiplied directly onto sceneColor (radius 12px, strength 0.35)
+        if hasSsao, let depthTex = sceneDepth {
+            let desc = MTLRenderPassDescriptor()
+            desc.colorAttachments[0].texture = sceneColor
+            desc.colorAttachments[0].loadAction = .load
+            desc.colorAttachments[0].storeAction = .store
+            if let enc = commandBuffer.makeRenderCommandEncoder(descriptor: desc) {
+                enc.label = "EndurePostSSAO"
+                var post = EndurePostUniform(
+                    texelAndDir: SIMD4<Float>(1.0 / Float(w), 1.0 / Float(h), 0, 0),
+                    params: SIMD4<Float>(12.0, ssaoStrength, 0, 0),
+                    projParams: SIMD4<Float>(lastNearPlane, lastFarPlane, 0.03, 1.0)
+                )
+                enc.setRenderPipelineState(resources.postSsaoPipeline)
+                enc.setFragmentBytes(&post, length: MemoryLayout<EndurePostUniform>.stride, index: 0)
+                enc.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
+                enc.setFragmentTexture(depthTex, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                enc.endEncoding()
+            }
+        }
+
+        // 2. Separable half-res Gaussian bloom extract & blur (ONLY when night > 0.12)
+        var bloomAux: MTLTexture = resources.fallbackBlackTexture
+        if hasBloom {
+            ensureBloomTextures(width: w, height: h)
+            if let texA = bloomTexA, let texB = bloomTexB {
+                let bw = max(bloomWidth, 1)
+                let bh = max(bloomHeight, 1)
+
+                // Horizontal bright-pass extract + blur
+                let hDesc = MTLRenderPassDescriptor()
+                hDesc.colorAttachments[0].texture = texA
+                hDesc.colorAttachments[0].loadAction = .clear
+                hDesc.colorAttachments[0].storeAction = .store
+                hDesc.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+                if let enc = commandBuffer.makeRenderCommandEncoder(descriptor: hDesc) {
+                    enc.label = "EndureBloomH"
+                    var postH = EndurePostUniform(
+                        texelAndDir: SIMD4<Float>(1.0 / Float(bw), 1.0 / Float(bh), 1, 0),
+                        params: SIMD4<Float>(0, 0, 0.78, bloomStrength),
+                        projParams: .zero
+                    )
+                    enc.setRenderPipelineState(resources.postBloomBlurPipeline)
+                    enc.setFragmentBytes(&postH, length: MemoryLayout<EndurePostUniform>.stride, index: 0)
+                    enc.setFragmentTexture(sceneColor, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                    enc.endEncoding()
+                }
+
+                // Vertical blur (threshold = 0)
+                let vDesc = MTLRenderPassDescriptor()
+                vDesc.colorAttachments[0].texture = texB
+                vDesc.colorAttachments[0].loadAction = .clear
+                vDesc.colorAttachments[0].storeAction = .store
+                vDesc.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+                if let enc = commandBuffer.makeRenderCommandEncoder(descriptor: vDesc) {
+                    enc.label = "EndureBloomV"
+                    var postV = EndurePostUniform(
+                        texelAndDir: SIMD4<Float>(1.0 / Float(bw), 1.0 / Float(bh), 0, 1),
+                        params: SIMD4<Float>(0, 0, 0, bloomStrength),
+                        projParams: .zero
+                    )
+                    enc.setRenderPipelineState(resources.postBloomBlurPipeline)
+                    enc.setFragmentBytes(&postV, length: MemoryLayout<EndurePostUniform>.stride, index: 0)
+                    enc.setFragmentTexture(texA, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                    enc.endEncoding()
+                }
+
+                bloomAux = texB
+            }
+        } else {
+            releaseBloomTextures()
+        }
+
+        // 3. Final bloom composite into destination (drawable or FXAA input)
+        let compDesc = MTLRenderPassDescriptor()
+        compDesc.colorAttachments[0].texture = destination
+        compDesc.colorAttachments[0].loadAction = .dontCare
+        compDesc.colorAttachments[0].storeAction = .store
+        if let enc = commandBuffer.makeRenderCommandEncoder(descriptor: compDesc) {
+            enc.label = "EndurePostComposite"
+            var compEnv = env
+            compEnv.fxParams.x = hasBloom ? bloomStrength : 0
+            var postComp = EndurePostUniform(
+                texelAndDir: SIMD4<Float>(1.0 / Float(w), 1.0 / Float(h), 0, 0),
+                params: SIMD4<Float>(0, 0, 0, hasBloom ? bloomStrength : 0),
+                projParams: .zero
+            )
+            enc.setRenderPipelineState(resources.postBloomCompositePipeline)
+            enc.setFragmentBytes(&postComp, length: MemoryLayout<EndurePostUniform>.stride, index: 0)
+            enc.setFragmentBytes(&compEnv, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
+            enc.setFragmentTexture(sceneColor, index: 0)
+            enc.setFragmentTexture(bloomAux, index: 1)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            enc.endEncoding()
         }
     }
 

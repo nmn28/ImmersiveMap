@@ -85,7 +85,7 @@ public struct EndureEnvironmentSettings: Equatable, Sendable {
                 snowDepthMeters: Float = 0,
                 wetness: Float = 0,
                 timeSeconds: Float? = nil,
-                bloomStrength: Float = 0.45,
+                bloomStrength: Float = 0.48,
                 ssaoStrength: Float = 0.35,
                 lightningFlash: Float = 0,
                 highlightSeed: Float = -1,

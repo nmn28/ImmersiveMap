@@ -204,13 +204,27 @@ final class TileRenderStore: @unchecked Sendable {
         workingSet.residentTiles()
     }
 
+    /// True when the tile loader's adaptive pacing has enough headroom for
+    /// speculative around/lead prefetching.
+    var isLoaderRoomy: Bool {
+        mapNeedsTile?.isRoomy ?? false
+    }
+
     /// `shown` is what the last frame's placements drew: kept resident
     /// while the planner keeps showing it (`TileWorkingSetStore`).
-    func requestTiles(_ tiles: [Tile], shown: Set<Tile> = [], frameIndex: UInt64? = nil) -> TileRequestResult {
+    /// `prefetch` holds request-only predictive / around tiles ordered after
+    /// visible tiles so visible tiles always go first.
+    func requestTiles(_ tiles: [Tile],
+                      prefetch: [Tile] = [],
+                      shown: Set<Tile> = [],
+                      frameIndex: UInt64? = nil) -> TileRequestResult {
         workingSet.updateDemandedTiles(tiles, shown: shown)
         var request: [Tile] = []
         var readyTilesCount = 0
+        var seen = Set<Tile>()
+        seen.reserveCapacity(tiles.count + prefetch.count)
         for tile in tiles {
+            seen.insert(tile)
             let residency = workingSet.residency(of: tile)
             // No ready tile to display; request it, load from disk or network
             // Also parse it and then store it in the working set
@@ -225,17 +239,24 @@ final class TileRenderStore: @unchecked Sendable {
                 }
             }
         }
+        let visibleRequestedCount = request.count
+        for tile in prefetch where seen.insert(tile).inserted {
+            let residency = workingSet.residency(of: tile)
+            if residency.isResident == false || residency.isCurrent == false {
+                request.append(tile)
+            }
+        }
         
         
-        // Send all missing tiles for loading
+        // Send all missing tiles for loading (visible tiles strictly first)
         mapNeedsTile!.request(tiles: request)
         tileTraceRecorder.record(.tileStoreRequest(frameIndex: frameIndex,
                                                    demanded: tiles.count,
                                                    ready: readyTilesCount,
-                                                   requested: request.count))
+                                                   requested: visibleRequestedCount))
 
         return TileRequestResult(readyTilesCount: readyTilesCount,
-                                 requestedTilesCount: request.count)
+                                 requestedTilesCount: visibleRequestedCount)
     }
 
     private var currentPreparation: Preparation {

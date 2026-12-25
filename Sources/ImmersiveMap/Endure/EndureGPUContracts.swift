@@ -51,23 +51,114 @@ struct EndureTileTransformUniforms {
     var tileWorldOffset: SIMD4<Float>
 }
 
-/// Swift mirror of `EndureBuildingCamera` / `EndureKitCamera` in generated
-/// `endure_buildings.metal`, `endure_kit_tiles.metal`, `endure_kits.metal` (144 bytes, 16-byte aligned).
+/// Swift mirror of `EndureBuildingCamera` in generated `endure_buildings*.metal` (160 bytes, 16-byte aligned).
 struct EndureBuildingCamera {
     var projectionView: simd_float4x4
     var cameraPos: SIMD4<Float>
     var lightProjectionView: simd_float4x4
+    /// `x = clipPlaneZ` (render world units), `y = 1` when clipping below `x`, `zw = pad`.
+    var clipPlane: SIMD4<Float>
 
     init(projectionView: simd_float4x4,
          cameraPos: SIMD4<Float>,
-         lightProjectionView: simd_float4x4 = matrix_identity_float4x4) {
+         lightProjectionView: simd_float4x4 = matrix_identity_float4x4,
+         clipPlane: SIMD4<Float> = .zero) {
         self.projectionView = projectionView
         self.cameraPos = cameraPos
         self.lightProjectionView = lightProjectionView
+        self.clipPlane = clipPlane
     }
 }
 
-typealias EndureKitCamera = EndureBuildingCamera
+/// Swift mirror of `EndureKitCamera` in generated `endure_kits.metal` and `endure_kit_tiles*.metal` (160 bytes, 16-byte aligned).
+struct EndureKitCamera {
+    var projectionView: simd_float4x4
+    var cameraPos: SIMD4<Float>
+    var lightProjectionView: simd_float4x4
+    /// Maps `in.worldPos * w + xyz` to render world space for `sampleShadowFactor` (`(0,0,0,1)` when already in world space).
+    var shadowWorldOriginScale: SIMD4<Float>
+
+    init(projectionView: simd_float4x4,
+         cameraPos: SIMD4<Float>,
+         lightProjectionView: simd_float4x4 = matrix_identity_float4x4,
+         shadowWorldOriginScale: SIMD4<Float> = SIMD4<Float>(0, 0, 0, 1)) {
+        self.projectionView = projectionView
+        self.cameraPos = cameraPos
+        self.lightProjectionView = lightProjectionView
+        self.shadowWorldOriginScale = shadowWorldOriginScale
+    }
+}
+
+/// Byte-for-byte mirror of Naga's generated `ShadowCascade` (112 bytes) in `endure_*.metal`.
+struct EndureShadowCascadeUniform {
+    var worldToShadowTexture: simd_float4x4
+    var tentSpread: Float
+    var fadeStartDistance: Float
+    var depthBias: Float
+    var fadeEndDistance: Float
+    var uvMinimum: SIMD2<Float>
+    var uvMaximum: SIMD2<Float>
+    var normalOffsetWorld: Float
+    var _padding0: Float = 0
+    var texelSizeUV: SIMD2<Float>
+
+    init(from c: ShadowCascadeUniform) {
+        self.worldToShadowTexture = c.worldToShadowTexture
+        self.tentSpread = c.tentSpread
+        self.fadeStartDistance = c.fadeStartDistance
+        self.depthBias = c.depthBias
+        self.fadeEndDistance = c.fadeEndDistance
+        self.uvMinimum = c.uvMinimum
+        self.uvMaximum = c.uvMaximum
+        self.normalOffsetWorld = c.normalOffsetWorld
+        self.texelSizeUV = c.texelSizeUV
+    }
+}
+
+/// Byte-for-byte mirror of Naga's generated `Shadow` (320 bytes, matching `shadow.wgsl`)
+/// where `eyeAndStrength` packs `strength` in `.w` (offset +12) unlike Swift's `ShadowUniform` (offset +16).
+struct EndureShadowUniform {
+    var near: EndureShadowCascadeUniform
+    var far: EndureShadowCascadeUniform
+    var eyeAndStrength: SIMD4<Float>
+    var lightDirectionAndPad: SIMD4<Float>
+    var tintAndPad: SIMD4<Float>
+    var fadeCenterAndPad: SIMD4<Float>
+
+    init(from s: ShadowUniform) {
+        self.near = EndureShadowCascadeUniform(from: s.near)
+        self.far = EndureShadowCascadeUniform(from: s.far)
+        self.eyeAndStrength = SIMD4<Float>(s.eye.x, s.eye.y, s.eye.z, s.strength)
+        self.lightDirectionAndPad = SIMD4<Float>(s.lightDirection.x, s.lightDirection.y, s.lightDirection.z, 0)
+        self.tintAndPad = SIMD4<Float>(s.tint.x, s.tint.y, s.tint.z, 0)
+        self.fadeCenterAndPad = SIMD4<Float>(s.fadeCenter.x, s.fadeCenter.y, 0, 0)
+    }
+
+    static let disabled = EndureShadowUniform(from: .disabled)
+}
+
+/// Swift mirror of `EndurePostUniform` in generated `endure_post.metal` (48 bytes).
+struct EndurePostUniform {
+    var texelAndDir: SIMD4<Float>
+    var params: SIMD4<Float>
+    var projParams: SIMD4<Float>
+}
+
+/// Swift mirror of `EndureLightCamera` in generated `endure_lights.metal` (144 bytes).
+struct EndureLightCamera {
+    var projectionView: simd_float4x4
+    var eyeAndMetersPerUnit: SIMD4<Float>
+    var camRightAndFovX: SIMD4<Float>
+    var camUpAndFovY: SIMD4<Float>
+    var camForwardAndNear: SIMD4<Float>
+    var farViewportAndNight: SIMD4<Float>
+}
+
+/// Swift mirror of `LightInstanceIn` in generated `endure_lights.metal` (32 bytes).
+struct EndureLightInstance {
+    var originAndRadius: SIMD4<Float>
+    var colorAndIntensity: SIMD4<Float>
+}
 
 /// Swift mirror of `EndureBuildingTile` / `EndureKitTile` (80 bytes, 16-byte aligned).
 struct EndureBuildingTile {
@@ -77,10 +168,20 @@ struct EndureBuildingTile {
 
 typealias EndureKitTileUniform = EndureBuildingTile
 
-/// Swift mirror of `EndureWaterCamera` in `endure_water.metal` (80 bytes, 16-byte aligned).
+/// Swift mirror of `EndureWaterCamera` in `endure_water.metal` (96 bytes, 16-byte aligned).
 struct EndureWaterCamera {
     var projectionView: simd_float4x4
     var cameraPos: SIMD4<Float>
+    /// `(reflectionStrength, planeZWorld, 1/widthPx, 1/heightPx)`.
+    var reflectionParams: SIMD4<Float>
+
+    init(projectionView: simd_float4x4,
+         cameraPos: SIMD4<Float>,
+         reflectionParams: SIMD4<Float> = .zero) {
+        self.projectionView = projectionView
+        self.cameraPos = cameraPos
+        self.reflectionParams = reflectionParams
+    }
 }
 
 /// Swift mirror of `EndureWaterTile` in `endure_water.metal` (80 bytes, 16-byte aligned).
@@ -951,6 +1052,21 @@ enum EndureVertexDescriptors {
 
         vd.layouts[1].stride = MemoryLayout<EndureKitTileInstance>.stride
         vd.layouts[1].stepFunction = .perInstance
+        return vd
+    }
+
+    static func lightInstance() -> MTLVertexDescriptor {
+        let vd = MTLVertexDescriptor()
+        vd.attributes[0].format = .float4
+        vd.attributes[0].offset = 0
+        vd.attributes[0].bufferIndex = 0
+
+        vd.attributes[1].format = .float4
+        vd.attributes[1].offset = 16
+        vd.attributes[1].bufferIndex = 0
+
+        vd.layouts[0].stride = MemoryLayout<EndureLightInstance>.stride
+        vd.layouts[0].stepFunction = .perInstance
         return vd
     }
 }

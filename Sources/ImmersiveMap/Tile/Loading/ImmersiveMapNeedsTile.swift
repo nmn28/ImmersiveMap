@@ -97,6 +97,8 @@ final class ImmersiveMapNeedsTile: @unchecked Sendable {
     private var wantedTilePriorities: [Tile: Int] = [:]
     private var nextTaskGeneration: UInt64 = 1
     private let maxConcurrentFetches: Int
+    private let adaptivePacing: Bool
+    private var pace: TilePace
     private let maxConcurrentPrepares: Int
     private let maxConcurrentDiskLoads: Int
     private let stageDeadlines: StageDeadlines
@@ -148,6 +150,7 @@ final class ImmersiveMapNeedsTile: @unchecked Sendable {
                                                         preparedTileCacheIdentity: preparedTileCacheIdentity,
                                                         geometryTransport: geometryTransport),
                   maxConcurrentPrepares: config.tiles.parsing.maximumConcurrentParses,
+                  adaptivePacing: true,
                   tileTraceRecorder: tileTraceRecorder,
                   tileLoadingStatusReporter: tileLoadingStatusReporter)
     }
@@ -159,6 +162,7 @@ final class ImmersiveMapNeedsTile: @unchecked Sendable {
          maxConcurrentPrepares: Int? = nil,
          maxConcurrentDiskLoads: Int = ImmersiveMapNeedsTile.defaultMaxConcurrentDiskLoads,
          stageDeadlines: StageDeadlines = .default,
+         adaptivePacing: Bool = false,
          now: @escaping () -> Date = Date.init,
          retryWakeScheduler: @escaping (TimeInterval, DispatchWorkItem) -> Void = { delay, workItem in
              DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
@@ -167,6 +171,8 @@ final class ImmersiveMapNeedsTile: @unchecked Sendable {
          tileTraceRecorder: TileTraceRecorder = TileTraceRecorder(),
          tileLoadingStatusReporter: TileLoadingStatusReporter? = nil) {
         self.maxConcurrentFetches = config.tiles.network.maxConcurrentFetches
+        self.adaptivePacing = adaptivePacing
+        self.pace = TilePace(initialWindow: max(TilePace.initialWindow, min(config.tiles.network.maxConcurrentFetches, TilePace.maxWindow)))
         self.maxConcurrentPrepares = max(1, maxConcurrentPrepares ?? config.tiles.parsing.maximumConcurrentParses)
         self.maxConcurrentDiskLoads = max(1, maxConcurrentDiskLoads)
         self.stageDeadlines = stageDeadlines
@@ -211,6 +217,19 @@ final class ImmersiveMapNeedsTile: @unchecked Sendable {
     /// Whether the tile would come back from the prepared disk cache without
     /// a network request: false without a disk stage. Lock only, so the
     /// demand planner can ask per frame.
+    /// Effective concurrent network download limit (adaptive `TilePace` 2...24 in production,
+    /// fixed `maxConcurrentFetches` in deterministic unit tests).
+    private var currentMaxConcurrentFetchesLocked: Int {
+        adaptivePacing ? pace.window : maxConcurrentFetches
+    }
+
+    /// True when adaptive pacing has enough headroom for speculative around/lead prefetch.
+    var isRoomy: Bool {
+        stateQueue.sync {
+            adaptivePacing ? pace.isRoomy : (maxConcurrentFetches >= 6)
+        }
+    }
+
     func isPreparedOnDisk(_ tile: Tile) -> Bool {
         usesDiskStage && loadPipeline.isPreparedOnDisk(tile)
     }
@@ -271,7 +290,7 @@ final class ImmersiveMapNeedsTile: @unchecked Sendable {
         }
 
         let entryLaneInFlightCount = usesDiskStage ? diskInFlightCount : networkInFlightCount
-        let entryLaneLimit = usesDiskStage ? maxConcurrentDiskLoads : maxConcurrentFetches
+        let entryLaneLimit = usesDiskStage ? maxConcurrentDiskLoads : currentMaxConcurrentFetchesLocked
         if entryLaneInFlightCount >= entryLaneLimit {
             pendingTilesQueue.enqueue(tile)
             tileTraceRecorder.record(.tileSchedulerEnqueued(tile, inFlight: entryLaneInFlightCount))
@@ -463,7 +482,7 @@ final class ImmersiveMapNeedsTile: @unchecked Sendable {
                   ongoingTasks[tile]?.stage == .networkQueued else {
                 return false
             }
-            if networkInFlightCount < maxConcurrentFetches {
+            if networkInFlightCount < currentMaxConcurrentFetchesLocked {
                 startNetworkStageLocked(tile: tile, generation: generation)
             } else {
                 queuedNetworkWork.append(QueuedNetworkWork(tile: tile, generation: generation))
@@ -493,7 +512,7 @@ final class ImmersiveMapNeedsTile: @unchecked Sendable {
     // Must be called only from within `stateQueue`.
     private func startNextQueuedNetworkWorkLocked() {
         dispatchPrecondition(condition: .onQueue(stateQueue))
-        while networkInFlightCount < maxConcurrentFetches, queuedNetworkWork.isEmpty == false {
+        while networkInFlightCount < currentMaxConcurrentFetchesLocked, queuedNetworkWork.isEmpty == false {
             queuedNetworkWork.removeAll { work in
                 ongoingTasks[work.tile]?.generation != work.generation
                     || ongoingTasks[work.tile]?.stage != .networkQueued
@@ -547,7 +566,11 @@ final class ImmersiveMapNeedsTile: @unchecked Sendable {
         let signpostState = signposter.beginInterval("tileDownload",
                                                      id: signposter.makeSignpostID(),
                                                      "\(tile.z)/\(tile.x)/\(tile.y)")
+        let startedAt = now()
         let downloadResult = await loadPipeline.download(tile: tile)
+        let completedAt = now()
+        let durationMs = completedAt.timeIntervalSince(startedAt) * 1000.0
+        let nowMs = completedAt.timeIntervalSinceReferenceDate * 1000.0
         signposter.endInterval("tileDownload", signpostState)
         if Task.isCancelled {
             return nil
@@ -556,6 +579,9 @@ final class ImmersiveMapNeedsTile: @unchecked Sendable {
         switch downloadResult {
         case let .success(data, _):
             guard recordCurrentTaskEvent(tile: tile, generation: generation, event: {
+                if adaptivePacing {
+                    pace.arrived(durationMs: durationMs, bytes: data.count, nowMs: nowMs, isModel: false, fromCache: false)
+                }
                 tileLoadingStatusReporter?.recordNetworkSucceeded(tile: tile,
                                                                   bytes: data.count)
                 tileTraceRecorder.record(.tileDownloadSuccess(tile, bytes: data.count))
@@ -565,6 +591,14 @@ final class ImmersiveMapNeedsTile: @unchecked Sendable {
         case let .failure(downloadFailure):
             let failureDescription = Self.downloadFailureDescription(downloadFailure)
             guard recordCurrentTaskEvent(tile: tile, generation: generation, event: {
+                if adaptivePacing {
+                    switch downloadFailure {
+                    case .network, .rateLimited, .server:
+                        pace.stalled()
+                    default:
+                        break
+                    }
+                }
                 tileLoadingStatusReporter?.recordNetworkFailed(tile: tile,
                                                                reason: failureDescription)
                 tileTraceRecorder.record(.tileDownloadFailed(tile,
@@ -983,6 +1017,9 @@ final class ImmersiveMapNeedsTile: @unchecked Sendable {
                 freedEntrySlots += 1
             case .network:
                 networkInFlightCount = max(0, networkInFlightCount - 1)
+                if adaptivePacing {
+                    pace.stalled()
+                }
                 if usesDiskStage == false {
                     freedEntrySlots += 1
                 }

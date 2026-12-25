@@ -638,9 +638,13 @@ final class EndureBuildingPickingTests: XCTestCase {
         enc.setVertexBytes(&tileUniform, length: MemoryLayout<EndureKitTileUniform>.stride, index: 3)
         enc.setVertexBytes(&disabledRelief, length: MemoryLayout<EndureKitReliefUniforms>.stride, index: 4)
         enc.setVertexTexture(resources.fallbackReliefTexture, index: 0)
+        let shadowFallback = FallbackDepthTexture.make(device: device, pixelFormat: .depth32Float, arrayLength: 2, label: "TestShadowFallback")
+        var disabledShadow = EndureShadowUniform.disabled
         enc.setFragmentBytes(&camera, length: MemoryLayout<EndureBuildingCamera>.stride, index: 0)
         enc.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
-        enc.setFragmentTexture(paletteTex, index: 0)
+        enc.setFragmentBytes(&disabledShadow, length: MemoryLayout<EndureShadowUniform>.stride, index: 2)
+        enc.setFragmentTexture(shadowFallback, index: 0)
+        enc.setFragmentTexture(paletteTex, index: 1)
         enc.drawIndexedPrimitives(type: .triangle,
                                   indexCount: packed.layout.stdIndexCount,
                                   indexType: .uint32,

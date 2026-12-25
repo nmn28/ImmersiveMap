@@ -15,6 +15,8 @@ final class FrameAttachmentStore {
     private let transientStorageMode: MTLStorageMode
     private var colorTexture: MTLTexture?
     private var postProcessingInputTexture: MTLTexture?
+    private var endurePostOutputTexture: MTLTexture?
+    private var endurePostOutputActive = false
     private var depthTexture: MTLTexture?
     /// The multisampled world depth resolved to one sample for the label
     /// pass to read, on frames that keep it.
@@ -49,6 +51,41 @@ final class FrameAttachmentStore {
 
     var currentPostProcessingInputTexture: MTLTexture? {
         postProcessingInputTexture
+    }
+
+    /// Texture fed into the FXAA post-processing pass: the Endure post output when
+    /// Endure post-processing ran this frame, else the raw world post-processing input.
+    var currentFXAAInputTexture: MTLTexture? {
+        endurePostOutputActive ? (endurePostOutputTexture ?? postProcessingInputTexture) : postProcessingInputTexture
+    }
+
+    func setEndurePostOutputActive(_ active: Bool) {
+        endurePostOutputActive = active
+    }
+
+    func ensureEndurePostOutputTexture(drawSize: CGSize,
+                                       pixelFormat: MTLPixelFormat) -> MTLTexture? {
+        let width = Int(drawSize.width)
+        let height = Int(drawSize.height)
+        guard width > 0, height > 0 else { return nil }
+
+        if let endurePostOutputTexture,
+           endurePostOutputTexture.width == width,
+           endurePostOutputTexture.height == height,
+           endurePostOutputTexture.pixelFormat == pixelFormat {
+            return endurePostOutputTexture
+        }
+
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pixelFormat,
+                                                                  width: width,
+                                                                  height: height,
+                                                                  mipmapped: false)
+        descriptor.usage = [.renderTarget, .shaderRead]
+        descriptor.storageMode = .private
+        let newTexture = metalDevice.makeTexture(descriptor: descriptor)
+        newTexture?.label = "EndurePostOutputTexture"
+        endurePostOutputTexture = newTexture
+        return newTexture
     }
 
     var sampleCount: Int {
@@ -265,6 +302,8 @@ final class FrameAttachmentStore {
     func reset() {
         colorTexture = nil
         postProcessingInputTexture = nil
+        endurePostOutputTexture = nil
+        endurePostOutputActive = false
         depthTexture = nil
         overlayDepthTexture = nil
         shadowMapTexture = nil

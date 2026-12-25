@@ -176,6 +176,9 @@ final class EndureReliefLiftsTests: XCTestCase {
         enc.setDepthStencilState(resources.surfaceMaskState)
         enc.setStencilReferenceValue(TileSourceStencilPriority.surfaceMaskBit)
 
+        let shadowFallback = FallbackDepthTexture.make(device: device, pixelFormat: .depth32Float, arrayLength: 2, label: "TestReliefShadowFallback")
+        var disabledShadow = EndureShadowUniform.disabled
+
         // Building with GPU relief lifts
         enc.setRenderPipelineState(resources.buildingPipeline)
         enc.setVertexBuffer(bldgVB, offset: 0, index: 0)
@@ -186,8 +189,10 @@ final class EndureReliefLiftsTests: XCTestCase {
         enc.setVertexBytes(&liftBufSize, length: MemoryLayout<UInt32>.stride, index: 6)
         enc.setFragmentBytes(&bldgCam, length: MemoryLayout<EndureBuildingCamera>.stride, index: 0)
         enc.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
+        enc.setFragmentBytes(&disabledShadow, length: MemoryLayout<EndureShadowUniform>.stride, index: 2)
         enc.setFragmentTexture(resources.fallbackWhiteTexture, index: 0)
         enc.setFragmentTexture(resources.fallbackFacadeTexture, index: 1)
+        enc.setFragmentTexture(shadowFallback, index: 2)
         enc.drawIndexedPrimitives(type: .triangle, indexCount: quadIdx.count, indexType: .uint32, indexBuffer: quadIB, indexBufferOffset: 0)
 
         // Kit tile with GPU relief lift
@@ -200,7 +205,9 @@ final class EndureReliefLiftsTests: XCTestCase {
         enc.setVertexTexture(reliefTex, index: 0)
         enc.setFragmentBytes(&bldgCam, length: MemoryLayout<EndureBuildingCamera>.stride, index: 0)
         enc.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
-        enc.setFragmentTexture(resources.fallbackKitPaletteTexture, index: 0)
+        enc.setFragmentBytes(&disabledShadow, length: MemoryLayout<EndureShadowUniform>.stride, index: 2)
+        enc.setFragmentTexture(shadowFallback, index: 0)
+        enc.setFragmentTexture(resources.fallbackKitPaletteTexture, index: 1)
         enc.drawIndexedPrimitives(type: .triangle, indexCount: kitPacked.layout.stdIndexCount, indexType: .uint32, indexBuffer: kitPacked.buffer, indexBufferOffset: kitPacked.layout.stdIndexOffset, instanceCount: 1)
 
         // Contact-shadow ring + Water with GPU relief lift
@@ -221,6 +228,7 @@ final class EndureReliefLiftsTests: XCTestCase {
         enc.setVertexTexture(reliefTex, index: 0)
         enc.setFragmentBytes(&waterCam, length: MemoryLayout<EndureWaterCamera>.stride, index: 0)
         enc.setFragmentBytes(&env, length: MemoryLayout<EndureEnvironmentUniforms>.stride, index: 1)
+        enc.setFragmentTexture(resources.fallbackTransparentTexture, index: 0)
         enc.drawIndexedPrimitives(type: .triangle, indexCount: quadIdx.count, indexType: .uint32, indexBuffer: quadIB, indexBufferOffset: 0)
 
         enc.endEncoding()

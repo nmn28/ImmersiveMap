@@ -127,11 +127,10 @@ class TileDownloader: @unchecked Sendable {
 
     static func makeSessionConfiguration(maxConcurrentFetches: Int = 5) -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.default
-        // The loader dispatches up to maxConcurrentFetches tile requests at
-        // once; matching the per-host connection cap keeps none of them queued
-        // behind Foundation's smaller default when HTTP/1.1 is negotiated.
-        // HTTP/2 and HTTP/3 multiplex on fewer connections regardless.
-        configuration.httpMaximumConnectionsPerHost = max(1, maxConcurrentFetches)
+        // The loader uses adaptive TilePace concurrency (2...24); allow up to
+        // max(TilePace.maxWindow, maxConcurrentFetches) per-host connections so
+        // URLSession never queues behind Foundation's default on HTTP/1.1.
+        configuration.httpMaximumConnectionsPerHost = max(TilePace.maxWindow, maxConcurrentFetches)
         // A tile that stops delivering data for 30 s (sliding idle timeout)
         // or takes over 60 s in total has failed for map purposes; the
         // Foundation defaults (60 s idle, 7 days total) would hold one of

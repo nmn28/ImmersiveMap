@@ -58,6 +58,9 @@ final class TileWorkingSetSubsystem: RenderSubsystem {
     private var plannedMissingTerrain: [Tile] = []
     private var latestRequestedTilesCount: Int = 0
     private var latestCounts = (visible: 0, demanded: 0, ready: 0)
+    private let predictor = TilePredictor()
+    private var lastPredictorCamera: TilePredictorCamera?
+    private var lastAroundCoverageVersion: UInt64?
 
     init(tileRenderStore: TileRenderStore,
          tileTraceRecorder: TileTraceRecorder,
@@ -178,12 +181,44 @@ final class TileWorkingSetSubsystem: RenderSubsystem {
         let reliefActive = groundRelief?.isActive ?? false
         let reliefVersion = terrainDemand?.version
         let terrainInFlight = terrainDemand?.hasLoadsPending ?? false
+        // Predictive & around prefetch (request-only; drawn camera unchanged; visible tiles always first).
+        let predictorCamera = TilePredictorCamera(
+            centerMercator: visibleContent.centerWorldMercator,
+            zoom: frameContext.zoom,
+            bearing: Double(frameContext.mapCameraState.bearing),
+            pitch: Double(frameContext.mapCameraState.pitch),
+            width: max(Double(frameContext.drawSize.width) / max(Double(frameContext.pixelsPerPoint), 1.0), 1.0),
+            height: max(Double(frameContext.drawSize.height) / max(Double(frameContext.pixelsPerPoint), 1.0), 1.0)
+        )
+        let cameraMoved: Bool
+        if let prev = lastPredictorCamera {
+            cameraMoved = abs(prev.centerMercator.x - predictorCamera.centerMercator.x) > 1e-9
+                || abs(prev.centerMercator.y - predictorCamera.centerMercator.y) > 1e-9
+                || abs(prev.zoom - predictorCamera.zoom) > 1e-6
+                || abs(prev.bearing - predictorCamera.bearing) > 1e-6
+                || abs(prev.pitch - predictorCamera.pitch) > 1e-6
+        } else {
+            cameraMoved = false
+        }
+        lastPredictorCamera = predictorCamera
+        let leadCamera = predictor.lead(camera: predictorCamera,
+                                        moving: cameraMoved,
+                                        nowMs: frameContext.time * 1000.0,
+                                        reach: 1.0)
+        let needsAroundPrefetch = frameContext.renderSurfaceMode == .flat
+            && leadCamera == nil
+            && latestRequestedTilesCount == 0
+            && lastAroundCoverageVersion != coverageVersion
+            && targets.isEmpty == false
+
         if coverageVersion == plannedCoverageVersion,
            tileRenderStore.cacheContentVersion == plannedContentVersion,
            reliefActive == plannedReliefActive,
            reliefVersion == plannedReliefVersion,
            latestRequestedTilesCount == 0,
-           terrainInFlight == false {
+           terrainInFlight == false,
+           leadCamera == nil,
+           needsAroundPrefetch == false {
             publishState(frameContext: frameContext,
                          visibleTilesCount: latestCounts.visible,
                          readyTilesCount: latestCounts.ready,
@@ -219,7 +254,27 @@ final class TileWorkingSetSubsystem: RenderSubsystem {
         let demand = drawsBackdrop && prioritizedDemand.contains(Self.horizonBackdropTile) == false
             ? prioritizedDemand + [Self.horizonBackdropTile]
             : prioritizedDemand
+        var prefetchTiles: [Tile] = []
+        if frameContext.renderSurfaceMode == .flat, targets.isEmpty == false {
+            let maxPrefetchZoom = max(0, tileZoomLevel)
+            let visibleCoords = Set(demandedSourceTiles.map { TileAround.TileCoord(z: $0.z, x: $0.x, y: $0.y) })
+            if let lead = leadCamera {
+                let coords = TileAround.predictedTiles(visible: visibleCoords,
+                                                       lead: lead,
+                                                       zoom: maxPrefetchZoom,
+                                                       maxTiles: 16)
+                prefetchTiles = coords.map { Tile(x: $0.x, y: $0.y, z: $0.z) }
+            } else if latestRequestedTilesCount == 0 || tileRenderStore.isLoaderRoomy {
+                let coords = TileAround.aroundTiles(visible: visibleCoords,
+                                                    camera: predictorCamera,
+                                                    zoom: maxPrefetchZoom,
+                                                    maxTiles: 16)
+                prefetchTiles = coords.map { Tile(x: $0.x, y: $0.y, z: $0.z) }
+                lastAroundCoverageVersion = coverageVersion
+            }
+        }
         let tileRequestResult = tileRenderStore.requestTiles(demand,
+                                                             prefetch: prefetchTiles,
                                                              shown: shownTiles,
                                                              frameIndex: frameContext.frameIndex)
         let contentVersion = tileRenderStore.cacheContentVersion
