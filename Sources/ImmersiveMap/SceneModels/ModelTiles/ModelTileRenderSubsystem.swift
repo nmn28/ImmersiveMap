@@ -68,6 +68,8 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
     private let shadowFallbackTexture: MTLTexture
     private var drawItems: [ModelTileDrawItem] = []
     private var shadowCasterItems: [ModelTileDrawItem] = []
+    private var lastGroundFog: GroundFogUniform?
+    private var lastNightFactor: Float = 0
     /// The models draw from `ModelArchiveSettings.minimumZoom`, each tile
     /// coming up out of the ground (`ExtrusionRise`) over `riseSeconds`
     /// from the frame it is first drawn in: when the camera reaches the
@@ -112,6 +114,8 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
         riseSeconds = frameContext.services.settings.scene.extrusion.riseSeconds
         drawItems.removeAll(keepingCapacity: true)
         shadowCasterItems.removeAll(keepingCapacity: true)
+        lastGroundFog = GroundFogUniform.resolveForBuildings(frameContext: frameContext)
+        lastNightFactor = frameContext.nightFactor
         let store = self.store
         let horizonStore = self.horizonStore
         guard store != nil || horizonStore != nil else { return }
@@ -323,15 +327,16 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
             let depth = Self.loweredDepth(mesh: mesh, placement: placement, heightScale: heightScale)
             let tileToWorldMatrix = Matrix.translationMatrix(x: 0, y: 0, z: -depth) * liftedModelMatrix
             let metersPerTileUnit = Self.metersPerTileUnit(for: mesh.tile)
+            let center = placement.origin + (mesh.boundsMinimum + mesh.boundsMaximum) * 0.5 * placement.scale
+                + SIMD3<Float>(0, 0, liftWorldZ - depth)
             let item = Self.drawItem(mesh: mesh,
                                      placement: placement,
                                      liftedModelMatrix: liftedModelMatrix,
                                      liftWorldZ: liftWorldZ,
                                      heightScale: heightScale,
                                      landmarksOnly: landmarksOnly,
-                                     metersPerTileUnit: metersPerTileUnit)
-            let center = placement.origin + (mesh.boundsMinimum + mesh.boundsMaximum) * 0.5 * placement.scale
-                + SIMD3<Float>(0, 0, liftWorldZ - depth)
+                                     metersPerTileUnit: metersPerTileUnit,
+                                     centerXY: SIMD2<Float>(center.x, center.y))
             let radius = simd_length(mesh.boundsMaximum - mesh.boundsMinimum) * 0.5 * placement.scale
             guard radius > 0 else { return }
 
@@ -440,7 +445,8 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
                                  liftWorldZ: Float,
                                  heightScale: Float,
                                  landmarksOnly: Bool,
-                                 metersPerTileUnit: Float) -> ModelTileDrawItem {
+                                 metersPerTileUnit: Float,
+                                 centerXY: SIMD2<Float> = .zero) -> ModelTileDrawItem {
         let depth = loweredDepth(mesh: mesh, placement: placement, heightScale: heightScale)
         let tileToWorldMatrix = Matrix.translationMatrix(x: 0, y: 0, z: -depth) * liftedModelMatrix
         return ModelTileDrawItem(mesh: mesh,
@@ -448,7 +454,8 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
                                  isRising: heightScale < 1,
                                  landmarksOnly: landmarksOnly,
                                  groundClipZ: liftWorldZ,
-                                 metersPerTileUnit: metersPerTileUnit)
+                                 metersPerTileUnit: metersPerTileUnit,
+                                 centerXY: centerXY)
     }
 
     /// How far a tile risen to `heightScale` stands lowered into the ground.
@@ -701,6 +708,30 @@ final class ModelTileRenderSubsystem: RenderSubsystem, RenderPassAvailabilityPro
         default:
             return
         }
+    }
+
+    /// Draws archive model tiles into the mirrored half-res planar water reflection pass.
+    /// Zero cost when water reflection is inactive (not called).
+    func encodeReflection(encoder: MTLRenderCommandEncoder,
+                          mirrorPV: simd_float4x4,
+                          mirrorEye: SIMD3<Float>,
+                          waterClipZ: Float,
+                          cameraEye: SIMD3<Float>,
+                          metersPerUnit: Float,
+                          depthState: MTLDepthStencilState) {
+        guard drawItems.isEmpty == false, let groundFog = lastGroundFog else { return }
+        let mirrorCam = CameraUniform(matrix: mirrorPV, eye: mirrorEye, padding: 0)
+        ModelTileDrawer.drawReflection(renderEncoder: encoder,
+                                       mirrorCameraUniform: mirrorCam,
+                                       waterClipZ: waterClipZ,
+                                       cameraEye: cameraEye,
+                                       metersPerUnit: metersPerUnit,
+                                       groundFog: groundFog,
+                                       items: drawItems,
+                                       nightFactor: lastNightFactor,
+                                       pipeline: pipeline,
+                                       depthState: depthState,
+                                       shadowFallbackTexture: shadowFallbackTexture)
     }
 
     func handleMemoryWarning() {

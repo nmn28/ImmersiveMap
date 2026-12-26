@@ -264,7 +264,8 @@ final class TileWorkingSetSubsystem: RenderSubsystem {
                                                        zoom: maxPrefetchZoom,
                                                        maxTiles: 16)
                 prefetchTiles = coords.map { Tile(x: $0.x, y: $0.y, z: $0.z) }
-            } else if latestRequestedTilesCount == 0 || tileRenderStore.isLoaderRoomy {
+            } else if TileLowDataMonitor.shared.isConstrained == false,
+                      latestRequestedTilesCount == 0 || tileRenderStore.isLoaderRoomy {
                 let coords = TileAround.aroundTiles(visible: visibleCoords,
                                                     camera: predictorCamera,
                                                     zoom: maxPrefetchZoom,

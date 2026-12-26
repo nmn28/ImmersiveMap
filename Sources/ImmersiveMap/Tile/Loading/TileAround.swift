@@ -4,7 +4,37 @@
 // Reference: https://github.com/tiltshift-maps/tiltshift/blob/main/src/tiles/around.ts
 
 import Foundation
+import Network
 import simd
+
+/// Tracks iOS/macOS Low Data Mode (`NWPath.isConstrained`) so speculative
+/// around-tile preloading pauses automatically while visible tiles stay unaffected.
+public final class TileLowDataMonitor: @unchecked Sendable {
+    public static let shared = TileLowDataMonitor()
+
+    private let lock = NSLock()
+    private var _isConstrained: Bool = false
+    private let monitor: NWPathMonitor
+    private let queue = DispatchQueue(label: "io.endure.tile.lowdata", qos: .utility)
+
+    private init() {
+        let monitor = NWPathMonitor()
+        self.monitor = monitor
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            self.lock.lock()
+            self._isConstrained = path.isConstrained
+            self.lock.unlock()
+        }
+        monitor.start(queue: queue)
+    }
+
+    public var isConstrained: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isConstrained
+    }
+}
 
 /// Computes surrounding prefetch tiles (~0.7 screens around the current camera
 /// at rest, or around a predicted lead camera during motion), excluding visible

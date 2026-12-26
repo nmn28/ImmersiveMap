@@ -36,6 +36,8 @@ struct ModelTileDrawItem {
     /// used to map tile-space coordinates into metric `(east_m, north_m, up_m)` for
     /// class-1 window cell hashing. Defaults to `1.0` for synthetic metric-unit fixtures.
     var metersPerTileUnit: Float = 1.0
+    /// Bounding-sphere center XY in render world units for reflection distance culling.
+    var centerXY: SIMD2<Float> = .zero
 }
 
 enum ModelTileDrawer {
@@ -104,6 +106,60 @@ enum ModelTileDrawer {
         renderEncoder.setCullMode(.none)
         renderEncoder.setFrontFacing(.clockwise)
         renderEncoder.setDepthStencilState(depthDisabledState)
+    }
+
+    /// Mirrored planar water reflection draw: clipped below `waterClipZ`,
+    /// 3200 m horizontal distance limit matching procedural buildings, `depthBias = 0`.
+    static func drawReflection(renderEncoder: MTLRenderCommandEncoder,
+                               mirrorCameraUniform: CameraUniform,
+                               waterClipZ: Float,
+                               cameraEye: SIMD3<Float>,
+                               metersPerUnit: Float,
+                               groundFog: GroundFogUniform,
+                               items: [ModelTileDrawItem],
+                               nightFactor: Float,
+                               pipeline: ModelTilePipeline,
+                               depthState: MTLDepthStencilState,
+                               shadowFallbackTexture: MTLTexture) {
+        guard items.isEmpty == false else { return }
+
+        var bound = false
+        var cameraUniformValue = mirrorCameraUniform
+        var depthBiasValue: Float = 0
+        var shadowUniformValue = ShadowUniform.disabled
+        let clampedNight = min(max(nightFactor, 0), 1)
+        var regularLighting = ModelTileLightingUniform(nightFactor: clampedNight,
+                                                       landmarkUplight: 0,
+                                                       isLandmark: 0,
+                                                       groundClipZ: waterClipZ)
+        var landmarkLighting = ModelTileLightingUniform(nightFactor: clampedNight,
+                                                        landmarkUplight: clampedNight > 0.01 ? clampedNight : 0,
+                                                        isLandmark: 1,
+                                                        groundClipZ: waterClipZ)
+
+        for item in items where item.mesh.indexCount > 0 {
+            let distM = hypot(item.centerXY.x - cameraEye.x, item.centerXY.y - cameraEye.y) * metersPerUnit
+            if distM > 3200.0 { continue }
+            if !bound {
+                renderEncoder.setRenderPipelineState(pipeline.reflectionPipelineState)
+                renderEncoder.setDepthStencilState(depthState)
+                renderEncoder.setFrontFacing(.counterClockwise)
+                renderEncoder.setCullMode(.none)
+                renderEncoder.setVertexBytes(&cameraUniformValue, length: MemoryLayout<CameraUniform>.stride, index: 1)
+                renderEncoder.setVertexBytes(&depthBiasValue, length: MemoryLayout<Float>.stride, index: 3)
+                renderEncoder.setFragmentBytes(&shadowUniformValue, length: MemoryLayout<ShadowUniform>.stride, index: 4)
+                renderEncoder.setFragmentTexture(shadowFallbackTexture, index: 1)
+                renderEncoder.setFragmentSamplerState(pipeline.baseColorSampler, index: 0)
+                GroundFogUniform.bind(groundFog, encoder: renderEncoder)
+                bound = true
+            }
+            var clippedItem = item
+            clippedItem.groundClipZ = waterClipZ
+            drawColorRanges(of: clippedItem,
+                            renderEncoder: renderEncoder,
+                            regularLighting: &regularLighting,
+                            landmarkLighting: &landmarkLighting)
+        }
     }
 
     private static func drawColorRanges(of item: ModelTileDrawItem,

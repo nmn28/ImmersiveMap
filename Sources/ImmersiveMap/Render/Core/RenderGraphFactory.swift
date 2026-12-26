@@ -118,6 +118,15 @@ enum RenderGraphFactory {
                                                               reliefStore: context.groundRelief?.store,
                                                               shadowMapTextureProvider: shadowMapTextureProvider,
                                                               shadowFallbackTexture: shadows.shadowFallbackTexture)
+        endureWorldSubsystem.modelTileReflectionEncoder = { [weak modelTileSubsystem] encoder, mirrorPV, mirrorEye, waterClipZ, cameraEye, metersPerUnit, depthState in
+            modelTileSubsystem?.encodeReflection(encoder: encoder,
+                                                 mirrorPV: mirrorPV,
+                                                 mirrorEye: mirrorEye,
+                                                 waterClipZ: waterClipZ,
+                                                 cameraEye: cameraEye,
+                                                 metersPerUnit: metersPerUnit,
+                                                 depthState: depthState)
+        }
         let flatMapSurfaceSubsystem = FlatMapSurfaceRenderSubsystem(tilePipeline: shared.get(FlatGroundSharedResources.self).pipeline,
                                                                     groundOwnerState: tileDepth.groundOwner,
                                                                     tileStencilTestState: tileDepth.tileStencilTest,

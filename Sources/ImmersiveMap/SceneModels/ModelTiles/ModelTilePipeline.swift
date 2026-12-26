@@ -13,6 +13,9 @@ final class ModelTilePipeline {
     /// The opaque pipeline with `kModelTileClipsBelowGround` on: the draw
     /// of a tile still rising out of the ground (`ExtrusionRise`).
     let belowGroundClippedPipelineState: MTLRenderPipelineState
+    /// Half-res planar water reflection pipeline (`sampleCount = 1`, `.depth32Float`,
+    /// no stencil, `kModelTileClipsBelowGround` on to clip below `waterClipZ`).
+    let reflectionPipelineState: MTLRenderPipelineState
     /// Depth-only replay into the shadow map.
     let shadowPipelineState: MTLRenderPipelineState
     let baseColorSampler: MTLSamplerState
@@ -90,6 +93,16 @@ final class ModelTilePipeline {
             descriptor: makeMainDescriptor(clipsBelowGround: false))
         self.belowGroundClippedPipelineState = try! metalDevice.makeRenderPipelineState(
             descriptor: makeMainDescriptor(clipsBelowGround: true))
+
+        let reflDescriptor = MTLRenderPipelineDescriptor()
+        reflDescriptor.vertexFunction = vertexFunction
+        reflDescriptor.fragmentFunction = makeFragmentFunction(clipsBelowGround: true)
+        reflDescriptor.vertexDescriptor = vertexDescriptor
+        reflDescriptor.rasterSampleCount = 1
+        reflDescriptor.colorAttachments[0].pixelFormat = pixelFormat
+        reflDescriptor.depthAttachmentPixelFormat = .depth32Float
+        reflDescriptor.stencilAttachmentPixelFormat = .invalid
+        self.reflectionPipelineState = try! metalDevice.makeRenderPipelineState(descriptor: reflDescriptor)
 
         let shadowDescriptor = MTLRenderPipelineDescriptor()
         shadowDescriptor.vertexFunction = library.makeFunction(name: "modelTileShadowVertexShader")

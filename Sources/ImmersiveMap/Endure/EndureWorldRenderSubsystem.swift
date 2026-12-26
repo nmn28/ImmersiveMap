@@ -1136,6 +1136,8 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
     private var waterReflMirrorEye: SIMD3<Float> = .zero
     private var waterReflClipZ: Float = 0
     private var waterReflColorTex: MTLTexture?
+    /// Callback invoked inside `encodeWaterReflectionPass` to draw archive model tiles mirrored.
+    var modelTileReflectionEncoder: ((MTLRenderCommandEncoder, simd_float4x4, SIMD3<Float>, Float, SIMD3<Float>, Float, MTLDepthStencilState) -> Void)?
     private var waterReflDepthTex: MTLTexture?
     private var waterReflWidth: Int = 0
     private var waterReflHeight: Int = 0
@@ -4741,6 +4743,15 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             }
         }
 
+        // 4. Archive model tiles (mirrored, clipped below water plane, 3200 m limit)
+        modelTileReflectionEncoder?(encoder,
+                                    waterReflMirrorPV,
+                                    waterReflMirrorEye,
+                                    waterReflClipZ,
+                                    lastCameraEyeWorld,
+                                    currentMetersPerUnit,
+                                    resources.shadowDepthState)
+
         encoder.endEncoding()
     }
 
@@ -4775,6 +4786,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
                     flatRenderPan: flatState.pan,
                     renderMapSize: flatState.renderMapSize
                 )
+                if hypot(posXY.x - eye.x, posXY.y - eye.y) * metersPerUnit > maxDistM { continue }
                 let upm = Float(ImmersiveMapProjection.worldUnitsPerMeter(
                     latitudeRadians: latRad,
                     renderMapSize: flatState.renderMapSize
