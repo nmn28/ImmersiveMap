@@ -1808,7 +1808,7 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         lastNearPlane = RenderCamera.nearPlane
         lastFarPlane = RenderCamera.gpuFarPlane
         if frameContext.renderSurfaceMode == .flat {
-            updateWaterReflectionState(frameContext: frameContext)
+            updateWaterReflectionState(frameContext: frameContext, elevSampler: elevSampler, reliefDatum: reliefDatum, reliefStrength: reliefStrength, reliefUnits: reliefUnits)
             updateLampLights(snapshot: snapshot, frameContext: frameContext, flatState: flatState, elevSampler: elevSampler, reliefDatum: reliefDatum, reliefStrength: reliefStrength, reliefUnits: reliefUnits)
             let nightFactor = min(max(currentEnvUniforms.sunDirAndNight.w, 0), 1)
             let hasSsao = currentEnvUniforms.fxParams.y > 0.001
@@ -4449,7 +4449,11 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         return (hasAnimated, areaSum, centroid, radius)
     }
 
-    private func updateWaterReflectionState(frameContext: FrameContext) {
+    private func updateWaterReflectionState(frameContext: FrameContext,
+                                            elevSampler: (Double, Double) -> Double?,
+                                            reliefDatum: Float,
+                                            reliefStrength: Float,
+                                            reliefUnits: Float) {
         waterReflectionActive = false
         waterReflectionParams = .zero
         guard preparedWaterDraws.isEmpty == false else { return }
@@ -4468,15 +4472,13 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
         let pv = frameContext.cameraUniform.matrix
         let invPV = simd_inverse(pv)
         let eye = frameContext.cameraUniform.eye
-        let nearC = Self.unprojectNDC(invPV, SIMD3<Float>(0, 0, 0))
-        let farC = Self.unprojectNDC(invPV, SIMD3<Float>(0, 0, 1))
-        let fwdVec = farC - nearC
+        let midC = Self.unprojectNDC(invPV, SIMD3<Float>(0, 0, 0.5))
+        let midT = Self.unprojectNDC(invPV, SIMD3<Float>(0, 1, 0.5))
+        let fwdVec = midC - eye
         let fwdLen = simd_length(fwdVec)
         guard fwdLen > 1e-9 else { return }
         let camFwd = fwdVec / fwdLen
-        let midC = Self.unprojectNDC(invPV, SIMD3<Float>(0, 0, 0.5))
-        let midT = Self.unprojectNDC(invPV, SIMD3<Float>(0, 1, 0.5))
-        let midD = max(simd_length(midC - eye), 1e-6)
+        let midD = max(fwdLen, 1e-6)
         let tanFovY = Double(min(max(simd_length(midT - midC) / midD, 0.05), 4.0))
         let dw = max(Double(frameContext.drawSize.width), 1.0)
         let dh = max(Double(frameContext.drawSize.height), 1.0)
@@ -4495,7 +4497,15 @@ final class EndureWorldRenderSubsystem: RenderSubsystem, RenderPassAvailabilityP
             guard w.hasAnimatedWater, w.waterAreaM2 > 1.0 else { continue }
             let localP = SIMD4<Float>(Float(w.waterCentroidLocal.x), Float(w.waterCentroidLocal.y), Float(w.waterCentroidLocal.z), 1.0)
             let wc4 = item.tileUniform.model * localP
-            let wc = SIMD3<Float>(wc4.x, wc4.y, wc4.z)
+            var liftWorldZ: Float = 0
+            if reliefStrength > 0.001, reliefUnits > 0 {
+                let latRadTile = w.originLat * .pi / 180.0
+                let cLat = w.originLat + w.waterCentroidLocal.y / 111_320.0
+                let cLng = w.originLng + w.waterCentroidLocal.x / (111_320.0 * max(cos(latRadTile), 0.01))
+                let elevM = elevSampler(cLng, cLat).map(Float.init) ?? 0
+                liftWorldZ = (elevM - reliefDatum) * reliefUnits * reliefStrength
+            }
+            let wc = SIMD3<Float>(wc4.x, wc4.y, wc4.z + liftWorldZ)
             let rel = wc - eye
             let distM = Double(simd_length(rel)) * metersPerUnit
             if distM > 900.0 + w.waterRadiusM { continue }
